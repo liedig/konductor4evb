@@ -59,15 +59,40 @@ rules:
       This project follows DDD - prefer extending an existing spec over creating a new one.
       Only create a new spec if the change introduces a genuinely new bounded context.
   specs:
-    - When a change alters user-visible console behavior, include a delta for the web-ui capability (openspec/specs/web-ui/spec.md), per AGENTS.md → Web UI
+    - When a change alters user-visible console behavior, include a delta for
+      the web-ui capability (openspec/specs/web-ui/spec.md), per AGENTS.md → Web
+      UI
   design:
-    - For each new or changed handler write path, classify it against the side-effects rubric (AGENTS.md → Side Effects and Durability; docs/development/side-effects/README.md) - answer the six questions and state the decision (STAY, MIGRATE, ENVELOPE-DRIVEN, or stream-driven) with its reason
+    - For each new or changed handler write path, classify it against the
+      side-effects rubric (AGENTS.md → Side Effects and Durability;
+      docs/development/side-effects/README.md) - answer the six questions and
+      state the decision (STAY, MIGRATE, ENVELOPE-DRIVEN, or stream-driven) with
+      its reason
   tasks:
-    - For a meaningful choice about behavior, boundaries, or trade-offs, include a task to add or update a decision record under docs/decisions/ and its index (docs/decisions/README.md)
-    - If the change affects architecture (workflows, APIs, resources, data model, events, cross-account trust), include a task to update the affected topic pages under docs/architecture/ and docs/reference/
-    - For notable user, operator, or contributor changes, include a task to add an entry under Unreleased in CHANGELOG.md
-    - Keep documentation edits within the maintenance rules in docs/development/documentation.md
-    - For each handler write path classified in design.md, include a task to add its dated record to the matching topic file under docs/development/side-effects/ and its row in that directory's README decision index
-    - When the change adds an interactive console surface or changes UI behavior, keep its Playwright coverage (web/tests/ui, API mocked via tests/ui/api.ts) in the same test-first task as the UI code, per AGENTS.md → Web UI
-    - End with a review task - run the rust-reviewer droid on Rust changes and the ui-reviewer droid on web/ changes, and resolve every finding before marking it complete
-    - Phrase each task that adds or changes behavior test-first (AGENTS.md → Testing Strategy) - name the failing tests to write and run first, then the implementation that makes them pass. Keep a behavior's tests in the same task as its implementation; never collect tests into a trailing task or group
+    - For a meaningful choice about behavior, boundaries, or trade-offs, include
+      a task to add or update a decision record under docs/decisions/ and its
+      index (docs/decisions/README.md)
+    - If the change affects architecture (workflows, APIs, resources, data
+      model, events, cross-account trust), include a task to update the affected
+      topic pages under docs/architecture/ and docs/reference/
+    - For notable user, operator, or contributor changes, include a task to add
+      an entry under Unreleased in CHANGELOG.md
+    - Keep documentation edits within the maintenance rules in
+      docs/development/documentation.md
+    - For each handler write path classified in design.md, include a task to add
+      its dated record to the matching topic file under
+      docs/development/side-effects/ and its row in that directory's README
+      decision index
+    - When the change adds an interactive console surface or changes UI
+      behavior, keep its Playwright coverage (web/tests/ui, API mocked via
+      tests/ui/api.ts) in the same test-first task as the UI code, per AGENTS.md
+      → Web UI
+    - End with a review task - run the rust-reviewer droid on Rust changes and
+      the ui-reviewer droid on web/ changes, and resolve every finding before
+      marking it complete
+    - Phrase each task that adds or changes behavior test-first (AGENTS.md →
+      Testing Strategy) - name the failing tests to write and run first, then
+      the implementation that makes them pass. Keep a behavior's tests in the
+      same task as its implementation; never collect tests into a trailing task
+      or group
+skillsScope: project
