@@ -35,3 +35,4 @@ jobs:
           factory_api_key: ${{ secrets.FACTORY_API_KEY }}
           automatic_review: true
           automatic_security_review: true
+          allowed_bots: factory-droid,dependabot
