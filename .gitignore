@@ -153,3 +153,6 @@ sdks/python/dist/
 
 # MkDocs site build output
 site/
+
+### Factory ###
+/.factory/commands/explainer.md
