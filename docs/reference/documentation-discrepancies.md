@@ -800,6 +800,23 @@ unchanged: no handler, request schema, or route integration changed.
 
 ## D32
 
+**The documentation-site requirement reversed the implemented audience
+navigation order.** The requirement promoted from the
+[`publish-docs-site` delta](../../openspec/changes/archive/2026-11-16-publish-docs-site/specs/documentation-site/spec.md)
+originally put platform-administrator setup before application-team guidance.
+The [implemented navigation](../../mkdocs.yml) and
+[documentation maintenance rules](../development/documentation.md#publish-to-the-documentation-site)
+put application teams first, including publishing and subscribing, followed by
+platform-administrator setup and operations. The implemented navigation and
+maintenance rules are authoritative for this ordering.
+
+**Documentation resolved 2026-11-16:** the
+[documentation-site requirement](../../openspec/specs/documentation-site/spec.md#requirement-reader-oriented-navigation-and-onboarding-paths)
+now matches the implemented application-team-first order. The archived delta
+retains its original wording as historical intent.
+
+## D33
+
 **The API Gateway account-throttle row understated the quota's scope and
 adjustability.** The [quota runbook](../operations/service-quotas.md) listed
 "Account throttle | 10,000 RPS" with the note "Template self-throttles the
@@ -815,7 +832,7 @@ section now states the quota's scope, code, and default pairs (10,000/5,000
 and 2,500/1,250), the budget math `make validate-config` applies, and how to
 request an increase; the summary row links to it.
 
-## D33
+## D34
 
 **The activation cold-start burst in the quota runbook undercounts
 per-instance refreshes.** The

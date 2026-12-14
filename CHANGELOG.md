@@ -7,6 +7,19 @@ Older rationale is available through the [decision index](docs/decisions/README.
 
 ## Unreleased
 
+- Declare Konductor for Amazon EventBridge as beta and not production ready in
+  the repository README and on the published documentation landing page. Do
+  not use it for production workloads. See the
+  [beta status notice](README.md#konductor-for-amazon-eventbridge).
+- Clear 18 of the 20 open Dependabot alerts in the web console's dependency
+  tree. `nuxt` rises to ^4.6.4 (five advisories across nuxt,
+  `@nuxt/vite-builder`, and `@nuxt/nitro-server`) and pulls in node-forge
+  1.4.3 (eleven advisories); new security pins move `glob` to 14.0.2 and
+  `minimatch` to 11.0.1, with `eslint-plugin-import-x` 4.18.0 pinned for
+  minimatch 11 compatibility. Every affected package is build-time tooling —
+  the console ships as a static SPA. The two alerts without a fixed release
+  (node-forge CVE-2026-85393, deepmerge CVE-2026-93753) stay open as tracked
+  debt.
 - Resolve referenced issues when a pull request merges. A new
   `.github/workflows/issues.yml` workflow comments `Resolved by #<PR>` on
   every issue the pull request body references — by closing keyword
@@ -406,7 +419,7 @@ Older rationale is available through the [decision index](docs/decisions/README.
   site. Navigation follows the reader journey (setup, then domain
   onboarding, then reference), and new orientation pages cover platform
   configuration, domain prerequisites, and what an ACTIVE domain provides.
-  [Proposal](openspec/changes/publish-docs-site/proposal.md).
+  [Proposal](openspec/changes/archive/2026-11-16-publish-docs-site/proposal.md).
 - Fix the guardrail SCP resource selectors: bus and queue patterns no longer
   embed the deployer's account ID (`AWS::AccountId`), so the deny ceiling
   actually matches member-account resources. Redeploy `konductor-guardrails`
