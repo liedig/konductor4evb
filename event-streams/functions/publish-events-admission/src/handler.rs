@@ -2937,6 +2937,83 @@ mod tests {
             })
     }
 
+    #[derive(Debug, Clone)]
+    struct StalledHttpClient {
+        inner: aws_sdk_dynamodb::config::SharedHttpClient,
+        delay: std::time::Duration,
+    }
+
+    impl StalledHttpClient {
+        fn new(delay: std::time::Duration) -> Self {
+            Self {
+                inner: aws_smithy_mocks::create_mock_http_client(),
+                delay,
+            }
+        }
+    }
+
+    impl aws_smithy_runtime_api::client::http::HttpClient for StalledHttpClient {
+        fn http_connector(
+            &self,
+            settings: &aws_smithy_runtime_api::client::http::HttpConnectorSettings,
+            components: &aws_smithy_runtime_api::client::runtime_components::RuntimeComponents,
+        ) -> aws_smithy_runtime_api::client::http::SharedHttpConnector {
+            aws_smithy_runtime_api::client::http::SharedHttpConnector::new(StalledConnector {
+                inner: self.inner.http_connector(settings, components),
+                delay: self.delay,
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct StalledConnector {
+        inner: aws_smithy_runtime_api::client::http::SharedHttpConnector,
+        delay: std::time::Duration,
+    }
+
+    impl aws_smithy_runtime_api::client::http::HttpConnector for StalledConnector {
+        fn call(
+            &self,
+            request: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+        ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+            let inner = self.inner.clone();
+            let delay = self.delay;
+            aws_smithy_runtime_api::client::http::HttpConnectorFuture::new(async move {
+                tokio::time::sleep(delay).await;
+                inner.call(request).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn prewarm_stops_waiting_for_stalled_sdk_responses_at_its_deadline() {
+        set_env();
+        let warmup = warmup_item_rule();
+        let queue = queue_attributes_rule();
+        let clients = Clients {
+            ddb: mock_client!(
+                aws_sdk_dynamodb,
+                RuleMode::MatchAny,
+                &[warmup.clone()],
+                |conf| conf.http_client(StalledHttpClient::new(std::time::Duration::from_secs(10)))
+            ),
+            schemas: mock_client!(aws_sdk_schemas, RuleMode::MatchAny, &[]),
+            sqs: mock_client!(aws_sdk_sqs, RuleMode::MatchAny, &[queue.clone()], |conf| {
+                conf.http_client(StalledHttpClient::new(std::time::Duration::from_secs(10)))
+            }),
+        };
+
+        let started = std::time::Instant::now();
+        prewarm(&clients).await;
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "prewarm returned at its two-second deadline instead of waiting for the ten-second SDK responses"
+        );
+        assert_eq!(warmup.num_calls(), 1);
+        assert_eq!(queue.num_calls(), 1);
+    }
+
     #[tokio::test]
     async fn prewarm_touches_the_domains_table_and_the_publish_queue() {
         set_env();
