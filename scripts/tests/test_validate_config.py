@@ -354,7 +354,9 @@ class ThrottleBudgetTest(unittest.TestCase):
             quota, quota_note = vc.account_throttle_quota("us-east-1", None, None, False)
         self.assertEqual(quota, 7500)
         self.assertIsNone(quota_note)
-        self.assertNotIn("get-aws-default-service-quota", [cmd[2] for cmd in calls])
+        subcommands = [cmd[2] for cmd in calls]
+        self.assertIn("get-service-quota", subcommands)
+        self.assertNotIn("get-aws-default-service-quota", subcommands)
 
     def test_service_quota_subprocesses_are_time_bounded_and_timeouts_fall_back(self):
         import subprocess

@@ -216,6 +216,15 @@ quota. Validation fails at 9,999 rps or below and reports the configured
 aggregate, required quota, and observed quota. Other APIs in the account are
 not counted; raise the quota or lower R when they need additional capacity.
 
+Independently of this aggregate-rate enforcement, validation compares the
+configured per-stage burst with an estimated account burst of half the
+observed account rate quota. If the configured burst is higher, validation
+warns without failing and names both values. For example,
+`publish_throttle_burst_limit = 6000` with an observed 10,000-rps quota warns
+that 6,000 exceeds the estimated 5,000 burst and exits successfully. Lower
+the burst or request a quota increase as needed. An AWS default is never
+treated as an observed quota for this advisory.
+
 The check reads the applied quota with
 `aws service-quotas get-service-quota --service-code apigateway --quota-code L-8A5B8E43`,
 with a five-second timeout, then attempts `get-aws-default-service-quota`.
