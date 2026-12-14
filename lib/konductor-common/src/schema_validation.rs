@@ -119,11 +119,52 @@ fn parse_draft4(content: &str) -> Result<Value, ValidationError> {
 }
 
 fn reject_nested_non_draft4_declarations(schema: &Value) -> Result<(), ValidationError> {
-    for subschema in jsonschema::Draft::Draft4.subresources_of(schema) {
-        reject_non_draft4_declaration(subschema)?;
-        reject_nested_non_draft4_declarations(subschema)?;
+    let Value::Object(keywords) = schema else {
+        return Ok(());
+    };
+    for (keyword, value) in keywords {
+        match keyword.as_str() {
+            "additionalItems" | "additionalProperties" | "not" => {
+                reject_draft4_subschema(value)?;
+            }
+            "items" => match value {
+                Value::Array(subschemas) => {
+                    for subschema in subschemas {
+                        reject_draft4_subschema(subschema)?;
+                    }
+                }
+                _ => reject_draft4_subschema(value)?,
+            },
+            "allOf" | "anyOf" | "oneOf" => {
+                if let Value::Array(subschemas) = value {
+                    for subschema in subschemas {
+                        reject_draft4_subschema(subschema)?;
+                    }
+                }
+            }
+            "properties" | "patternProperties" | "definitions" => {
+                if let Value::Object(subschemas) = value {
+                    for subschema in subschemas.values() {
+                        reject_draft4_subschema(subschema)?;
+                    }
+                }
+            }
+            "dependencies" => {
+                if let Value::Object(dependencies) = value {
+                    for subschema in dependencies.values().filter(|value| value.is_object()) {
+                        reject_draft4_subschema(subschema)?;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     Ok(())
+}
+
+fn reject_draft4_subschema(schema: &Value) -> Result<(), ValidationError> {
+    reject_non_draft4_declaration(schema)?;
+    reject_nested_non_draft4_declarations(schema)
 }
 
 fn reject_non_draft4_declaration(schema: &Value) -> Result<(), ValidationError> {
