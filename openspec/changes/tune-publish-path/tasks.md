@@ -99,7 +99,7 @@
 ## 5. Infrastructure and configuration
 
 - [x] 5.1 Core stack. Write the failing template tests first in a new `scripts/tests/test_publish_path_template.py`, following the existing template-reading tests, and run them. The tests check that:
-  - the five parameters exist with their defaults and bounds: `PublishThrottleRateLimit` 1000, `PublishThrottleBurstLimit` 500, `ControlPlaneReservedConcurrency` 10, `PublishAdmissionConcurrencyCap` 0, `PublishDeliveryMaxConcurrency` 50 (2-1000), and `DomainLivenessCacheSeconds` 300 (0-900),
+  - the six parameters exist with their defaults and bounds: `PublishThrottleRateLimit` 1000, `PublishThrottleBurstLimit` 500, `ControlPlaneReservedConcurrency` 10, `PublishAdmissionConcurrencyCap` 0, `PublishDeliveryMaxConcurrency` 50 (2-1000), and `DomainLivenessCacheSeconds` 300 (0-900),
   - both authoring stages keep `/*` at 50 rps / 100 burst and add a `/~1publish` `POST` setting that references the throttle parameters,
   - admission `ReservedConcurrentExecutions` is the `HasPublishAdmissionConcurrencyCap` `!If` with `AWS::NoValue`,
   - `SqsTrigger` has `ScalingConfig.MaximumConcurrency` referencing its parameter,

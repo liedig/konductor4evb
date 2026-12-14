@@ -78,3 +78,17 @@ Validation SHALL fail unless aggregate publish rate across both API surfaces plu
 
 - **WHEN** neither Service Quotas lookup observes the applied quota, including timeout
 - **THEN** validation SHALL preserve its non-fatal fallback and warn that the 10,000-rps prerequisite is unverified
+
+### Requirement: Independent publish burst advisory
+
+Independently of aggregate-rate enforcement, validation SHALL warn without failing when the configured publish burst exceeds half the observed Regional account rate quota, which is the estimated account burst. The warning SHALL report the configured burst and estimated account burst. An AWS default quota SHALL NOT be treated as an observed quota.
+
+#### Scenario: Burst above the estimated account burst warns
+
+- **WHEN** the configured burst is 6,000 and the observed rate quota is 10,000
+- **THEN** validation SHALL exit successfully and warn that configured burst 6,000 exceeds the estimated account burst of 5,000
+
+#### Scenario: Burst advisory requires an observed quota
+
+- **WHEN** no applied Regional account rate quota is observed
+- **THEN** validation SHALL NOT evaluate the configured burst against an AWS default or another unobserved value
