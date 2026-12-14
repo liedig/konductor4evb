@@ -820,4 +820,82 @@ mod tests {
             "the evicted document compiles again rather than sharing a contract"
         );
     }
+
+    mod draft4_upgrade_compatibility {
+        use super::*;
+
+        #[test]
+        fn numerically_equal_enum_members_compile_through_validator_cache() {
+            let content = r#"{"enum": [0, 0.0]}"#;
+            let cache = ValidatorCache::new(DEFAULT_VALIDATOR_CACHE_CAPACITY);
+
+            cache.get_or_compile(content).unwrap();
+            assert!(cache.validate(content, &serde_json::json!(0)).is_ok());
+            assert!(cache.validate(content, &serde_json::json!(0.0)).is_ok());
+            assert!(matches!(
+                cache.validate(content, &serde_json::json!(1)),
+                Err(ValidationError::Violations(_))
+            ));
+            assert!(check_draft4_document(content).is_ok());
+        }
+
+        #[test]
+        fn nested_draft7_numeric_exclusive_minimum_is_rejected() {
+            let content = r#"{
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "properties": {
+                    "amount": {
+                        "$schema": "http://json-schema.org/draft-07/schema#",
+                        "exclusiveMinimum": 5
+                    }
+                }
+            }"#;
+
+            let error = check_draft4_document(content).unwrap_err();
+            assert!(
+                error.to_string().contains("only JSON Schema draft-4 is supported"),
+                "nested dialect rejection must name the supported dialect: {error}"
+            );
+            assert!(ValidatorCache::new(1).get_or_compile(content).is_err());
+        }
+
+        #[test]
+        fn declarations_are_checked_at_subschema_positions_not_inside_data() {
+            let draft7 = "http://json-schema.org/draft-07/schema#";
+            let rejected = [
+                format!(r#"{{"allOf": [{{"$schema": "{draft7}"}}]}}"#),
+                format!(r#"{{"items": [{{"$schema": "{draft7}"}}]}}"#),
+                format!(r#"{{"definitions": {{"nested": {{"$schema": "{draft7}"}}}}}}"#),
+                format!(r#"{{"dependencies": {{"amount": {{"$schema": "{draft7}"}}}}}}"#),
+            ];
+            for content in rejected {
+                assert!(
+                    check_draft4_document(&content).is_err(),
+                    "nested dialect at a subschema position must be rejected: {content}"
+                );
+            }
+
+            assert!(check_draft4_document(
+                r#"{"properties": {"nested": {"$schema": "https://json-schema.org/draft-04/schema#", "type": "integer"}}}"#
+            )
+            .is_ok());
+            let data_values = r#"{
+                "enum": [{"$schema": "http://json-schema.org/draft-07/schema#"}],
+                "default": {"$schema": "http://json-schema.org/draft-07/schema#"},
+                "const": {"$schema": "http://json-schema.org/draft-07/schema#"}
+            }"#;
+            assert!(check_draft4_document(data_values).is_ok());
+        }
+
+        #[test]
+        fn large_divisor_rejection_describes_konductor_policy() {
+            let error = check_draft4_document(r#"{"multipleOf": 9007199254740992}"#)
+                .expect_err("the interoperability cap must remain enforced");
+            let message = error.to_string();
+
+            assert!(message.contains("9007199254740991"), "{message}");
+            assert!(message.contains("Konductor interoperability policy"), "{message}");
+            assert!(!message.contains("largest divisor validated exactly"), "{message}");
+        }
+    }
 }
