@@ -16,6 +16,9 @@ overrides:
   minimatch: 11.0.1
   eslint-plugin-import-x: 4.18.0
 
+patchedDependencies:
+  reka-ui@2.12.0: f3c09b3fbbd4a80993f9c8868f6b2fe94410c2b46fdb986ff256b071450084c3
+
 importers:
 
   .:
@@ -34,7 +37,7 @@ importers:
         version: 4.1.0(@vue/devtools-api@8.2.1)(typescript@6.0.3)(vue@3.5.45(typescript@6.0.3))
       reka-ui:
         specifier: ^2.12.0
-        version: 2.12.0(vue@3.5.45(typescript@6.0.3))
+        version: 2.12.0(patch_hash=f3c09b3fbbd4a80993f9c8868f6b2fe94410c2b46fdb986ff256b071450084c3)(vue@3.5.45(typescript@6.0.3))
       vue:
         specifier: ^3.5.45
         version: 3.5.45(typescript@6.0.3)
@@ -8741,7 +8744,7 @@ snapshots:
     dependencies:
       jsesc: 3.1.0
 
-  reka-ui@2.12.0(vue@3.5.45(typescript@6.0.3)):
+  reka-ui@2.12.0(patch_hash=f3c09b3fbbd4a80993f9c8868f6b2fe94410c2b46fdb986ff256b071450084c3)(vue@3.5.45(typescript@6.0.3)):
     dependencies:
       '@floating-ui/vue': 2.0.1(vue@3.5.45(typescript@6.0.3))
       '@internationalized/date': 3.12.4

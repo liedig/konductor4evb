@@ -1,0 +1,46 @@
+diff --git a/dist/DismissableLayer/DismissableLayer.cjs b/dist/DismissableLayer/DismissableLayer.cjs
+index 4abb3ff73e1db2fefc90d580cc4e6a79c6b46ff4..7523d899e1e60546da297852e905c82c4ad144ca 100644
+--- a/dist/DismissableLayer/DismissableLayer.cjs
++++ b/dist/DismissableLayer/DismissableLayer.cjs
+@@ -61,7 +61,8 @@ var DismissableLayer_vue_vue_type_script_setup_true_lang_default = /* @__PURE__
+ 		});
+ 		const isPointerEventsEnabled = (0, vue.computed)(() => {
+ 			const localLayers = Array.from(layers.value);
+-			const [highestLayerWithOutsidePointerEventsDisabled] = localLayers.filter((layer) => require_DismissableLayer_context.context.layersWithOutsidePointerEventsDisabled.has(layer)).slice(-1);
++			const layersWithOutsidePointerEventsDisabled = Array.from(require_DismissableLayer_context.context.layersWithOutsidePointerEventsDisabled);
++			const [highestLayerWithOutsidePointerEventsDisabled] = localLayers.filter((layer) => layersWithOutsidePointerEventsDisabled.includes(layer)).slice(-1);
+ 			const highestLayerWithOutsidePointerEventsDisabledIndex = localLayers.indexOf(highestLayerWithOutsidePointerEventsDisabled);
+ 			return index.value >= highestLayerWithOutsidePointerEventsDisabledIndex;
+ 		});
+diff --git a/dist/DismissableLayer/DismissableLayer.js b/dist/DismissableLayer/DismissableLayer.js
+index db0c64180034e6872ae088f3a8cd9cefc9576fd6..743dd2037fd20d091dd0867a7c13cd4ba7c8ea35 100644
+--- a/dist/DismissableLayer/DismissableLayer.js
++++ b/dist/DismissableLayer/DismissableLayer.js
+@@ -60,7 +60,8 @@ var DismissableLayer_vue_vue_type_script_setup_true_lang_default = /* @__PURE__
+ 		});
+ 		const isPointerEventsEnabled = computed(() => {
+ 			const localLayers = Array.from(layers.value);
+-			const [highestLayerWithOutsidePointerEventsDisabled] = localLayers.filter((layer) => context.layersWithOutsidePointerEventsDisabled.has(layer)).slice(-1);
++			const layersWithOutsidePointerEventsDisabled = Array.from(context.layersWithOutsidePointerEventsDisabled);
++			const [highestLayerWithOutsidePointerEventsDisabled] = localLayers.filter((layer) => layersWithOutsidePointerEventsDisabled.includes(layer)).slice(-1);
+ 			const highestLayerWithOutsidePointerEventsDisabledIndex = localLayers.indexOf(highestLayerWithOutsidePointerEventsDisabled);
+ 			return index.value >= highestLayerWithOutsidePointerEventsDisabledIndex;
+ 		});
+diff --git a/src/DismissableLayer/DismissableLayer.vue b/src/DismissableLayer/DismissableLayer.vue
+index e13a45492f1940dc0f0b35a924c0e9ca8afb626e..4fc22326d18b672e657e98b3a0a5b225c9b1b94e 100644
+--- a/src/DismissableLayer/DismissableLayer.vue
++++ b/src/DismissableLayer/DismissableLayer.vue
+@@ -116,10 +116,12 @@ const isBodyPointerEventsDisabled = computed(() => {
+ 
+ const isPointerEventsEnabled = computed(() => {
+   const localLayers = Array.from(layers.value)
++  // Not `.has(layer)`: a reactive `has` tracks each layer as a key and keeps it alive (#3465).
++  const layersWithOutsidePointerEventsDisabled = Array.from(context.layersWithOutsidePointerEventsDisabled)
+   // Take the highest blocking layer in stack order. A leaving layer still blocks
+   // the page but is out of the stack, so the layers left in it keep taking
+   // pointer events; a layer reopened while leaving goes back on top of the stack.
+-  const [highestLayerWithOutsidePointerEventsDisabled] = localLayers.filter(layer => context.layersWithOutsidePointerEventsDisabled.has(layer)).slice(-1)
++  const [highestLayerWithOutsidePointerEventsDisabled] = localLayers.filter(layer => layersWithOutsidePointerEventsDisabled.includes(layer)).slice(-1)
+   const highestLayerWithOutsidePointerEventsDisabledIndex = localLayers.indexOf(highestLayerWithOutsidePointerEventsDisabled)
+ 
+   return index.value >= highestLayerWithOutsidePointerEventsDisabledIndex
