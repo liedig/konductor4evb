@@ -55,8 +55,10 @@ Older rationale is available through the [decision index](docs/decisions/README.
   (`publish_delivery_max_concurrency`, default 50). Admission's reserved
   concurrency is now optional (`publish_admission_concurrency_cap`, default
   0 for uncapped), and the publish queue's `maxReceiveCount` rises from 3 to
-  26 so sustained EventBridge throttling no longer dead-letters valid
-  events. New metrics cover each leg of the path:
+  26, giving fresh messages at least about ten minutes of minimum-backoff
+  recovery during sustained EventBridge throttling before the DLQ. Longer
+  outages can still exhaust the receive budget and require DLQ recovery.
+  New metrics cover each leg of the path:
   `PublishAdmissionLatency` (admission request time), `PublishQueueWait`
   (enqueue to delivery invocation start), and `PublishEnqueueToDelivery`
   (enqueue to the request's own EventBridge acceptance time).

@@ -263,7 +263,7 @@ about the payload, not about the registry's current state.
   expired during metadata and schema resolution before it enqueues.
 - **Envelope structural validation.** Before `PutEvents`, the constructed
   envelope is checked (positive version, non-empty identity, serializable,
-  within the 256 KB entry limit for EventBridge). An invalid *generated* envelope
+  within the platform's 256 KiB admission entry limit). An invalid *generated* envelope
   means the platform's own code is broken—it is reported for retry, never
   partially delivered.
 - **Preparation time floor.** Each record's parse, liveness read, and
@@ -272,8 +272,9 @@ about the payload, not about the registry's current state.
   record that misses the floor is reported for retry unprepared, so slow
   store reads cannot starve the send rounds of the entries already prepared.
 - **Batched `PutEvents` with per-entry outcomes.** Delivery groups each batch
-  by target bus into shared `PutEvents` requests—at most 10 entries and 256 KB
-  per request—sends the groups concurrently, and maps each result entry back
+  by target bus into shared `PutEvents` requests—at most 10 entries and less
+  than 1 MiB in total, with admission's separate 256 KiB cap retained per
+  entry—sends the groups concurrently, and maps each result entry back
   to its SQS message by index. Each entry is exactly the entry its event would
   produce alone, and only messages whose entries were not accepted are
   reported for retry. A whole-request failure reports every message of that
@@ -286,8 +287,9 @@ about the payload, not about the registry's current state.
   retry cannot publish past a domain's disable window without a liveness
   re-check. Each send round, including the first, is bounded by the remaining
   time minus a 2-second response margin, and a round with no budget left
-  sends nothing; either way the round's messages are reported for retry
-  while the entries already accepted stay acknowledged. Messages
+  sends nothing. Only messages without a completed outcome are reported for
+  retry, while entries accepted in completed chunks stay acknowledged even
+  when another chunk in the same round stalls. Messages
   still throttled are then made visible again after a short exponential
   backoff with jitter—`d/2 + jitter(0, d/2)` seconds with
   `d = min(60, 2^(n-1))` for receive count `n`—via

@@ -21,13 +21,13 @@
   - the in-invocation retry delay uses full jitter from a 100 ms base with a 1 s cap,
   - the visibility backoff for receive count `n` lies within `[d/2, d]` for `d = min(60, 2^(n-1))` seconds, rounds up to whole seconds, and is at least 1 s,
   - the sum of the minimum visibility backoffs over the 25 delays preceding receive 26 is at least 600 s, which ties the budget to the spec's 10-minute bar,
-  - a deterministic `JitterSource` yields reproducible delays.
+  - a deterministic `JitterSource` yields reproducible delays, and UUID sampling uses exactly eight random bytes while excluding version and variant bytes.
 
   Then implement `JitterSource`, its uuid-v4-backed default, and the two delay functions. Verify with `cargo test -p konductor-common backoff`.
 - [x] 2.3 Request-size accounting. Write the failing tests first in `envelope.rs`:
   - entry size follows EventBridge's documented accounting and matches the bytes the existing per-entry size check measures, so admission and delivery agree,
-  - a helper chunks prepared entries into requests of at most 10 entries and at most `PUT_EVENTS_ENTRY_MAX_BYTES` in total, keeping entry order,
-  - a single entry at the size limit gets its own request.
+  - a helper chunks prepared entries into requests of at most 10 entries and less than `PUT_EVENTS_REQUEST_MAX_BYTES` (1 MiB) in total, keeping entry order, while admission retains its separate 256 KiB per-entry cap,
+  - a single entry at the aggregate size limit gets its own request.
 
   Then implement the helpers. Verify with `cargo test -p konductor-common envelope`.
 
@@ -58,13 +58,14 @@
   - a non-throttle entry error is reported without a visibility change,
   - a failed visibility call still reports the message,
   - no in-invocation retry starts when the remaining invocation time is under the 5 s margin,
-  - an invocation with no time left skips the visibility change and still returns its response with the throttled message reported for retry.
+  - an invocation with no time left after an actual throttled `PutEvents` skips the visibility change and still returns its response with the throttled message reported for retry,
+  - a chunk that stalls the round does not discard another chunk's completed acceptance; only unresolved messages are reported for retry.
 
   Then add `aws-sdk-sqs` to the crate, give `Clients` an SQS client, and implement the retry and backoff. Verify with `cargo test -p publish-events`.
 - [x] 3.4 Latency fields. Write the failing tests first: the queue wait (invocation start minus `SentTimestamp`) and the enqueue-to-delivery time (EventBridge acceptance minus `SentTimestamp`) computed for a fixed `SentTimestamp` and clock. Then emit both as `queue_wait_ms` and `enqueue_to_delivery_ms` on the per-message `PublishDelivered` log line, with no data, principal, or token fields. The acceptance time is captured inside each `PutEvents` task, so a slow request never inflates another request's metric. Verify with `cargo test -p publish-events`, and check by reading the code that the field names match the metric filters in 5.1.
 - [x] 3.5 Update the delivery documentation:
   - **`docs/architecture/publish-validation.md` §8:** batched `PutEvents` per bus, the liveness recheck reused within the window, throttle recovery with visibility backoff, and the larger receive budget.
-  - **`docs/development/side-effects/publishing.md`:** a dated `publish-events` record for `tune-publish-path`, with the six rubric answers from design.md, the failure walk widened to a 10-message duplicate window, and the decision ENVELOPE-DRIVEN.
+  - **`docs/development/side-effects/publishing.md`:** a dated `publish-events` record for `tune-publish-path`, with the six rubric answers from design.md, the corrected failure walk explaining that concurrency changes commit timing without introducing a new 1-to-10 duplicate maximum, and the decision ENVELOPE-DRIVEN.
   - **`docs/development/side-effects/README.md`:** confirm the `publish-events` index row and add the dated update note.
 
   Verify with `mkdocs build --strict`.
@@ -83,7 +84,7 @@
 - [x] 4.2 Init pre-warm. Write the failing tests first for a `prewarm` function:
   - it issues one `GetItem` on the reserved non-domain key and one `GetQueueAttributes(QueueArn)` on the publish queue,
   - errors from either call are swallowed,
-  - it returns within its timeout.
+  - it returns within its timeout when both SDK responses stall.
 
   Then call it from `main.rs` after building the clients, without any Schemas call. Verify with `cargo test -p publish-events-admission`.
 - [x] 4.3 Update the admission and domain-status documentation:
@@ -111,7 +112,7 @@
   Then edit `konductor-core-stack.yaml`, replacing the fixed-cap comment with the reason for the conditional cap. Verify with `uv run --with pytest --with pyyaml pytest scripts/tests/test_publish_path_template.py` and `sam validate --config-file samconfig-core.toml --lint`.
 - [x] 5.2 Rendered stages. Write the failing renderer tests first in `scripts/tests/test_validate_config.py`, and run them:
   - every rendered stage on both APIs keeps `/*` at 50/100 and adds the `/~1publish` `POST` setting with `{ Ref: PublishThrottleRateLimit }` and `{ Ref: PublishThrottleBurstLimit }`,
-  - the committed rendered block equals `render_stages_block` for the default environment list.
+  - the committed Git block equals `render_stages_block` for the default environment list, independently of locally rendered custom environments.
 
   Then update `render_stages_block` and regenerate the committed block with `make render-stages`. Verify with `uv run --with pytest --with pyyaml pytest scripts/tests/test_validate_config.py`.
 - [x] 5.3 Settings. Write the failing tests first in `scripts/tests/test_validate_config.py`, and run them:
@@ -126,7 +127,7 @@
   - a publish burst above half the quota gives a burst warning naming the burst setting alone (the control-plane burst ceiling already exceeds the estimate, so it is not counted there),
   - warnings leave the exit code at 0, and `--render` output is unchanged,
   - an applied quota is preferred over the AWS default quota,
-  - a failed lookup, `--skip-aws-checks`, and an applied-quota read failure that falls back to the AWS default, each fall back with a note saying so.
+  - a failed lookup, a 5-second subprocess timeout, `--skip-aws-checks`, and an applied-quota read failure that falls back to the AWS default, each fall back with a note saying so.
 
   Then add the `warn()` helper, the `throttle_budget` check (`get-service-quota` for `L-8A5B8E43`, then `get-aws-default-service-quota`, then 10,000), and the `--quota-fixture` flag to `scripts/validate-config.py`. Verify with `uv run --with pytest --with pyyaml pytest scripts/tests/test_validate_config.py`.
 - [x] 5.5 Update the configuration and quota documentation:

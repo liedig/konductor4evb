@@ -9,9 +9,10 @@
 ## Context
 
 [Issue #6](https://github.com/liedig/konductor4evb/issues/6) benchmarked the
-publish path at 1,000 messages per second after warm-up. It measured a median
-end-to-end publish time of about 165 ms (p99 about 296 ms) against about
-75 ms for native EventBridge publishing. During warm-up, 294 requests were
+publish path at 1,000 messages per second after warm-up. It reported delivery
+latency of 164.7 ms median / 295.7 ms p99 for the existing SQS and two-Lambda
+path, 99.2 ms / 166.2 ms for the inline one-Lambda experiment, and
+74.7 ms / 142.6 ms for native EventBridge publishing. During warm-up, 294 requests were
 throttled at the admission reserved-concurrency cap of 100, and the queued
 path hit EventBridge throttling with queue-wait spikes of up to 150 seconds.
 
@@ -88,8 +89,10 @@ Five levers, all operator-tunable through the
    caching negative results (re-enable must take effect immediately).
 4. **Batched delivery with per-entry failure mapping.** Delivery groups a
    batch by target bus into `PutEvents` requests of at most 10 entries and
-   256 KB, sends them concurrently, and maps each failed entry back to its
-   SQS message by index (Accepted / Throttled / Failed). Delivery concurrency
+   less than 1 MiB in total, sends them concurrently, and maps each failed
+   entry back to its SQS message by index (Accepted / Throttled / Failed).
+   Admission retains its separate 256 KiB per-entry cap; the larger budget
+   applies only to the aggregate delivery request. Delivery concurrency
    is bounded by the event source mapping's `MaximumConcurrency`
    (`publish_delivery_max_concurrency`, default 50, range 2–1000) rather than
    reserved concurrency, so a saturated consumer leaves messages queued
@@ -107,9 +110,10 @@ Five levers, all operator-tunable through the
    the floor is reported for retry unprepared so slow store reads cannot
    starve the send rounds of the entries already prepared. Every
    send round, retries included, is bounded by the remaining time minus a
-   2-second response margin; a round that runs out reports its messages for
-   retry, so slow `PutEvents` calls cannot time out the invocation and lose
-   the acknowledgements of entries already accepted. Messages still throttled get `ChangeMessageVisibilityBatch` with backoff
+   2-second response margin; a round that runs out reports only unresolved
+   messages for retry, while preserving every completed chunk's accepted and
+   failed outcomes. Slow `PutEvents` calls therefore cannot time out the
+   invocation or discard same-round acknowledgements. Messages still throttled get `ChangeMessageVisibilityBatch` with backoff
    `d/2 + jitter(0, d/2)` where `d = min(60, 2^(n-1))` for receive count
    `n`, so retries spread out instead of waiting the full 30-second
    visibility timeout. Each visibility call is bounded by the invocation's
@@ -140,9 +144,11 @@ blind spot and the DLQ).
 
 ## Trade-offs
 
-- **Wider duplicate window.** The path stays at-least-once. A crash after a
-  partially accepted batch now redelivers up to 10 messages instead of 1;
-  consumers dedupe on `idempotencyKey` as before.
+- **Concurrent duplicate timing, not a new maximum.** The path stays
+  at-least-once. The previous serial handler could also redeliver as many as
+  nine accepted records if it crashed on the tenth, so batching does not raise
+  a one-message duplicate bound to ten. Concurrent requests change how quickly
+  entries can commit before a crash; consumers dedupe on `idempotencyKey` as before.
 - **Disable is no longer immediate.** Disabling a domain stops admission and
   delivery within the liveness window (default 5 minutes), not on the next
   request. The window is configurable and 0 restores per-request reads.
@@ -175,11 +181,15 @@ blind spot and the DLQ).
   throwaway bus):
   - Publish API: 420,000 measured publishes, 100% accepted, **zero
     throttles** (issue #6 saw 294 at the same profile), p50 31.2 ms,
-    p95 42.4 ms, p99 67.9 ms — down from p50 164.7 ms / p99 295.7 ms on
-    the inline path.
+    p95 42.4 ms, p99 67.9 ms. These acknowledgement measurements stop at
+    durable SQS storage, so they are not directly comparable with issue #6's
+    delivery-latency baselines.
   - Stage breakdown: admission p50 12.1 ms / p99 37.9 ms, queue wait
     p50 38.1 ms / p99 94.2 ms, enqueue-to-delivery p50 50.5 ms /
-    p99 133.6 ms. The queue-wait p99 of ~94 ms against the 300-second
+    p99 133.6 ms. The enqueue-to-delivery figures are the equivalent endpoint
+    comparison with issue #6's 164.7 ms median / 295.7 ms p99 queued-path
+    baseline, not with its 99.2 ms / 166.2 ms inline experiment. The queue-wait
+    p99 of ~94 ms against the 300-second
     queue-age alarm threshold confirms the threshold and the default
     delivery concurrency both hold at this rate; no retuning needed.
   - Native floor: p50 2.9 ms / p99 18.9 ms, so the tuned platform sits

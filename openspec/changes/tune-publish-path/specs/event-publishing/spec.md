@@ -104,8 +104,8 @@ When EventBridge throttles delivery, the consumer SHALL retry the throttled entr
 #### Scenario: A slow send round keeps the invocation's response
 
 - **WHEN** a `PutEvents` round is still running as the invocation nears its deadline
-- **THEN** that round's messages SHALL be reported for retry
-- **AND THEN** the invocation SHALL still return its response, acknowledging every entry accepted in earlier rounds
+- **THEN** only messages without a completed outcome SHALL be reported for retry
+- **AND THEN** the invocation SHALL still return its response, acknowledging every entry accepted in completed chunks from both earlier rounds and the timed-out round
 
 #### Scenario: Sustained throttling does not dead-letter valid events
 

@@ -16,7 +16,7 @@ Dated records from the [side-effects audit](README.md). These are rationale and 
 >
 > **Throttle recovery.** Throttled entries are retried inside the invocation (full-jitter backoff, skipped under a 5-second deadline margin), then re-shown after an exponential visibility backoff, and the queue's `maxReceiveCount` is 26. All of this reschedules uncommitted commands; none of it introduces a second commit path.
 >
-> **Failure walk, widened.** A crash after a partially accepted batch now redelivers up to 10 messages instead of 1, so the duplicate window covers the batch; consumers dedupe on `idempotencyKey` as before. Delivery also reuses a confirmed-ACTIVE domain result within the liveness window, so a disable can lag up to that window on this path.
+> **Failure walk under concurrency.** The previous serial handler could also redeliver up to nine accepted records when it crashed on the tenth, so batching does not introduce a new 1-to-10 duplicate maximum. Concurrent requests change how quickly entries can commit before a crash; consumers dedupe on `idempotencyKey` as before. Delivery also reuses a confirmed-ACTIVE domain result within the liveness window, so a disable can lag up to that window on this path.
 >
 > **Decision: ENVELOPE-DRIVEN, unchanged.** EventBridge accepts an event as soon as `PutEvents` returns, and the SQS command is already the durability boundary. A stream consumer would add latency with no correctness gain—there is nothing to project.
 
