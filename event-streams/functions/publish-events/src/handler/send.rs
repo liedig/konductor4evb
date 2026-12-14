@@ -4,9 +4,10 @@
 //! message by index. Each request records its own EventBridge acceptance
 //! time, so a slow request never inflates another's latency metrics. Every
 //! send round is bounded by the invocation's remaining time minus a response
-//! reserve, and a round with no budget left sends nothing, so a slow round
-//! reports its messages for retry instead of letting the invocation time out
-//! with its accepted entries unreported. Each chunk re-confirms its domains
+//! reserve, and a round with no budget left sends nothing. A slow round
+//! reports only unresolved messages for retry and preserves completed chunk
+//! outcomes instead of letting the invocation time out with accepted entries
+//! unreported. Each chunk re-confirms its domains
 //! immediately before its request is dispatched, inside the round's time
 //! bound, so neither the first send nor a resend can deliver past a disable
 //! that landed while the batch was being prepared or another domain was
@@ -115,42 +116,38 @@ pub(crate) async fn deliver<C: Clock>(
             return outcomes;
         }
         let recheck = retries > 0 || liveness.reuses_confirmations();
-        let round = async { send_chunks(clients, liveness, pending, recheck).await };
+        let (chunk_outcomes, lost, timed_out) =
+            send_chunks(clients, liveness, pending, recheck, round_budget).await;
+        for (message_id, error) in lost {
+            outcomes.push(DeliveryOutcome::Failed { message_id, error });
+        }
         let mut throttled = Vec::new();
-        match tokio::time::timeout(round_budget, round).await {
-            Ok((chunk_outcomes, lost)) => {
-                for (message_id, error) in lost {
-                    outcomes.push(DeliveryOutcome::Failed { message_id, error });
-                }
-                for outcome in chunk_outcomes {
-                    match outcome.result {
-                        EntrySendResult::Accepted => outcomes.push(DeliveryOutcome::Delivered {
-                            sent_timestamp_ms: outcome.entry.sent_timestamp_ms,
-                            accepted_ms: outcome.accepted_ms,
-                        }),
-                        EntrySendResult::Throttled => throttled.push(outcome.entry),
-                        EntrySendResult::Failed(error) => outcomes.push(DeliveryOutcome::Failed {
-                            message_id: outcome.entry.message_id,
-                            error,
-                        }),
-                    }
-                }
+        for outcome in chunk_outcomes {
+            match outcome.result {
+                EntrySendResult::Accepted => outcomes.push(DeliveryOutcome::Delivered {
+                    sent_timestamp_ms: outcome.entry.sent_timestamp_ms,
+                    accepted_ms: outcome.accepted_ms,
+                }),
+                EntrySendResult::Throttled => throttled.push(outcome.entry),
+                EntrySendResult::Failed(error) => outcomes.push(DeliveryOutcome::Failed {
+                    message_id: outcome.entry.message_id,
+                    error,
+                }),
             }
-            Err(_elapsed) => {
-                tracing::warn!(
-                    metric = "PublishDeliveryRetry",
-                    "the invocation ran out of time during the send; reporting the round for retry"
-                );
-                outcomes.extend(
-                    round_ids
-                        .into_iter()
-                        .map(|message_id| DeliveryOutcome::Failed {
-                            message_id,
-                            error: "the invocation ran out of time during the send".to_string(),
-                        }),
-                );
-                return outcomes;
-            }
+        }
+        if timed_out {
+            tracing::warn!(
+                metric = "PublishDeliveryRetry",
+                "the invocation ran out of time during the send; reporting unresolved messages for retry"
+            );
+            outcomes.extend(
+                throttled
+                    .into_iter()
+                    .map(|entry| DeliveryOutcome::Throttled {
+                        message_id: entry.message_id,
+                    }),
+            );
+            return outcomes;
         }
         if throttled.is_empty() {
             return outcomes;
@@ -252,58 +249,91 @@ fn chunk_by_bus(entries: Vec<PreparedEntry>) -> Vec<Vec<PreparedEntry>> {
 
 /// Sends every chunk concurrently, confirming each chunk's domains
 /// immediately before its request is dispatched, so a confirmation never
-/// outlives its window across other domains' awaited reads. A task that
-/// fails to complete (panic or cancellation) takes its chunk's entries with
-/// it, so the message ids are recorded before spawning and returned alongside
-/// the outcomes; the caller reports them for retry rather than letting the
-/// event source mapping delete them unreported.
+/// outlives its window across other domains' awaited reads. The collection
+/// itself owns the round deadline: completed outcomes stay collected when
+/// another chunk stalls, and only message ids without an observed outcome
+/// are returned as lost.
 async fn send_chunks<C: Clock>(
     clients: &Clients,
     liveness: &DomainLivenessCache<C>,
     prepared: Vec<PreparedEntry>,
     recheck: bool,
-) -> (Vec<ChunkOutcome>, Vec<(String, String)>) {
+    round_budget: Duration,
+) -> (Vec<ChunkOutcome>, Vec<(String, String)>, bool) {
+    let round_ids = prepared
+        .iter()
+        .map(|entry| entry.message_id.clone())
+        .collect::<Vec<_>>();
+    let mut completed_ids = HashSet::new();
     let mut set = tokio::task::JoinSet::new();
     let mut chunk_ids: HashMap<tokio::task::Id, Vec<String>> = HashMap::new();
     let mut outcomes = Vec::new();
-    for chunk in chunk_by_bus(prepared) {
-        let chunk = if recheck {
-            let (live, rejected) = keep_entries_with_live_domains(clients, liveness, chunk).await;
-            outcomes.extend(rejected);
-            live
-        } else {
-            chunk
-        };
-        if chunk.is_empty() {
-            continue;
-        }
-        let eb = clients.eb.clone();
-        let ids = chunk
-            .iter()
-            .map(|entry| entry.message_id.clone())
-            .collect::<Vec<_>>();
-        let task = set.spawn(async move { send_chunk(&eb, chunk).await });
-        chunk_ids.insert(task.id(), ids);
-    }
     let mut lost = Vec::new();
-    while let Some(joined) = set.join_next_with_id().await {
-        match joined {
-            Ok((id, chunk_outcomes)) => {
-                chunk_ids.remove(&id);
-                outcomes.extend(chunk_outcomes);
-            }
-            Err(e) => {
-                let ids = chunk_ids.remove(&e.id()).unwrap_or_default();
-                tracing::error!(
-                    error = %e,
-                    message_ids = ?ids,
-                    "a send task failed to complete; reporting its messages for retry"
+    let collect = async {
+        for chunk in chunk_by_bus(prepared) {
+            let chunk = if recheck {
+                let (live, rejected) =
+                    keep_entries_with_live_domains(clients, liveness, chunk).await;
+                completed_ids.extend(
+                    rejected
+                        .iter()
+                        .map(|outcome| outcome.entry.message_id.clone()),
                 );
-                lost.extend(ids.into_iter().map(|id| (id, e.to_string())));
+                outcomes.extend(rejected);
+                live
+            } else {
+                chunk
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            let eb = clients.eb.clone();
+            let ids = chunk
+                .iter()
+                .map(|entry| entry.message_id.clone())
+                .collect::<Vec<_>>();
+            let task = set.spawn(async move { send_chunk(&eb, chunk).await });
+            chunk_ids.insert(task.id(), ids);
+        }
+        while let Some(joined) = set.join_next_with_id().await {
+            match joined {
+                Ok((id, chunk_outcomes)) => {
+                    chunk_ids.remove(&id);
+                    completed_ids.extend(
+                        chunk_outcomes
+                            .iter()
+                            .map(|outcome| outcome.entry.message_id.clone()),
+                    );
+                    outcomes.extend(chunk_outcomes);
+                }
+                Err(e) => {
+                    let ids = chunk_ids.remove(&e.id()).unwrap_or_default();
+                    tracing::error!(
+                        error = %e,
+                        message_ids = ?ids,
+                        "a send task failed to complete; reporting its messages for retry"
+                    );
+                    completed_ids.extend(ids.iter().cloned());
+                    lost.extend(ids.into_iter().map(|id| (id, e.to_string())));
+                }
             }
         }
+    };
+    let timed_out = tokio::time::timeout(round_budget, collect).await.is_err();
+    if timed_out {
+        lost.extend(
+            round_ids
+                .into_iter()
+                .filter(|id| !completed_ids.contains(id))
+                .map(|id| {
+                    (
+                        id,
+                        "the invocation ran out of time during the send".to_string(),
+                    )
+                }),
+        );
     }
-    (outcomes, lost)
+    (outcomes, lost, timed_out)
 }
 
 async fn send_chunk(

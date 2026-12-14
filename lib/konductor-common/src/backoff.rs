@@ -18,11 +18,16 @@ pub trait JitterSource: Send + Sync {
 /// Production jitter source backed by uuid-v4 random bytes.
 pub struct UuidJitter;
 
+fn uuid_jitter_sample(bytes: &[u8; 16]) -> u64 {
+    u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[9], bytes[7],
+    ])
+}
+
 impl JitterSource for UuidJitter {
     fn up_to(&self, max: Duration) -> Duration {
         let bytes = uuid::Uuid::new_v4();
-        let b = bytes.as_bytes();
-        let raw = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let raw = uuid_jitter_sample(bytes.as_bytes());
         max.mul_f64(raw as f64 / u64::MAX as f64)
     }
 }
@@ -152,6 +157,18 @@ mod tests {
         );
         assert_eq!(retry_delay(&HalfJitter, 2), retry_delay(&HalfJitter, 2));
         assert_eq!(visibility_backoff(&HalfJitter, 3), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn uuid_jitter_samples_exactly_eight_non_version_non_variant_bytes() {
+        let bytes = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x4f, 0x07, 0xbf, 0x08, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        assert_eq!(
+            uuid_jitter_sample(&bytes),
+            u64::from_le_bytes([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08, 0x07])
+        );
     }
 
     #[test]

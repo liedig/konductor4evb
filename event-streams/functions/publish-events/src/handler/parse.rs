@@ -36,7 +36,6 @@ pub(crate) enum ParsedRecord {
 /// acceptance instant travels as `published_at`; the millisecond timestamp
 /// derives from it wherever delivery needs one.
 pub(crate) struct ParsedMessage {
-    pub(crate) message_id: String,
     pub(crate) receipt_handle: Option<String>,
     pub(crate) receive_count: u32,
     pub(crate) published_at: DateTime<Utc>,
@@ -44,11 +43,6 @@ pub(crate) struct ParsedMessage {
 }
 
 pub(crate) fn parse_message(record: &Value) -> Result<ParsedMessage> {
-    let message_id = record
-        .get("messageId")
-        .and_then(|v| v.as_str())
-        .context("missing messageId")?
-        .to_string();
     let receipt_handle = record
         .get("receiptHandle")
         .and_then(|v| v.as_str())
@@ -89,7 +83,6 @@ pub(crate) fn parse_message(record: &Value) -> Result<ParsedMessage> {
     };
 
     Ok(ParsedMessage {
-        message_id,
         receipt_handle,
         receive_count,
         published_at,

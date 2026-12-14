@@ -156,7 +156,7 @@ async fn prepare_all<C: Clock>(
     let mut prepared = Vec::with_capacity(records.len());
     let mut failed: Vec<String> = Vec::new();
     for record in records {
-        let Some(message_id) = record
+        let Some(mut message_id) = record
             .get("messageId")
             .and_then(|v| v.as_str())
             .map(str::to_string)
@@ -165,24 +165,19 @@ async fn prepare_all<C: Clock>(
             continue;
         };
         if remaining() <= PREP_TIME_FLOOR {
-            report_unprepared(message_id, &mut failed);
+            report_prep_failure(
+                "invocation time floor reached during preparation",
+                message_id,
+                &mut failed,
+            );
             continue;
         }
-        match prepare(clients, validators, liveness, record).await {
+        match prepare(clients, validators, liveness, record, &mut message_id).await {
             Ok(entry) => prepared.push(entry),
             Err(error) => report_prep_failure(error, message_id, &mut failed),
         }
     }
     (prepared, failed)
-}
-
-fn report_unprepared(message_id: String, failed: &mut Vec<String>) {
-    tracing::error!(
-        metric = "PublishDeliveryRetry",
-        message_id,
-        "invocation time floor reached during preparation; reporting for retry"
-    );
-    failed.push(message_id);
 }
 
 fn report_prep_failure<E: std::fmt::Display>(
@@ -253,6 +248,7 @@ async fn prepare<C: Clock>(
     validators: &ValidatorCache,
     liveness: &DomainLivenessCache<C>,
     record: &Value,
+    message_id: &mut String,
 ) -> Result<PreparedEntry> {
     let message = parse::parse_message(record)?;
     let organization = env::var("ORGANIZATION").context("ORGANIZATION not set")?;
@@ -318,7 +314,7 @@ async fn prepare<C: Clock>(
         .detail(detail_json)
         .build();
     Ok(PreparedEntry {
-        message_id: message.message_id,
+        message_id: std::mem::take(message_id),
         receipt_handle: message.receipt_handle,
         receive_count: message.receive_count,
         sent_timestamp_ms: message.published_at.timestamp_millis(),
@@ -1358,9 +1354,9 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_same_bus_group_is_split_by_size() {
         set_env();
-        let two = mock!(aws_sdk_eventbridge::Client::put_events)
-            .match_requests(|req| req.entries().len() == 2)
-            .then_output(|| put_events_success_output(2));
+        let four = mock!(aws_sdk_eventbridge::Client::put_events)
+            .match_requests(|req| req.entries().len() == 4)
+            .then_output(|| put_events_success_output(4));
         let one = mock!(aws_sdk_eventbridge::Client::put_events)
             .match_requests(|req| {
                 req.entries().len() == 1
@@ -1369,16 +1365,16 @@ mod tests {
             .then_output(|| put_events_success_output(1));
         let clients = clients(
             vec![any_domain_rule("ACTIVE")],
-            vec![two.clone(), one.clone()],
+            vec![four.clone(), one.clone()],
         );
 
-        let records = (0..3)
+        let records = (0..5)
             .map(|i| {
                 legacy_record(
                     &format!("msg-{i}"),
                     &format!("key-{i}"),
                     "orders",
-                    json!({"blob": "x".repeat(100_000)}),
+                    json!({"blob": "x".repeat(220_000)}),
                 )
             })
             .collect();
@@ -1393,11 +1389,11 @@ mod tests {
         .unwrap();
 
         assert!(failures(&response).is_empty());
-        assert_eq!(two.num_calls(), 1, "two ~100 KB entries fit one request");
+        assert_eq!(four.num_calls(), 1, "four ~220 KB entries fit one request");
         assert_eq!(
             one.num_calls(),
             1,
-            "the third entry overflows into its own request"
+            "the fifth entry overflows the 1 MiB aggregate budget into its own request"
         );
     }
 
@@ -2061,6 +2057,68 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_out_chunk_does_not_discard_another_chunks_completed_outcome() {
+        set_env();
+        let fast_put = mock!(aws_sdk_eventbridge::Client::put_events)
+            .match_requests(|req| req.entries()[0].event_bus_name() == Some("acme-prod-swift-bus"))
+            .then_output(|| put_events_success_output(1));
+        let slow_put = mock!(aws_sdk_eventbridge::Client::put_events)
+            .match_requests(|req| req.entries()[0].event_bus_name() == Some("acme-prod-slow-bus"))
+            .then_output(|| put_events_success_output(1));
+        let clients = Clients {
+            ddb: mock_client!(aws_sdk_dynamodb, RuleMode::MatchAny, &[]),
+            eb: mock_client!(
+                aws_sdk_eventbridge,
+                RuleMode::MatchAny,
+                &[fast_put, slow_put],
+                |conf| conf.http_client(DelayedHttpClient::delaying(
+                    "acme-prod-slow-bus",
+                    Duration::from_secs(10)
+                ))
+            ),
+            sqs: mock_client!(aws_sdk_sqs, RuleMode::MatchAny, &[]),
+        };
+
+        let outcomes = send::deliver(
+            &clients,
+            &no_liveness_cache(),
+            &ZeroJitter,
+            vec![
+                prepared_entry_for(
+                    "msg-fast",
+                    "acme-prod-swift-bus",
+                    1_785_407_400_200,
+                    "orders",
+                ),
+                prepared_entry_for(
+                    "msg-slow",
+                    "acme-prod-slow-bus",
+                    1_785_407_400_100,
+                    "orders",
+                ),
+            ],
+            &|| Duration::from_millis(3_500),
+        )
+        .await;
+
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(
+            outcomes[0],
+            send::DeliveryOutcome::Failed {
+                message_id: "msg-slow".to_string(),
+                error: "the invocation ran out of time during the send".to_string(),
+            }
+        );
+        assert!(matches!(
+            outcomes[1],
+            send::DeliveryOutcome::Delivered {
+                sent_timestamp_ms: 1_785_407_400_200,
+                ..
+            }
+        ));
+    }
+
     /// Holds back responses to requests whose body contains `needle` with an
     /// async sleep in the HTTP layer. Mock rule closures run under the
     /// interceptor's rules mutex, so a delay there would also stall every
@@ -2266,23 +2324,43 @@ mod tests {
             .then_output(|| throttled_entry_output(1));
         let visibility = mock!(aws_sdk_sqs::Client::change_message_visibility_batch)
             .then_output(|| visibility_output());
-        let clients = clients_with_sqs(
-            vec![any_domain_rule("ACTIVE")],
-            vec![put.clone()],
-            vec![visibility.clone()],
+        let clients = clients_with_sqs(vec![], vec![put.clone()], vec![visibility.clone()]);
+        let mut entry = prepared_entry_for(
+            "msg-t",
+            "acme-prod-orders-event-bus",
+            1_785_407_400_100,
+            "orders",
         );
+        entry.receipt_handle = Some("receipt-t".to_string());
+        let budgets = std::sync::Mutex::new(std::collections::VecDeque::from([
+            Duration::from_secs(4),
+            Duration::ZERO,
+            Duration::ZERO,
+        ]));
+        let remaining = || {
+            budgets
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Duration::ZERO)
+        };
 
-        let response = handle(
+        let outcomes = send::deliver(
             &clients,
-            &validators(),
             &no_liveness_cache(),
             &ZeroJitter,
-            sqs_event_with_deadline(vec![throttle_record("msg-t", 2)], past_deadline()),
+            vec![entry],
+            &remaining,
         )
-        .await
-        .unwrap();
+        .await;
 
-        assert_eq!(failures(&response), ["msg-t"]);
+        assert_eq!(put.num_calls(), 1, "the initial throttled send occurred");
+        assert_eq!(
+            outcomes,
+            vec![send::DeliveryOutcome::Throttled {
+                message_id: "msg-t".to_string(),
+            }]
+        );
         assert_eq!(
             visibility.num_calls(),
             0,

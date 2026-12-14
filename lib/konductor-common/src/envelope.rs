@@ -7,7 +7,7 @@ use crate::error::{ControlPlaneError, ValidationExceptionField, ValidationExcept
 /// Maximum length EventBridge allows for a rule name.
 pub const RULE_NAME_MAX_LEN: usize = 64;
 
-/// Maximum size EventBridge accepts for a single PutEvents entry.
+/// Maximum size publish admission accepts for a single PutEvents entry.
 pub const PUT_EVENTS_ENTRY_MAX_BYTES: usize = 256 * 1024;
 
 /// Canonical `detail.metadata` stamped by the publish path. All three fields
@@ -235,7 +235,7 @@ impl EventEnvelope {
             return Err(validation_error(
                 "detail",
                 format!(
-                    "entry is {entry_bytes} bytes; EventBridge allows at most {PUT_EVENTS_ENTRY_MAX_BYTES}"
+                    "entry is {entry_bytes} bytes; publish admission allows at most {PUT_EVENTS_ENTRY_MAX_BYTES}"
                 ),
             ));
         }
@@ -256,6 +256,10 @@ impl EventEnvelope {
 
 /// Maximum entries EventBridge accepts in one `PutEvents` request.
 pub const PUT_EVENTS_MAX_ENTRIES_PER_REQUEST: usize = 10;
+
+/// Exclusive aggregate size budget for all entries in one `PutEvents` request.
+/// Admission separately retains [`PUT_EVENTS_ENTRY_MAX_BYTES`] per entry.
+pub const PUT_EVENTS_REQUEST_MAX_BYTES: usize = 1024 * 1024;
 
 /// The `PutEvents` entry shape: source, detail-type, bus, and the serialized
 /// detail. One definition serves both the wire format ([`EventEnvelope::entry_json`])
@@ -301,7 +305,7 @@ pub fn put_events_entry_bytes(
 
 /// Splits prepared entries — `(size in bytes, entry)` pairs — into
 /// `PutEvents` requests of at most [`PUT_EVENTS_MAX_ENTRIES_PER_REQUEST`]
-/// entries and at most [`PUT_EVENTS_ENTRY_MAX_BYTES`] in total, keeping
+/// entries and less than [`PUT_EVENTS_REQUEST_MAX_BYTES`] in total, keeping
 /// entry order. An entry that fills the budget on its own forms its own
 /// request.
 pub fn chunk_put_events_entries<T>(entries: Vec<(usize, T)>) -> Vec<Vec<T>> {
@@ -311,7 +315,7 @@ pub fn chunk_put_events_entries<T>(entries: Vec<(usize, T)>) -> Vec<Vec<T>> {
     for (size, entry) in entries {
         if !current.is_empty()
             && (current.len() >= PUT_EVENTS_MAX_ENTRIES_PER_REQUEST
-                || current_bytes + size > PUT_EVENTS_ENTRY_MAX_BYTES)
+                || current_bytes + size >= PUT_EVENTS_REQUEST_MAX_BYTES)
         {
             requests.push(std::mem::take(&mut current));
             current_bytes = 0;
@@ -845,24 +849,29 @@ mod tests {
     }
 
     #[test]
+    fn chunking_uses_the_one_mebibyte_aggregate_request_budget() {
+        let entries: Vec<(usize, usize)> = (0..10).map(|i| (90 * 1024, i)).collect();
+        let chunks = chunk_put_events_entries(entries);
+        assert_eq!(chunks, vec![(0..10).collect::<Vec<_>>()]);
+    }
+
+    #[test]
     fn chunking_splits_at_the_size_limit_keeping_order() {
-        let entries: Vec<(usize, usize)> = vec![(100_000, 0), (100_000, 1), (100_000, 2)];
+        let entries: Vec<(usize, usize)> = vec![(500_000, 0), (500_000, 1), (500_000, 2)];
         let chunks = chunk_put_events_entries(entries);
         assert_eq!(chunks, vec![vec![0, 1], vec![2]]);
     }
 
     #[test]
-    fn chunking_keeps_an_exact_fit_together() {
-        let exact = PUT_EVENTS_ENTRY_MAX_BYTES - 100_000;
-        let entries: Vec<(usize, usize)> = vec![(100_000, 0), (exact, 1)];
+    fn chunking_does_not_admit_an_aggregate_of_one_mebibyte() {
+        let entries: Vec<(usize, usize)> = vec![(500_000, 0), (1024 * 1024 - 500_000, 1)];
         let chunks = chunk_put_events_entries(entries);
-        assert_eq!(chunks, vec![vec![0, 1]]);
+        assert_eq!(chunks, vec![vec![0], vec![1]]);
     }
 
     #[test]
-    fn a_single_entry_at_the_size_limit_gets_its_own_request() {
-        let entries: Vec<(usize, usize)> =
-            vec![(100, 0), (PUT_EVENTS_ENTRY_MAX_BYTES, 1), (100, 2)];
+    fn a_single_entry_at_the_aggregate_size_limit_gets_its_own_request() {
+        let entries: Vec<(usize, usize)> = vec![(100, 0), (1024 * 1024, 1), (100, 2)];
         let chunks = chunk_put_events_entries(entries);
         assert_eq!(chunks, vec![vec![0], vec![1], vec![2]]);
     }
