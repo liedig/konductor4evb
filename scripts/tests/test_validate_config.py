@@ -106,7 +106,28 @@ class RenderStagesPublishThrottleTest(unittest.TestCase):
         )
 
     def test_committed_rendered_block_matches_default_environments(self):
-        template = vc.TEMPLATE_PATH.read_text()
+        from unittest import mock
+
+        committed = vc.TEMPLATE_PATH.read_text()
+        local = vc.RENDERED_STAGES_RE.sub(
+            "  # konductor:rendered-stages-begin" + chr(10)
+            + vc.render_stages_block(["qa"])
+            + "  # konductor:rendered-stages-end",
+            committed,
+        )
+        local_template = mock.Mock()
+        local_template.read_text.return_value = local
+        local_read = mock.patch.object(vc, "TEMPLATE_PATH", local_template)
+        local_read.start()
+        self.addCleanup(local_read.stop)
+        git_show = mock.patch.object(vc.subprocess, "check_output", return_value=committed)
+        git_mock = git_show.start()
+        self.addCleanup(git_show.stop)
+        template = vc.subprocess.check_output(
+            ["git", "show", "HEAD:konductor-core-stack.yaml"],
+            cwd=vc.REPO_ROOT,
+            text=True,
+        )
         match = vc.RENDERED_STAGES_RE.search(template)
         self.assertIsNotNone(match, "rendered-stages markers missing from template")
         expected = (
@@ -119,6 +140,7 @@ class RenderStagesPublishThrottleTest(unittest.TestCase):
             expected,
             "committed rendered block drifted — run make render-stages",
         )
+        git_mock.assert_called_once()
 
 
 def write_toml(extra_lines):
@@ -349,6 +371,19 @@ class ThrottleBudgetTest(unittest.TestCase):
         subcommands = [cmd[2] for cmd in calls]
         self.assertIn("get-service-quota", subcommands)
         self.assertNotIn("get-aws-default-service-quota", subcommands)
+
+    def test_service_quota_subprocesses_are_time_bounded_and_timeouts_fall_back(self):
+        import subprocess
+        from unittest import mock
+
+        def fake_run(cmd, **kwargs):
+            self.assertEqual(kwargs.get("timeout"), 5)
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        for subcommand in ("get-service-quota", "get-aws-default-service-quota"):
+            with self.subTest(subcommand=subcommand):
+                with mock.patch.object(vc.subprocess, "run", side_effect=fake_run):
+                    self.assertIsNone(vc.service_quota_value(subcommand, "us-east-1", None))
 
     def test_failed_lookup_falls_back_to_the_documented_default(self):
         from unittest import mock

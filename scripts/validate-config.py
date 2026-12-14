@@ -447,6 +447,7 @@ def drift_guard(cfg, stack_name, region, profile, stack_fixture, skip_aws):
 
 APIGW_THROTTLE_QUOTA_CODE = "L-8A5B8E43"
 APIGW_THROTTLE_QUOTA_DEFAULT = 10000
+SERVICE_QUOTA_TIMEOUT_SECONDS = 5
 CONTROL_PLANE_RATE = 50
 CONTROL_PLANE_BURST = 100
 
@@ -496,8 +497,14 @@ def service_quota_value(subcommand, region, profile):
     if profile:
         cmd += ["--profile", profile]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    except FileNotFoundError:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=SERVICE_QUOTA_TIMEOUT_SECONDS,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
         return None
