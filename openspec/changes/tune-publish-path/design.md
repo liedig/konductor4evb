@@ -29,14 +29,9 @@ See proposal.md (Why) for the benchmark and the bottlenecks. The current shape t
 
 ## Decisions
 
-### 1. Publish throttle as a method-level setting that references parameters
+### 1. Aggregate publish capacity
 
-Each authoring stage and each rendered stage gets a second `MethodSettings` entry: `ResourcePath: "/~1publish"`, `HttpMethod: POST`, with `ThrottlingRateLimit` and `ThrottlingBurstLimit` set by `Ref` to the new `PublishThrottleRateLimit` and `PublishThrottleBurstLimit` parameters. A method-level setting overrides the stage-wide `/*` entry for that method only, so every other route keeps 50 rps and a burst of 100. `render_stages_block` emits `{ Ref: PublishThrottleRateLimit }` rather than literal numbers. The rendered block therefore still depends only on the environment list, and changing a throttle value is a parameter update with no re-render.
-
-- *Alternative: render literal values from the settings.* Rejected. A setting change would then also need a re-render, which ties the rendered block to the settings.
-- *Alternative: usage plans.* Rejected. Usage plans need API keys and do not fit the OAuth and IAM callers.
-- **Why 2,000 and 1,000:** stage and method throttles are ceilings, not reservations. Every REST, HTTP, and WebSocket API in the account shares one account throttle per Region. By default that is 10,000 rps with a burst of 5,000, and in some newer Regions it is 2,500 with a burst of 1,250. AWS sets the burst from the rate, and operators cannot request a different burst. With the defaults and three environments, one stage at its full publish rate plus every stage's control-plane ceiling — counted per method bucket, 53 throttled methods × 50 rps × 3 environments = 7,950 rps — comes to 9,950 rps: the theoretical worst case just fits the 10,000 rps standard quota, and real control-plane traffic runs far below the per-method ceilings, leaving the console, the domain-state endpoint an operator needs to stop a runaway publisher, and other APIs in the account their share. 2,000 rps is twice the benchmark's 1,000 messages per second. Operators can raise it, and decision 9 warns at deploy time when a configured value no longer fits.
-- *Alternative: the account defaults (10,000 rps, burst 5,000) as the per-stage default.* Rejected. A single stage could take the whole account bucket and starve every other route.
+Each authoring and rendered stage retains its publish method setting through the two template parameters. Defaults are 1,000 rps and burst 500. Two API surfaces × three environments cap aggregate at 6,000 rps. Literal rendering and usage plans remain rejected. Independent 2,000-rps stages are rejected because six stages could exhaust the shared account bucket before authorization.
 
 ### 2. Admission concurrency cap is conditional, with 0 meaning uncapped
 
@@ -127,22 +122,12 @@ Alarms:
 
 The log lines carry no data, principal, or token fields.
 
-### 9. Throttle budget check in pre-deployment validation
+### 9. Aggregate quota enforcement and critical control-plane isolation
 
-A new `throttle_budget` check in `validate-config.py` runs as part of normal validation. It counts `S = 2 × len(environments)` stages, each with a publish limit (rate `R`, burst `B`). API Gateway applies the stage-wide `/*` throttle independently to every method, so every stage's control-plane ceiling is its method count `M` (53 per environment today: 35 OAuth plus 18 IAM control-plane methods, counted from the OpenAPI contracts each time the check runs) times 50 rps, and the per-environment control-plane ceiling is `M × 50` rps and `M × 100` burst.
+Validation computes aggregate = 2 × environment count × per-stage publish rate, then requires aggregate + 4,000 rps <= observed account quota. The default is 6,000 + 4,000 = 10,000. Undersized observation returns a validation error naming all three values. The existing two Service Quotas calls each retain their five-second timeout. If the applied quota cannot be observed, validation returns no capacity error and warns that the prerequisite is unverified; neither an AWS default nor the documented default is treated as an observation.
 
-- **Warning (validation still passes):** printed when `R + M·50·E` (one stage at its publish rate plus every stage's control-plane ceiling, `E` = environment count) exceeds the account rate quota `Q`, or when `B > Q/2` (the publish burst alone exceeds the estimated account burst). This is the case where one runaway stage can starve every other route. The warning names the publish throttle settings, the environment count, and both sides of the comparison.
-- **Burst scope:** the burst warning covers the publish setting alone, because the control-plane burst ceiling (`M × 100` per environment) exceeds the `Q/2` estimate for even one environment — counting it would fire the warning on every deployment, and a warning that always fires gets ignored.
-- **Note (always printed):** the all-stages total — every stage's publish limit plus every stage's control-plane ceiling — `S·R + M·50·E` rps and `S·B + M·100·E` burst, against `Q` and `Q/2`. It also says that other APIs in the account are not counted. With the defaults and three environments, the note reads 19,950 rps and 21,900 burst against 10,000 and 5,000.
-- **Quota source:** the check follows the script's existing pattern of `aws` CLI calls with a fixture flag. It reads the applied quota with `aws service-quotas get-service-quota --service-code apigateway --quota-code L-8A5B8E43`, then falls back to `get-aws-default-service-quota`, saying so when it does. Each advisory lookup has a 5-second subprocess timeout. If neither works (CLI missing, timeout, access denied, or `--skip-aws-checks`), it uses 10,000 and says so. A `--quota-fixture` flag supplies the value in tests, like `--ses-fixture` and `--stack-fixture`.
-- **Burst estimate:** AWS does not expose the account burst as a quota and derives it from the rate. Both published default pairs (10,000/5,000 and 2,500/1,250) have a 2:1 ratio, so the check uses `Q/2` and says it is an estimate.
-- **Output:** a new `warn()` helper prints `WARNING: …` to stderr. Warnings never change the exit code, so `make deploy-core` proceeds.
+ControlPlaneReservedConcurrency defaults to 10 and is referenced by all 14 non-publish API-backed functions and OAuthAuthorizerFunction. DomainStateFunction performs the disable directly (DynamoDB update and EventBridge emission), starts no workflow, and invokes no Lambda, so OAuth authorizer plus DomainStateFunction is the complete disable call path. IAM has no disable route. Publish admission is excluded. Default reservations total 150; account quota must leave at least Lambda's required 100 unreserved executions after all Regional reservations.
 
-Alternatives considered:
-
-- *Fail validation.* Rejected. An operator may set a high value on purpose, for example after raising the quota or when only one stage carries traffic.
-- *Warn on the all-stages total.* Rejected. With the defaults it fires on every three-environment deployment, and a warning that always fires gets ignored.
-- *Per-environment publish limits.* Deferred, as decided earlier. The check makes the shared-budget trade-off visible in the meantime.
 ### 10. Side-effects classification
 
 **`publish-events` (delivery):**
@@ -168,7 +153,7 @@ Both records in `docs/development/side-effects/publishing.md` get dated updates.
 ## Risks / Trade-offs
 
 - [Uncapped admission scale-out multiplies cold `DescribeSchema` calls, and a low Schemas quota answers `503`] → The optional cap, the `PublishAdmissionUnavailableAlarm` that already exists, and `service-quotas.md` guidance on sizing the cap from the Schemas rate. The schema read model change removes the registry from the hot path.
-- [Uncapped admission can consume account concurrency that other functions need] → The account quota is raisable and documented as the main limit, and the cap is there when isolation matters.
+- [Uncapped admission can consume account concurrency that other functions need] → Reserved concurrency protects every non-publish API handler and OAuth authorizer; operators must keep at least 100 unreserved executions after all Regional reservations.
 - [Disable is no longer immediate, so publishes for up to one window (default 5 min) still deliver] → The window is configurable, and 0 restores per-request reads. The behavior change appears in the CHANGELOG, `domain-statuses.md`, `publish-validation.md`, and the publishing guide.
 - [`maxReceiveCount` 26 makes non-throttle failures, such as a malformed or `INACTIVE` message, take about 13 min instead of about 90 s to reach the DLQ] → Accepted. Admission makes such messages rare, and the new queue-age and DLQ alarms make them visible.
 - [Partial-batch crash widens the duplicate window from 1 to up to 10 events] → At-least-once delivery is already the contract, and consumers dedupe on `idempotencyKey`.

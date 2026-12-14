@@ -2,8 +2,8 @@
 
 ## 1. Decision record and changelog
 
-- [x] 1.1 Add `docs/decisions/tune-publish-path.md`. It records the publish method throttle and its 2,000 rps / 1,000 burst default against the shared account throttle, the throttle budget warning, the conditional admission cap, delivery `MaximumConcurrency` versus reserved concurrency, batched delivery, the throttle-recovery budget (`maxReceiveCount` 26), the ACTIVE-only liveness window, and the rejected alternatives from design.md. Use the existing record format: recorded date, change ID, area, status, Decision and rationale, Evidence. Index it under "Event contracts and delivery" in `docs/decisions/README.md`. Verify that the index link resolves with `mkdocs build --strict`.
-- [x] 1.2 Add an `Unreleased` entry to `CHANGELOG.md`. It covers the dedicated publish throttle (default 2,000 rps with a burst of 1,000 per stage), the deploy-time throttle budget warning, the uncapped admission default and the optional cap, bounded delivery concurrency, batched delivery, throttle recovery, the five new settings, the new metrics and alarms, and the behavior change that disable now stops publishing within the domain liveness window (default 5 minutes). Verify that the entry sits under `## Unreleased` and names every new setting.
+- [x] 1.1 Add `docs/decisions/tune-publish-path.md`. It records the publish method throttle and its 1,000 rps / 500 burst default and 6,000-rps aggregate against the shared account throttle, aggregate quota enforcement, critical control-plane reservations, the conditional admission cap, delivery `MaximumConcurrency` versus reserved concurrency, batched delivery, the throttle-recovery budget (`maxReceiveCount` 26), the ACTIVE-only liveness window, and the rejected alternatives from design.md. Use the existing record format: recorded date, change ID, area, status, Decision and rationale, Evidence. Index it under "Event contracts and delivery" in `docs/decisions/README.md`. Verify that the index link resolves with `mkdocs build --strict`.
+- [x] 1.2 Add an `Unreleased` entry to `CHANGELOG.md`. It covers the dedicated publish throttle (default 1,000 rps with a burst of 500 per stage), deploy-time aggregate quota enforcement and unverified-quota warning, critical control-plane reserved concurrency, the uncapped admission default and the optional cap, bounded delivery concurrency, batched delivery, throttle recovery, the six new settings, the new metrics and alarms, and the behavior change that disable now stops publishing within the domain liveness window (default 5 minutes). Verify that the entry sits under `## Unreleased` and names every new setting.
 
 ## 2. Shared library (`konductor-common`)
 
@@ -99,7 +99,7 @@
 ## 5. Infrastructure and configuration
 
 - [x] 5.1 Core stack. Write the failing template tests first in a new `scripts/tests/test_publish_path_template.py`, following the existing template-reading tests, and run them. The tests check that:
-  - the five parameters exist with their defaults and bounds: `PublishThrottleRateLimit` 2000, `PublishThrottleBurstLimit` 1000, `PublishAdmissionConcurrencyCap` 0, `PublishDeliveryMaxConcurrency` 50 (2-1000), and `DomainLivenessCacheSeconds` 300 (0-900),
+  - the five parameters exist with their defaults and bounds: `PublishThrottleRateLimit` 1000, `PublishThrottleBurstLimit` 500, `ControlPlaneReservedConcurrency` 10, `PublishAdmissionConcurrencyCap` 0, `PublishDeliveryMaxConcurrency` 50 (2-1000), and `DomainLivenessCacheSeconds` 300 (0-900),
   - both authoring stages keep `/*` at 50 rps / 100 burst and add a `/~1publish` `POST` setting that references the throttle parameters,
   - admission `ReservedConcurrentExecutions` is the `HasPublishAdmissionConcurrencyCap` `!If` with `AWS::NoValue`,
   - `SqsTrigger` has `ScalingConfig.MaximumConcurrency` referencing its parameter,
@@ -116,23 +116,16 @@
 
   Then update `render_stages_block` and regenerate the committed block with `make render-stages`. Verify with `uv run --with pytest --with pyyaml pytest scripts/tests/test_validate_config.py`.
 - [x] 5.3 Settings. Write the failing tests first in `scripts/tests/test_validate_config.py`, and run them:
-  - the five snake_case settings (`publish_throttle_rate_limit`, `publish_throttle_burst_limit`, `publish_admission_concurrency_cap`, `publish_delivery_max_concurrency`, `domain_liveness_cache_seconds`) are accepted and render into `--render` overrides under their parameter names as updateable settings,
+  - the six snake_case settings (`publish_throttle_rate_limit`, `publish_throttle_burst_limit`, `control_plane_reserved_concurrency`, `publish_admission_concurrency_cap`, `publish_delivery_max_concurrency`, `domain_liveness_cache_seconds`) are accepted and render into `--render` overrides under their parameter names as updateable settings,
   - non-integer values and booleans are rejected,
   - out-of-range values are rejected: rate < 1, burst < 0, cap < 0, delivery outside 2-1000, liveness outside 0-900.
 
   Then extend `SETTINGS`, type checking, and bounds in `scripts/validate-config.py`, and add commented defaults to `konductor-platform.toml.example`. Verify with `uv run --with pytest --with pyyaml pytest scripts/tests/test_validate_config.py`.
-- [x] 5.4 Throttle budget warning. Write the failing tests first in `scripts/tests/test_validate_config.py`, and run them:
-  - with the default throttle, three environments, and a 10,000 quota fixture, there is no warning, and the note reports 19,950 rps and a 21,900 burst (every stage's publish limit plus every stage's per-method control-plane ceiling) against 10,000 and 5,000,
-  - with a 2,500 quota fixture, a rate warning names the publish throttle settings, the environment count, and 9,950 against 2,500,
-  - a publish burst above half the quota gives a burst warning naming the burst setting alone (the control-plane burst ceiling already exceeds the estimate, so it is not counted there),
-  - warnings leave the exit code at 0, and `--render` output is unchanged,
-  - an applied quota is preferred over the AWS default quota,
-  - a failed lookup, a 5-second subprocess timeout, `--skip-aws-checks`, and an applied-quota read failure that falls back to the AWS default, each fall back with a note saying so.
-
-  Then add the `warn()` helper, the `throttle_budget` check (`get-service-quota` for `L-8A5B8E43`, then `get-aws-default-service-quota`, then 10,000), and the `--quota-fixture` flag to `scripts/validate-config.py`. Verify with `uv run --with pytest --with pyyaml pytest scripts/tests/test_validate_config.py`.
+- [x] 5.4 Aggregate quota enforcement. RED tests prove six default stages total 6,000 rps and fit exactly 10,000 with 4,000 headroom, fail at 9,999, cover custom environment/rate combinations and both API surfaces, and report aggregate, required, and observed values. Existing five-second timeout tests remain green. Unknown quota warns unverified without failing. GREEN validation enforces the observed quota.
+- [x] 5.4a Critical control-plane reservations. RED template tests enumerate every non-publish API-backed function plus OAuthAuthorizerFunction and verify the configured default-10 reservation, domain-disable authorizer/handler coverage, and uncapped default admission with optional cap. GREEN template wiring passes.
 - [x] 5.5 Update the configuration and quota documentation:
-  - **`docs/reference/configuration.md`:** five settings rows and "Why these bounds" entries, including that a cap of 0 means uncapped and that a liveness window of 0 means a read on every request.
-  - **`docs/operations/configure-platform.md`:** where to set them, what the throttle budget warning and note mean, and that the quota lookup needs `servicequotas:GetServiceQuota` and `servicequotas:GetAWSDefaultServiceQuota`.
+  - **`docs/reference/configuration.md`:** six settings rows and "Why these bounds" entries, including that a cap of 0 means uncapped and that a liveness window of 0 means a read on every request.
+  - **`docs/operations/configure-platform.md`:** where to set them, what aggregate quota enforcement and the unverified warning mean, and that the quota lookup needs `servicequotas:GetServiceQuota` and `servicequotas:GetAWSDefaultServiceQuota`.
   - **`docs/operations/service-quotas.md`:** the publish path's remaining limits (account Lambda concurrency, the account API Gateway throttle shared by every stage, and the `PutEvents` quota); the throttle budget math (one stage's publish limit plus every stage's control-plane limit, and the all-stages total, against the rate and the estimated half-rate burst), including subtracting other workloads in the account; sizing guidance for the publish throttle, delivery concurrency, and the admission cap against the Schemas rate; and the outdated "self-throttles the stage to 50 rps / 100 burst" row.
   - **`docs/guides/publishing-events.md`:** where `429` now comes from.
   - **`docs/reference/documentation-discrepancies.md`:** a D34 entry for the undercounted per-instance activation burst in `service-quotas.md`, reported rather than silently fixed.

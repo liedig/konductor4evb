@@ -51,10 +51,14 @@ oauth_logout_urls = ["http://localhost:3000/logout"]
 
 # --- Publish-path capacity (all updateable) ---
 # Dedicated POST /publish throttle per stage of both APIs; every other route
-# keeps 50 rps / burst 100. Validation warns when a raised value no longer
-# fits the account API Gateway throttle quota (docs/operations/service-quotas.md).
-# publish_throttle_rate_limit = 2000   # >= 1 requests per second per stage
-# publish_throttle_burst_limit = 1000  # >= 0
+# keeps 50 rps / burst 100. Validation requires aggregate publish rate plus
+# 4,000 rps headroom to fit the observed account API Gateway quota.
+# publish_throttle_rate_limit = 1000   # >= 1 requests per second per stage
+# publish_throttle_burst_limit = 500   # >= 0
+# Reserved concurrency for every non-publish control-plane API Lambda and
+# the OAuth authorizer. Default 15 reservations x 10 = 150; keep the account
+# unreserved pool at least 100 after all reservations in the Region.
+# control_plane_reserved_concurrency = 10  # >= 1
 # Reserved concurrency for publish admission. 0 (default) = uncapped: admission
 # draws from the account's shared Lambda pool.
 # publish_admission_concurrency_cap = 0  # >= 0

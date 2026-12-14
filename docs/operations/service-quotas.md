@@ -202,60 +202,36 @@ If a provisioning still fails after retry exhaustion (sustained throttling, for 
 ## The publish throttle budget
 
 Every API and stage in the platform account shares one API Gateway account
-throttle **per Region**: 10,000 requests per second with a burst of 5,000 by
-default (some newer Regions default to 2,500 / 1,250), adjustable as quota
-`apigateway` / `L-8A5B8E43`. AWS derives the account burst from the rate and
-does not expose it as a separate quota; both published default pairs have a
-2:1 ratio, so the budget below estimates the burst as half the rate.
+throttle per Region (quota `apigateway` / `L-8A5B8E43`). Each environment
+has one publish stage on both the OAuth and IAM APIs, so E environments have
+S = 2 × E publish stages. With per-stage rate R, validation requires:
 
-Konductor sets its own ceilings inside that budget. `POST /publish` has a
-dedicated method-level throttle on every environment stage of both APIs
-(`publish_throttle_rate_limit` R, `publish_throttle_burst_limit` B; defaults
-2,000 rps / 1,000 burst), and every other route keeps the stage-wide
-50 rps / 100 burst. API Gateway applies that stage-wide throttle
-independently to **every method**, not as one shared bucket per stage, so a
-stage's control-plane ceiling is its method count times 50 rps. With the
-current contracts that is 53 buckets per environment (35 control-plane
-methods on the OAuth surface, 18 on the IAM surface; the validator counts
-the operations in the OpenAPI contracts each time it runs). With E
-environments (S = 2 × E stages), `make validate-config` checks the budget at
-deploy time:
+```text
+S × R + 4,000 rps non-publish/control-plane headroom <= observed account quota
+```
 
-- **Warning (validation still passes):** one stage at its full publish rate
-  plus every stage's control-plane ceiling exceeds the account quota —
-  `R + 53 × 50 × E > Q` (with the default three environments, the
-  control-plane ceiling is 7,950 rps, so the default publish rate of 2,000
-  just fits the 10,000 rps quota at 9,950) — or the publish burst alone
-  exceeds the estimated account burst, `B > Q / 2`. The burst check isolates
-  the publish setting because the control-plane burst ceiling
-  (53 × 100 per environment) already exceeds the estimate for even one
-  environment; counting it would fire the warning on every deployment. This
-  is the case where one runaway stage can starve every other route in the
-  account, including the domain-state endpoint an operator needs to stop a
-  runaway publisher.
-- **Note (always printed):** the all-stages total — every stage's publish
-  limit plus every stage's control-plane ceiling —
-  `S × R + 53 × 50 × E` rps and `S × B + 53 × 100 × E` burst, against `Q`
-  and `Q / 2`. With the defaults and three environments the note reads
-  19,950 rps and 21,900 burst against 10,000 and 5,000. Other APIs in the
-  account are not counted — subtract their expected traffic when sizing the
-  publish throttle.
+The default R is 1,000 rps with burst 500. Three environments therefore
+produce six stages and a 6,000-rps aggregate, requiring a 10,000-rps observed
+quota. Validation fails at 9,999 rps or below and reports the configured
+aggregate, required quota, and observed quota. Other APIs in the account are
+not counted; raise the quota or lower R when they need additional capacity.
 
 The check reads the applied quota with
 `aws service-quotas get-service-quota --service-code apigateway --quota-code L-8A5B8E43`,
-falls back to `get-aws-default-service-quota`, and then to the documented
-10,000 rps default, saying which it used. Reading the quota needs
-`servicequotas:GetServiceQuota` and `servicequotas:GetAWSDefaultServiceQuota`.
-Request an increase in the Service Quotas console (or with
-`request-service-quota-increase`) for quota code `L-8A5B8E43` in the
-deployment Region before raising the publish throttle beyond the budget.
+with a five-second timeout, then attempts `get-aws-default-service-quota`.
+If the applied quota cannot be observed, validation does not invent a new
+failure: it retains the fallback but explicitly warns that the 10,000-rps
+prerequisite is unverified. The AWS default does not verify the account's
+applied quota. These reads need `servicequotas:GetServiceQuota` and
+`servicequotas:GetAWSDefaultServiceQuota`.
 
 The publish path's remaining limits, in the order traffic meets them:
 
 | Limit | Setting or quota | Default | Sizing guidance |
 |---|---|---|---|
-| Publish throttle per stage | `publish_throttle_rate_limit` / `publish_throttle_burst_limit` | 2,000 rps / 1,000 burst | Twice the observed 1,000 msg/s benchmark; raise after raising `L-8A5B8E43` |
+| Publish throttle per stage | `publish_throttle_rate_limit` / `publish_throttle_burst_limit` | 1,000 rps / 500 burst | Aggregate across every stage is capped by validation; raise only with account quota headroom |
 | Account API Gateway throttle | `apigateway` / `L-8A5B8E43` | 10,000 rps / 5,000 burst per Region | Shared by every API in the account; the budget check above guards it |
+| Control-plane Lambda isolation | `control_plane_reserved_concurrency` | 10 per function, 150 total | Reserves every non-publish API handler plus OAuth authorizer, including domain-disable; keep at least 100 unreserved after every regional reservation |
 | Admission Lambda concurrency | `publish_admission_concurrency_cap` | 0 (uncapped) | Uncapped admission draws from the account pool; each cold instance fetches its schemas from the registry, so size a cap against the Schemas API rate if a sharp scale-out risks fail-closed `503`s |
 | Delivery concurrency | `publish_delivery_max_concurrency` | 50 (range 2–1000) | Enforced by the event source mapping so a saturated consumer builds a queue backlog instead of an invocation storm; size against the Region's `PutEvents` quota |
 | EventBridge `PutEvents` | `events` / `L-9B653E91` | per Region (see [Data-plane throughput](#data-plane-throughput-traffic-not-counts)) | When admission outruns this quota, admitted events queue and drain at the EventBridge rate (`202` still means owned); the `konductor-publish-queue-age-alarm` (oldest message over 300 s) signals a sustained deficit |
@@ -281,7 +257,7 @@ The following limits usually require no adjustment for initial deployments.
 |---|---|---|---|
 | Lambda | Account concurrent executions | 1,000 (new accounts sometimes start lower—verify) | 13 functions share the pool; SQS-triggered handlers scale with command volume |
 | Step Functions | Open standard executions | 1,000,000 | One execution per registration/approval/provisioning/subscription operation |
-| API Gateway | Account throttle | 10,000 RPS per Region, requestable (`apigateway` / `L-8A5B8E43`) | Shared by every API and stage in the account. `/publish` has a dedicated method throttle (2,000 rps / 1,000 burst per stage by default); other routes self-throttle to 50 rps / 100 burst — see [The publish throttle budget](#the-publish-throttle-budget) |
+| API Gateway | Account throttle | 10,000 RPS per Region, requestable (`apigateway` / `L-8A5B8E43`) | Shared by every API and stage in the account. `/publish` has a dedicated method throttle (1,000 rps / 500 burst per stage by default); other routes self-throttle to 50 rps / 100 burst — see [The publish throttle budget](#the-publish-throttle-budget) |
 | DynamoDB | Tables | 2,500 | 2 tables, on-demand |
 | IAM | Roles | 1,000 | ~8 platform roles, fixed |
 | CloudFormation | Resources per stack | 500 | Core stack ≈ 70 |

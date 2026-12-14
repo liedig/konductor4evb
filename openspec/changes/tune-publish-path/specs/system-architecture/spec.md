@@ -20,7 +20,7 @@ The platform SHALL classify every customer-supplied setting as fixed-at-setup or
 
 #### Scenario: Publish-path capacity settings change by redeployment
 
-- **WHEN** an operator redeploys with new publish throttle rate or burst, admission concurrency cap, delivery concurrency limit, or domain liveness window
+- **WHEN** an operator redeploys with new publish throttle rate or burst, control-plane reserved concurrency, admission concurrency cap, delivery concurrency limit, or domain liveness window
 - **THEN** the new values SHALL be validated
 - **AND THEN** the update SHALL apply without a fixed-at-setup rejection
 
@@ -55,42 +55,26 @@ The platform SHALL validate every contract setting before deployment and report 
 
 ## ADDED Requirements
 
-### Requirement: Publish throttle budget warning
+### Requirement: Aggregate publish quota enforcement
 
-Pre-deployment validation SHALL compare the configured API Gateway limits with the account's API Gateway throttle quota in the deployment Region, counting the stage-wide control-plane throttle per method bucket. It SHALL warn, without failing, when one stage's publish rate plus every stage's control-plane ceiling exceeds the account rate, or when the publish burst alone exceeds the estimated account burst. It SHALL also report the total of every stage's limits against the quota as a note.
+Validation SHALL fail unless aggregate publish rate across both API surfaces plus 4,000-rps headroom fits the observed Regional account throttle. Errors SHALL report aggregate, required, and observed quota. An unavailable bounded lookup SHALL remain non-fatal with an explicit unverified warning.
 
-#### Scenario: Control-plane capacity is counted per method bucket
+#### Scenario: Default configuration fits exact boundary
 
-- **WHEN** validation computes every stage's control-plane ceiling
-- **THEN** it SHALL multiply the per-method stage-wide limit by the number of methods the API contracts define, because API Gateway applies the stage throttle to every method independently
-- **AND THEN** the burst warning SHALL cover the publish setting alone, because the control-plane burst ceiling exceeds the estimated account burst for any environment count and a warning that always fires gets ignored
+- **WHEN** six stages each publish at 1,000 requests per second and the observed quota is 10,000
+- **THEN** validation SHALL accept 6,000 plus 4,000 headroom at the exact boundary
 
-#### Scenario: Default configuration fits the default account quota
+#### Scenario: Undersized observed quota fails
 
-- **WHEN** validation runs with the default publish throttle, the default three environments, and an account throttle quota of 10,000 requests per second
-- **THEN** validation SHALL NOT warn about the throttle budget
-- **AND THEN** it SHALL report that all stages at their limits total 19,950 requests per second with a burst of 21,900, against an account quota of 10,000 with an estimated burst of 5,000
+- **WHEN** the same default configuration observes a 9,999-rps quota
+- **THEN** validation SHALL fail and report aggregate 6,000, required quota 10,000, and observed quota 9,999
 
-#### Scenario: One stage can exceed a lower account quota
+#### Scenario: Custom environment count and rate
 
-- **WHEN** validation runs with the default publish throttle and three environments, and the account throttle quota is 2,500 requests per second
-- **THEN** validation SHALL warn that one stage's publish rate plus every stage's control-plane ceiling (7,950 requests per second) exceeds the account rate quota of 2,500
-- **AND THEN** the warning SHALL name the publish throttle settings, and validation SHALL NOT fail
+- **WHEN** two environments on both API surfaces use 750 rps per stage
+- **THEN** aggregate SHALL be 3,000 and required quota SHALL be 7,000
 
-#### Scenario: The publish burst alone exceeds the estimated account burst
+#### Scenario: Quota cannot be observed
 
-- **WHEN** validation runs with a publish burst above half the account rate quota
-- **THEN** validation SHALL warn that the publish burst setting alone can exceed the estimated account burst
-- **AND** the account burst SHALL be estimated as half the account rate quota, because AWS derives the burst from the rate quota
-- **AND THEN** the warning SHALL name the publish throttle settings, and validation SHALL NOT fail
-
-#### Scenario: Quota cannot be read
-
-- **WHEN** the account's applied throttle quota cannot be read but the AWS default quota is readable
-- **THEN** validation SHALL compare against the AWS default quota and SHALL report that it fell back to it
-- **AND THEN** when neither can be read, it SHALL compare against the documented default of 10,000 requests per second and report that it used the default
-
-#### Scenario: Warnings do not block deployment
-
-- **WHEN** validation finds only throttle budget warnings
-- **THEN** validation SHALL succeed, and deployment through the supported path SHALL proceed
+- **WHEN** neither Service Quotas lookup observes the applied quota, including timeout
+- **THEN** validation SHALL preserve its non-fatal fallback and warn that the 10,000-rps prerequisite is unverified

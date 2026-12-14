@@ -377,6 +377,17 @@ class ThrottleBudgetTest(unittest.TestCase):
         self.assertIn("10,000", quota_note)
         self.assertIn("unverified", quota_note)
 
+    def test_supported_path_warns_unverified_quota_without_failing(self):
+        import subprocess
+        result = subprocess.run([
+            sys.executable, str(MODULE), write_toml(""), "--region", "us-east-1",
+            "--skip-aws-checks", "--render",
+        ], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WARNING", result.stderr)
+        self.assertIn("10,000", result.stderr)
+        self.assertIn("unverified", result.stderr)
+
     def test_quota_fixture_wins(self):
         quota, quota_note = vc.account_throttle_quota("us-east-1", None, 2500, False)
         self.assertEqual(quota, 2500)

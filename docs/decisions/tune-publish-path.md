@@ -30,36 +30,30 @@ events.
 Five levers, all operator-tunable through the
 [platform configuration](../reference/configuration.md):
 
-1. **Dedicated publish throttle.** `POST /publish` gets a method-level
-   throttle on every environment stage of both APIs
-   (`publish_throttle_rate_limit` 2,000 rps, `publish_throttle_burst_limit`
-   1,000, per stage). Method-level settings override the stage-wide entry for
-   that method only, so every other route keeps 50 rps / 100 burst as a
-   backstop. Stage and method throttles are ceilings against the account's
-   shared, per-Region API Gateway throttle (10,000 rps / 5,000 burst by
-   default, adjustable), not reservations. *Rejected alternatives:* literal
-   rendered values (a setting change would then need a re-render), usage
-   plans (require API keys, do not fit OAuth/IAM callers), and account
-   defaults as the per-stage value (one stage could starve every other
-   route).
-2. **Deploy-time throttle budget warning.** `make validate-config` compares
-   the configured limits against the account API Gateway throttle quota
-   (`L-8A5B8E43`, read through Service Quotas with the documented 10,000 rps
-   fallback). It warns — never fails — when one stage at its publish limit
-   plus every stage's control-plane ceiling exceeds the account rate. API
-   Gateway applies the stage-wide `/*` throttle independently to every
-   method, so the control-plane ceiling is the method count (53 per
-   environment, counted from the two OpenAPI contracts at validation time) times
-   50 rps, not one shared 50-rps bucket per stage. The burst warning isolates
-   the publish setting (`B > Q/2`), because the control-plane burst ceiling
-   already exceeds the estimated account burst for even one environment and
-   counting it would fire on every deployment. The check always notes the
-   all-stages total, and it discloses which quota source it used — the
-   applied quota, the AWS default, or the documented 10,000 rps fallback.
-   *Rejected alternatives:* failing validation (an operator may set a high
-   value on purpose after raising the quota), and a burst warning that
-   counts the control-plane ceiling (always fires; a warning that always
-   fires gets ignored).
+1. **Dedicated publish throttle.** Every OAuth and IAM environment stage
+   gives `POST /publish` a 1,000-rps / 500-burst method throttle by default.
+   The default three environments therefore cap aggregate publish rate at
+   6,000 rps, prioritizing peak throughput without allowing independent stage
+   limits to exhaust the shared regional account bucket. Other routes keep
+   50 rps / 100 burst.
+2. **Aggregate quota enforcement and critical Lambda isolation.** Validation
+   fails when 2 × environments × publish rate + 4,000 rps headroom exceeds the
+   observed account quota; the default prerequisite is 10,000 rps. Existing
+   five-second Service Quotas timeout/fallback remains non-fatal when the
+   applied quota cannot be observed, with an explicit unverified warning.
+   Publish admission remains uncapped by default. Instead,
+   `control_plane_reserved_concurrency` (default 10) applies to all 14
+   non-publish API-backed handlers and the OAuth authorizer. Domain disable
+   calls only `DomainStateFunction`, which writes DynamoDB and emits an
+   EventBridge event; it starts no workflow and invokes no other Lambda, so
+   its complete Lambda call path is OAuth authorizer → domain-state handler.
+   IAM callers have no disable route. The default 15 × 10 reservations total
+   150; the Regional account quota must leave Lambda's required minimum of
+   100 unreserved executions after every reservation in that account/Region.
+   Reserving only the HTTP handler would leave OAuth authentication
+   unprotected, while reserving admission would recreate the self-imposed
+   publish cap this decision rejects.
+
 3. **Domain liveness cache.** Admission and delivery share an ACTIVE-only
    cache (`domain_liveness_cache_seconds`, default 300, range 0–900, 0
    disables) held per warm Lambda instance. Only ACTIVE confirmations are

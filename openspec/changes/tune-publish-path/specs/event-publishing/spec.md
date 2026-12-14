@@ -2,26 +2,31 @@
 
 ## ADDED Requirements
 
-### Requirement: Dedicated publish throttle
+### Requirement: Dedicated publish throttle and aggregate capacity
 
-`POST /publish` on every environment stage of both control-plane surfaces SHALL have its own API Gateway throttle, independent of other routes. Its rate and burst SHALL be operator settings that default to 2,000 requests per second with a burst of 1,000 per stage. Every other route SHALL keep its existing stage throttle. A request over the publish throttle SHALL receive `429 Too Many Requests` and SHALL NOT be queued.
-
-#### Scenario: Publish traffic does not consume the control-plane throttle
-
-- **WHEN** publish traffic on a stage exceeds the control-plane routes' stage throttle
-- **THEN** publish requests SHALL be throttled only against the publish throttle
-- **AND THEN** control-plane routes on that stage SHALL keep their own stage throttle, which publish requests do not count against
+Every OAuth and IAM environment stage SHALL give POST /publish a method-level throttle defaulting to 1,000 requests per second and burst 500. The default three environments SHALL therefore aggregate to 6,000 requests per second across six stages. Every other route SHALL keep its existing stage throttle.
 
 #### Scenario: Default publish throttle
 
 - **WHEN** the platform is deployed without publish throttle settings
-- **THEN** `POST /publish` on every environment stage of both the OAuth and IAM surfaces SHALL allow 2,000 requests per second with a burst of 1,000
+- **THEN** every publish stage on both surfaces SHALL allow 1,000 requests per second with burst 500
+- **AND THEN** their configured aggregate SHALL be 6,000 requests per second
 
 #### Scenario: Throttled publish is not accepted
 
 - **WHEN** a publish request exceeds the publish throttle
-- **THEN** the API SHALL return `429 Too Many Requests`
-- **AND THEN** no SQS message SHALL be queued, and the publisher SHALL own the event
+- **THEN** the API SHALL return 429 Too Many Requests
+- **AND THEN** no SQS message SHALL be queued
+
+### Requirement: Critical control-plane Lambda isolation
+
+Every non-publish control-plane API Lambda and the OAuth authorizer SHALL reserve the configured control-plane concurrency, defaulting to 10 per function. Domain disable SHALL retain capacity through both its OAuth authorizer and domain-state handler. Publish admission SHALL remain uncapped by default. The account quota SHALL be planned to leave at least 100 unreserved executions after all reservations in the Region.
+
+#### Scenario: Operator disables a domain during publish saturation
+
+- **WHEN** publish admission consumes available unreserved concurrency
+- **THEN** the OAuth authorizer and domain-state handler SHALL each retain 10 reserved executions by default
+- **AND THEN** every other non-publish API handler SHALL have the same configured reservation
 
 ### Requirement: Admission concurrency is uncapped by default
 

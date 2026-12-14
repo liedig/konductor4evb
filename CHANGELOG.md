@@ -30,13 +30,12 @@ Older rationale is available through the [decision index](docs/decisions/README.
   [the decision](docs/decisions/resolve-issues-on-merge.md).
 - Tune the publish path end to end (`tune-publish-path`). `POST /publish`
   gains a dedicated method-level API Gateway throttle on every stage
-  (`publish_throttle_rate_limit` 2,000 rps and `publish_throttle_burst_limit`
-  1,000 by default; every other route keeps 50 rps / 100 burst), and
-  `make validate-config` now warns — without failing — when the configured
-  publish throttle plus the control-plane ceiling (API Gateway applies the
-  stage throttle to every method independently, so the ceiling is counted
-  per method bucket, read from the OpenAPI contracts) no longer fits the
-  account's API Gateway throttle quota; it checks the five new settings
+  (`publish_throttle_rate_limit` 1,000 rps and `publish_throttle_burst_limit`
+  500 by default; every other route keeps 50 rps / 100 burst). The default
+  six publish stages aggregate to 6,000 rps, and `make validate-config`
+  fails unless that aggregate plus 4,000 rps of control-plane headroom fits
+  the observed account quota. An unavailable quota lookup remains non-fatal
+  but warns that the 10,000-rps prerequisite is unverified. It checks the six new settings
   against the template parameters' own bounds. Admission and delivery share an ACTIVE-only domain liveness cache
   (`domain_liveness_cache_seconds`, default 300) backed by strongly
   consistent domain reads, so disabling a domain now stops publishing within
@@ -54,7 +53,10 @@ Older rationale is available through the [decision index](docs/decisions/README.
   so prepared entries still send; its concurrency is bounded by the event source mapping
   (`publish_delivery_max_concurrency`, default 50). Admission's reserved
   concurrency is now optional (`publish_admission_concurrency_cap`, default
-  0 for uncapped), and the publish queue's `maxReceiveCount` rises from 3 to
+  0 for uncapped). Every non-publish control-plane API Lambda and the OAuth
+  authorizer reserves `control_plane_reserved_concurrency` executions
+  (default 10 each, 150 total), protecting domain disable end to end; keep
+  at least 100 unreserved executions after all regional reservations. The publish queue's `maxReceiveCount` rises from 3 to
   26, giving fresh messages at least about ten minutes of minimum-backoff
   recovery during sustained EventBridge throttling before the DLQ. Longer
   outages can still exhaust the receive budget and require DLQ recovery.

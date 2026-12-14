@@ -22,8 +22,9 @@ by redeploying with new values.
 | OAuth callback URLs | `OAuthCallbackUrls` | Comma-delimited URLs; HTTPS except `http://localhost[:port]` | `http://localhost:3000/callback` | Updateable |
 | OAuth logout URLs | `OAuthLogoutUrls` | Comma-delimited URLs; HTTPS except `http://localhost[:port]` | `http://localhost:3000/logout` | Updateable |
 | System-event emission | `SystemEventEmissionEnabled` | Boolean | `false` | Updateable |
-| Publish throttle rate | `PublishThrottleRateLimit` | Integer ≥ 1 (requests per second, per stage) | `2000` | Updateable |
-| Publish throttle burst | `PublishThrottleBurstLimit` | Integer ≥ 0 (per stage) | `1000` | Updateable |
+| Publish throttle rate | `PublishThrottleRateLimit` | Integer ≥ 1 (requests per second, per stage) | `1000` | Updateable |
+| Publish throttle burst | `PublishThrottleBurstLimit` | Integer ≥ 0 (per stage) | `500` | Updateable |
+| Control-plane reserved concurrency | `ControlPlaneReservedConcurrency` | Integer ≥ 1, per non-publish API Lambda and OAuth authorizer | `10` | Updateable |
 | Publish admission concurrency cap | `PublishAdmissionConcurrencyCap` | Integer ≥ 0; `0` means uncapped | `0` | Updateable |
 | Publish delivery max concurrency | `PublishDeliveryMaxConcurrency` | Integer 2–1000 | `50` | Updateable |
 | Domain liveness cache window | `DomainLivenessCacheSeconds` | Integer 0–900; `0` means a read on every request | `300` | Updateable |
@@ -51,11 +52,16 @@ by redeploying with new values.
   environment stage of both APIs; every other route keeps the stage-wide
   50 rps / 100 burst. The throttle is a ceiling against the account's shared,
   per-Region API Gateway throttle, not a reservation: API Gateway applies the
-  stage-wide limit to each method independently, so the control-plane budget
-  is the method count times the limit. `make validate-config` warns when one
-  stage at its publish limit plus every stage's control-plane ceiling would
-  exceed the account quota (see
+  stage-wide limit to each method independently. `make validate-config`
+  requires the aggregate across all publish stages plus 4,000 rps of
+  non-publish/control-plane headroom to fit the observed account quota.
+  Defaults total 6,000 rps and therefore require 10,000 rps (see
   [service quotas](../operations/service-quotas.md#the-publish-throttle-budget)).
+- **Control-plane reserved concurrency.** Every non-publish API-backed
+  Lambda and the OAuth authorizer reserves this many executions. The default
+  15 functions × 10 reserves 150. Lambda requires at least 100 unreserved
+  executions account-wide per Region, so the account concurrent-execution
+  quota must exceed all reservations in that Region by at least 100.
 - **Admission concurrency cap.** `0` (the default) means admission draws from
   the account's shared Lambda pool — a reserved concurrency of 0 would throttle
   every invocation, so 0 can never be a useful cap. A positive value isolates

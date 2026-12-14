@@ -16,8 +16,8 @@ The publish API should perform as well as the platform allows. Its limits should
 
 ## What Changes
 
-- **Separate publish throttle.** `POST /publish` gets its own API Gateway method throttle on every environment stage of both the OAuth and IAM surfaces, rendered by `scripts/validate-config.py`. Its rate and burst come from new settings that default to 2,000 rps with a burst of 1,000 per stage. With these defaults, one stage at its full publish rate plus every stage's control-plane routes stays well inside the default account throttle (10,000 rps, burst 5,000), which every API and stage in the account shares. Every other route keeps 50 rps and a burst of 100.
-- **Throttle budget warning.** Pre-deployment validation compares the configured API Gateway limits with the account's API Gateway throttle quota in the deployment Region. It warns, without failing, when one stage's publish limit plus every stage's control-plane limit exceeds the account rate or burst. It always reports the total for all stages as a note.
+- **Aggregate publish capacity.** Every OAuth and IAM environment stage gives POST /publish a 1,000-rps / 500-burst method throttle. Six default stages aggregate to 6,000 rps. Validation requires that aggregate plus 4,000 rps of non-publish/control-plane headroom to fit the observed account quota (10,000 rps by default), and fails when undersized. An unobservable quota keeps the bounded non-fatal fallback with an explicit unverified warning.
+- **Critical control-plane isolation.** A new reserved-concurrency setting defaults to 10 for every non-publish API Lambda and the OAuth authorizer, protecting domain disable end to end. The default 150 total reservations require the Regional account quota to retain Lambda's minimum 100 unreserved executions after all reservations.
 - **No admission concurrency cap by default.** `publish-events-admission` loses its fixed reserved concurrency. An optional setting restores a cap.
 - **Bounded delivery concurrency.** The publish queue's event source mapping gets a configurable `MaximumConcurrency` (default 50), so EventBridge throttling builds a backlog in the queue instead of an invocation storm.
 - **Batched delivery.** `publish-events` groups a batch by target bus into `PutEvents` requests within EventBridge's entry-count and request-size limits, sends the groups concurrently, and maps each failed entry back to its SQS message. The delivered envelope does not change.
@@ -51,9 +51,9 @@ None. The behavior belongs to the existing event-publishing and domain-managemen
   - latency observability.
 - `domain-management`: platform-managed disable now stops publishing and delivery within the configured liveness window instead of immediately. Re-enable and subscription-activation behavior are unchanged.
 - `system-architecture`:
-  - the platform configuration contract gains the five publish-path settings as updateable settings,
+  - the platform configuration contract gains the six publish-path settings as updateable settings,
   - pre-deployment validation range-checks them,
-  - a new requirement adds the throttle budget warning.
+  - aggregate quota validation enforces the publish capacity prerequisite.
 
 ## Impact
 
@@ -66,7 +66,7 @@ None. The behavior belongs to the existing event-publishing and domain-managemen
   - the publish queue's `maxReceiveCount`,
   - IAM changes: delivery gets `sqs:ChangeMessageVisibility`, admission gets `sqs:GetQueueAttributes`,
   - environment variables, metric filters, and alarms.
-- **Configuration:** `scripts/validate-config.py`, `konductor-platform.toml.example`, and `docs/reference/configuration.md` gain five updateable settings. The rendered environment stages carry the publish throttle. `validate-config.py` reads the API Gateway account throttle quota (`L-8A5B8E43`) through the Service Quotas API with the operator's credentials. When that read is not possible, it falls back to the documented default and says so.
+- **Configuration:** `scripts/validate-config.py`, `konductor-platform.toml.example`, and `docs/reference/configuration.md` gain six updateable settings. The rendered environment stages carry the publish throttle. `validate-config.py` reads the API Gateway account throttle quota (`L-8A5B8E43`) through the Service Quotas API with the operator's credentials. When that read is not possible, it falls back to the documented default and says so.
 - **APIs:** request and response contracts are unchanged. `429` responses from API Gateway now start at the publish throttle rather than the shared 50 rps stage limit.
 - **Operations:** the publish throttle setting, the account Lambda concurrency, the API Gateway account throttle, and the EventBridge `PutEvents` quota become the publish path's main limits.
   - Without a cap, admission can scale far beyond 100 instances. Each new instance fetches its schemas from the registry, so with a low Schemas API quota a sharp scale-out can trigger fail-closed `503`s. The optional cap mitigates this until a schema read model takes the registry off the publish path.

@@ -840,7 +840,7 @@ def main():
         region, args.profile, args.quota_fixture, args.skip_aws_checks
     )
     if quota_note:
-        note(quota_note)
+        warn(quota_note)
     errors.extend(throttle_budget(cfg, quota))
     if errors:
         for error in errors:
