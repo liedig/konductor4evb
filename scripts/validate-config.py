@@ -48,9 +48,10 @@ DEFAULTS = {
     "system_event_emission_enabled": False,
     "oauth_callback_urls": ["http://localhost:3000/callback"],
     "oauth_logout_urls": ["http://localhost:3000/logout"],
-    "publish_throttle_rate_limit": 2000,
-    "publish_throttle_burst_limit": 1000,
+    "publish_throttle_rate_limit": 1000,
+    "publish_throttle_burst_limit": 500,
     "publish_admission_concurrency_cap": 0,
+    "control_plane_reserved_concurrency": 10,
     "publish_delivery_max_concurrency": 50,
     "domain_liveness_cache_seconds": 300,
 }
@@ -70,6 +71,7 @@ SETTINGS = {
     "publish_throttle_rate_limit": ("PublishThrottleRateLimit", "updateable"),
     "publish_throttle_burst_limit": ("PublishThrottleBurstLimit", "updateable"),
     "publish_admission_concurrency_cap": ("PublishAdmissionConcurrencyCap", "updateable"),
+    "control_plane_reserved_concurrency": ("ControlPlaneReservedConcurrency", "updateable"),
     "publish_delivery_max_concurrency": ("PublishDeliveryMaxConcurrency", "updateable"),
     "domain_liveness_cache_seconds": ("DomainLivenessCacheSeconds", "updateable"),
 }
@@ -251,6 +253,7 @@ PUBLISH_PATH_SETTINGS = (
     "publish_throttle_rate_limit",
     "publish_throttle_burst_limit",
     "publish_admission_concurrency_cap",
+    "control_plane_reserved_concurrency",
     "publish_delivery_max_concurrency",
     "domain_liveness_cache_seconds",
 )
@@ -515,66 +518,58 @@ def service_quota_value(subcommand, region, profile):
 
 
 def account_throttle_quota(region, profile, quota_fixture, skip_aws):
-    """(rate quota rps, note explaining a fallback or None)."""
+    """(observed rate quota rps, warning explaining an unverified prerequisite)."""
+    unverified = (
+        "the aggregate publish rate plus 4,000 rps headroom requires an observed "
+        f"account quota of at least {APIGW_THROTTLE_QUOTA_DEFAULT:,} rps; prerequisite unverified"
+    )
     if quota_fixture is not None:
         return quota_fixture, None
     if skip_aws:
-        return APIGW_THROTTLE_QUOTA_DEFAULT, (
-            "API Gateway throttle quota not checked (--skip-aws-checks) — "
-            f"comparing against the documented default of {APIGW_THROTTLE_QUOTA_DEFAULT:,} rps"
-        )
+        return None, f"API Gateway throttle quota not checked (--skip-aws-checks) — {unverified}"
     applied = service_quota_value("get-service-quota", region, profile)
     if applied is not None:
         return applied, None
     default = service_quota_value("get-aws-default-service-quota", region, profile)
     if default is not None:
-        return default, (
+        return None, (
             f"could not read the account's applied API Gateway throttle quota "
-            f"({APIGW_THROTTLE_QUOTA_CODE}) — comparing against the AWS default of {default:,} rps"
+            f"({APIGW_THROTTLE_QUOTA_CODE}); AWS default is {default:,} rps — {unverified}"
         )
-    return APIGW_THROTTLE_QUOTA_DEFAULT, (
+    return None, (
         f"could not read the account API Gateway throttle quota ({APIGW_THROTTLE_QUOTA_CODE}) — "
-        f"comparing against the documented default of {APIGW_THROTTLE_QUOTA_DEFAULT:,} rps"
+        f"{unverified}"
     )
 
 
 def throttle_budget(cfg, quota):
-    """Warn (never fail) when one stage at its publish limit plus every
-    stage's control-plane limit exceeds the account rate, or the publish
-    burst alone exceeds the estimated account burst; always note the
-    all-stages totals."""
-    envs = len(cfg["environments"])
-    stages = 2 * envs
+    """Fail when aggregate publish capacity plus control-plane headroom exceeds
+    the observed account quota; an unavailable observation stays non-fatal."""
+    if quota is None:
+        warn(
+            "API Gateway aggregate publish quota prerequisite is unverified; "
+            "the configured capacity was not accepted as evidence of account capacity"
+        )
+        return []
+    stages = 2 * len(cfg["environments"])
     rate = cfg["publish_throttle_rate_limit"]
-    burst = cfg["publish_throttle_burst_limit"]
-    burst_quota = quota // 2
-    methods = control_plane_methods()
-    control_rate = methods * CONTROL_PLANE_RATE * envs
-    control_burst = methods * CONTROL_PLANE_BURST * envs
-    one_stage_rate = rate + control_rate
-    if one_stage_rate > quota:
-        warn(
-            f"one stage at its publish throttle plus every stage's control-plane limit can exceed "
-            f"the account API Gateway rate quota: publish_throttle_rate_limit ({rate:,}) + "
-            f"{methods} throttled control-plane methods x {CONTROL_PLANE_RATE} rps "
-            f"x {envs} environments = {one_stage_rate:,} rps > account quota of {quota:,} rps. "
-            "Lower the publish throttle or request a quota increase."
-        )
-    if burst > burst_quota:
-        warn(
-            f"the publish burst alone can exceed the estimated account API Gateway burst: "
-            f"publish_throttle_burst_limit ({burst:,}) > estimated account burst of {burst_quota:,}. "
-            f"Lower the publish throttle burst or request a quota increase. (The control-plane "
-            f"burst ceiling of {control_burst:,} already exceeds the estimate, so the burst check "
-            "covers the publish setting alone.)"
-        )
+    aggregate = stages * rate
+    required = aggregate + 4000
     note(
-        f"throttle budget: all {stages} stages at their limits total "
-        f"{stages * rate + control_rate:,} rps and {stages * burst + control_burst:,} burst "
-        f"against an account quota of {quota:,} rps and an estimated burst of {burst_quota:,} "
-        "(the burst is an estimate — AWS derives the account burst from the rate; other APIs in "
-        "the account are not counted)"
+        f"throttle budget: {stages} publish stages x {rate:,} rps = {aggregate:,} rps "
+        f"aggregate + 4,000 rps control-plane headroom requires {required:,} rps "
+        f"against an observed account quota of {quota:,} rps"
     )
+    if required > quota:
+        error = (
+            f"configured aggregate publish rate is {aggregate:,} rps across {stages} stages "
+            f"(publish_throttle_rate_limit={rate:,}); with 4,000 rps control-plane headroom "
+            f"the required account API Gateway quota is {required:,} rps, but the observed "
+            f"quota is {quota:,} rps. Lower the publish throttle or request a quota increase."
+        )
+        warn(error)
+        return [error]
+    return []
 
 
 # ---- Stage rendering -------------------------------------------------------
@@ -846,7 +841,12 @@ def main():
     )
     if quota_note:
         note(quota_note)
-    throttle_budget(cfg, quota)
+    errors.extend(throttle_budget(cfg, quota))
+    if errors:
+        for error in errors:
+            err(error)
+        print(f"configuration invalid: {len(errors)} problem(s) in {args.config}", file=sys.stderr)
+        sys.exit(1)
 
     print(f"configuration valid: {args.config}", file=sys.stderr)
     if args.render:

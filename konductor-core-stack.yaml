@@ -95,7 +95,7 @@ Parameters:
       Allowed OAuth sign-out (logout) URLs for the interactive app client.
   PublishThrottleRateLimit:
     Type: Number
-    Default: 2000
+    Default: 1000
     MinValue: 1
     Description: >
       Dedicated POST /publish throttle (requests per second) on every
@@ -106,11 +106,21 @@ Parameters:
       account quota.
   PublishThrottleBurstLimit:
     Type: Number
-    Default: 1000
+    Default: 500
     MinValue: 0
     Description: >
       Burst allowance paired with PublishThrottleRateLimit on every
       environment stage of both control-plane APIs.
+  ControlPlaneReservedConcurrency:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    Description: >
+      Reserved concurrency for each non-publish control-plane API Lambda and
+      the OAuth authorizer. The default reservations total 150 concurrent
+      executions, so the account quota must exceed 150 to leave Lambda's
+      required unreserved pool; size the account quota with at least 100
+      additional unreserved executions beyond every reservation in the Region.
   PublishAdmissionConcurrencyCap:
     Type: Number
     Default: 0
@@ -1313,6 +1323,7 @@ Resources:
       FunctionName: !Sub "konductor-oauth-authorizer"
       CodeUri: ./control-plane/functions/oauth-authorizer
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       Description: REQUEST authorizer validating Cognito access tokens for the interactive OAuth control-plane API
       Environment:
         Variables:
@@ -1330,6 +1341,7 @@ Resources:
       FunctionName: !Sub "konductor-list-domains"
       CodeUri: ./domain-management/functions/list-domains
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       DeadLetterQueue:
         Type: SQS
         TargetArn: !GetAtt LambdaFailureDlq.Arn
@@ -1382,6 +1394,7 @@ Resources:
       FunctionName: !Sub "konductor-pending-registrations"
       CodeUri: ./domain-management/functions/pending-registrations
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       DeadLetterQueue:
         Type: SQS
         TargetArn: !GetAtt LambdaFailureDlq.Arn
@@ -1409,6 +1422,7 @@ Resources:
       FunctionName: !Sub "konductor-describe-domain"
       CodeUri: ./domain-management/functions/describe-domain
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       DeadLetterQueue:
         Type: SQS
         TargetArn: !GetAtt LambdaFailureDlq.Arn
@@ -1455,6 +1469,7 @@ Resources:
       FunctionName: !Sub "konductor-domain-state"
       CodeUri: ./domain-management/functions/domain-state
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       DeadLetterQueue:
         Type: SQS
         TargetArn: !GetAtt LambdaFailureDlq.Arn
@@ -1495,6 +1510,7 @@ Resources:
       FunctionName: !Sub "konductor-list-subscriptions"
       CodeUri: ./event-streams/functions/list-subscriptions
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       DeadLetterQueue:
         Type: SQS
         TargetArn: !GetAtt LambdaFailureDlq.Arn
@@ -1542,6 +1558,7 @@ Resources:
       FunctionName: !Sub "konductor-describe-subscription"
       CodeUri: ./event-streams/functions/describe-subscription
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       DeadLetterQueue:
         Type: SQS
         TargetArn: !GetAtt LambdaFailureDlq.Arn
@@ -1588,6 +1605,7 @@ Resources:
       FunctionName: !Sub "konductor-list-schemas"
       CodeUri: ./event-streams/functions/list-schemas
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       DeadLetterQueue:
         Type: SQS
         TargetArn: !GetAtt LambdaFailureDlq.Arn
@@ -1646,6 +1664,7 @@ Resources:
       FunctionName: !Sub "konductor-describe-schema"
       CodeUri: ./event-streams/functions/describe-schema
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       DeadLetterQueue:
         Type: SQS
         TargetArn: !GetAtt LambdaFailureDlq.Arn
@@ -2228,6 +2247,7 @@ Resources:
       FunctionName: !Sub "konductor-schema-admin"
       CodeUri: ./event-streams/functions/schema-admin
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       Environment:
         Variables:
           BINDINGS_TABLE: !Ref AuthorizationBindingsTable
@@ -2304,6 +2324,7 @@ Resources:
       FunctionName: !Sub "konductor-schema-promotions"
       CodeUri: ./event-streams/functions/schema-promotions
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       Environment:
         Variables:
           BINDINGS_TABLE: !Ref AuthorizationBindingsTable
@@ -3066,6 +3087,7 @@ Resources:
       FunctionName: !Sub "konductor-metadata-admin"
       CodeUri: ./event-streams/functions/metadata-admin
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       Timeout: 29
       Environment:
         Variables:
@@ -3191,6 +3213,7 @@ Resources:
       FunctionName: !Sub "konductor-decide-registration"
       CodeUri: ./domain-management/functions/decide-registration
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       Environment:
         Variables:
           DOMAINS_TABLE: !Ref DomainsTable
@@ -3230,6 +3253,7 @@ Resources:
       FunctionName: !Sub "konductor-binding-admin"
       CodeUri: ./control-plane/functions/binding-admin
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       Environment:
         Variables:
           BINDINGS_TABLE: !Ref AuthorizationBindingsTable
@@ -3291,6 +3315,7 @@ Resources:
       FunctionName: !Sub "konductor-entitlement-admin"
       CodeUri: ./control-plane/functions/entitlement-admin
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       Environment:
         Variables:
           BINDINGS_TABLE: !Ref AuthorizationBindingsTable
