@@ -300,8 +300,21 @@ class ThrottleBudgetTest(unittest.TestCase):
     def test_default_aggregate_fits_exact_quota_boundary(self):
         errors, output = self.run_budget(self.cfg(), 10000)
         self.assertEqual(errors, [])
+        self.assertNotIn("WARNING", output)
         for expected in ("6,000", "4,000", "10,000"):
             self.assertIn(expected, output)
+
+    def test_publish_burst_alone_triggers_nonfatal_burst_warning(self):
+        errors, output = self.run_budget(
+            self.cfg(publish_throttle_burst_limit=6000), 10000
+        )
+        self.assertEqual(errors, [])
+        self.assertIn("WARNING", output)
+        self.assertIn("publish_throttle_burst_limit", output)
+        self.assertIn("6,000", output)
+        self.assertIn("5,000", output)
+        self.assertIn("Lower the publish throttle burst or request a quota increase", output)
+        self.assertNotIn("publish_throttle_rate_limit", output)
 
     def test_undersized_quota_fails_with_all_budget_values(self):
         errors, output = self.run_budget(self.cfg(), 9999)
