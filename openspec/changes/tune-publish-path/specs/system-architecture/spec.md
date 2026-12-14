@@ -4,9 +4,7 @@
 
 ### Requirement: Platform configuration contract
 
-The platform SHALL define a configuration contract covering every customer-supplied setting: organisation identifier, AWS Organization ARN, domain environment list, resource namespace pattern, notification sender and operator recipient addresses, access-token validity, OAuth callback/logout URLs, and the publish-path capacity settings (publish throttle rate and burst, admission concurrency cap, delivery concurrency limit, and domain liveness window). Each setting SHALL be classified as fixed-at-setup or updateable. The organisation identifier, AWS Organization ARN, domain environment list, and namespace pattern SHALL be fixed at setup. Notification addresses, access-token validity, OAuth URLs, and the publish-path capacity settings SHALL be updateable by redeployment with new values. The platform SHALL remain a single organisation-level control plane; the environment list SHALL describe domain environments only, not separate platform instances.
-
-Deployment tooling SHALL refuse to apply a changed fixed-at-setup value to an existing installation and SHALL report which setting changed and that a new deployment is required. Tooling SHALL NOT rename, replace, orphan, or delete existing resources as a side effect of such a change.
+The platform SHALL classify every customer-supplied setting as fixed-at-setup or updateable. Organisation identifier, AWS Organization ARN, domain environment list, and resource namespace pattern SHALL be fixed at setup. Notification addresses, access-token validity, OAuth URLs, and publish-path capacity settings SHALL be updateable by redeployment. The environment list SHALL describe domain environments only, not separate platform instances.
 
 #### Scenario: Fixed-at-setup change is rejected
 
@@ -16,7 +14,13 @@ Deployment tooling SHALL refuse to apply a changed fixed-at-setup value to an ex
 
 #### Scenario: Updateable setting changes by redeployment
 
-- **WHEN** an operator redeploys with new notification addresses, token validity, OAuth URLs, or publish-path capacity settings
+- **WHEN** an operator redeploys with new notification addresses, token validity, or OAuth URLs
+- **THEN** the new values SHALL be validated
+- **AND THEN** the update SHALL apply without a fixed-at-setup rejection
+
+#### Scenario: Publish-path capacity settings change by redeployment
+
+- **WHEN** an operator redeploys with new publish throttle rate or burst, admission concurrency cap, delivery concurrency limit, or domain liveness window
 - **THEN** the new values SHALL be validated
 - **AND THEN** the update SHALL apply without a fixed-at-setup rejection
 
@@ -28,7 +32,7 @@ Deployment tooling SHALL refuse to apply a changed fixed-at-setup value to an ex
 
 ### Requirement: Pre-deployment validation with actionable feedback
 
-The platform SHALL provide a supported pre-deployment validation step that checks every contract setting and reports actionable errors before any deployment occurs. Validation SHALL cover: environment entry syntax, uniqueness, and count; namespace pattern required placeholders; organisation identifier syntax; AWS Organization ARN format; notification address pairing and SES verification prerequisites; HTTPS for OAuth URLs outside local development; and publish-path capacity setting ranges. Deployment through the supported path SHALL NOT proceed when validation fails.
+The platform SHALL validate every contract setting before deployment and report actionable errors. Validation SHALL cover environment syntax, uniqueness, and count; namespace placeholders; organisation identifier syntax; AWS Organization ARN format; notification pairing and SES prerequisites; OAuth HTTPS rules outside local development; and publish-path capacity ranges. The supported deployment path SHALL NOT proceed when validation fails.
 
 #### Scenario: Invalid environment entry fails before deploy
 
