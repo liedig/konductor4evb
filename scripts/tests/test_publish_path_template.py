@@ -137,10 +137,18 @@ class PublishPathTemplateTest(unittest.TestCase):
     def test_publish_queue_throttle_recovery_budget(self):
         props = self.resources["PublishQueue"]["Properties"]
         self.assertEqual(props["VisibilityTimeout"], 30)
-        self.assertEqual(props["RedrivePolicy"]["maxReceiveCount"], 25)
+        self.assertEqual(props["RedrivePolicy"]["maxReceiveCount"], 26)
         self.assertEqual(
             props["RedrivePolicy"]["deadLetterTargetArn"], getatt("PublishDlq", "Arn")
         )
+
+    def test_throttle_backoff_budget_covers_ten_minutes_before_dlq(self):
+        max_receive_count = self.resources["PublishQueue"]["Properties"]["RedrivePolicy"]["maxReceiveCount"]
+        redelivery_delays_before_final_receive = (
+            max(1, (min(60, 2 ** (receive_count - 1)) + 1) // 2)
+            for receive_count in range(1, max_receive_count)
+        )
+        self.assertGreaterEqual(sum(redelivery_delays_before_final_receive), 600)
 
     def statements(self, function):
         for policy in self.resources[function]["Properties"]["Policies"]:

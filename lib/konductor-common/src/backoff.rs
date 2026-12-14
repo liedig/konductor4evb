@@ -137,12 +137,10 @@ mod tests {
 
     #[test]
     fn minimum_visibility_backoffs_cover_the_ten_minute_budget() {
-        let total: Duration = (1..=25u32)
-            .map(|n| visibility_backoff(&ZeroJitter, n))
-            .sum();
+        let total: Duration = (1..26u32).map(|n| visibility_backoff(&ZeroJitter, n)).sum();
         assert!(
             total >= Duration::from_secs(600),
-            "25 receives cover {total:?}, under the 10-minute bar"
+            "25 delays before receive 26 cover {total:?}, under the 10-minute bar"
         );
     }
 

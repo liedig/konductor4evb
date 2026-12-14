@@ -297,7 +297,7 @@ about the payload, not about the registry's current state.
   by the invocation's remaining time minus the same response margin and
   skipped when none remains, so it can never cost the invocation its
   response or the acknowledgements of already accepted entries. The publish queue's
-  redrive budget is 25 receives, so even minimum-backoff redrives keep a
+  redrive budget is 26 receives, so even minimum-backoff redrives keep a
   message alive for over 10 minutes of sustained throttling before the DLQ.
 - **Retry semantics for other failures, unchanged.** Non-throttle
   `PutEvents` failures are reported for retry with the standard timing;
@@ -434,7 +434,7 @@ graph LR
     admission -->|"schema:publish decision"| bindings[("konductor-authorization-bindings")]
     admission -->|"ACTIVE check"| domains[("domains")]
     admission -->|"latest schema (TTL cache,<br/>force-refresh before reject)"| registry["{org}-{env}-{domain}<br/>schema registry"]
-    admission -->|"202: principal envelope + Environment (stage)<br/>+ IdempotencyKey + SchemaVersion"| q["Publish Queue<br/>(DLQ after 25 receives)"]
+    admission -->|"202: principal envelope + Environment (stage)<br/>+ IdempotencyKey + SchemaVersion"| q["Publish Queue<br/>(DLQ after 26 receives)"]
     q --> consumer["publish-events Lambda<br/>(delivery-only, batch 10)"]
     consumer -->|"ACTIVE recheck"| domains
     consumer -->|"canonical envelope"| bus["{org}-{env}-{domain}<br/>event bus"]

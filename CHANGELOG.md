@@ -55,7 +55,7 @@ Older rationale is available through the [decision index](docs/decisions/README.
   (`publish_delivery_max_concurrency`, default 50). Admission's reserved
   concurrency is now optional (`publish_admission_concurrency_cap`, default
   0 for uncapped), and the publish queue's `maxReceiveCount` rises from 3 to
-  25 so sustained EventBridge throttling no longer dead-letters valid
+  26 so sustained EventBridge throttling no longer dead-letters valid
   events. New metrics cover each leg of the path:
   `PublishAdmissionLatency` (admission request time), `PublishQueueWait`
   (enqueue to delivery invocation start), and `PublishEnqueueToDelivery`

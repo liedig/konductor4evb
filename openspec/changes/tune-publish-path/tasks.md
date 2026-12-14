@@ -2,7 +2,7 @@
 
 ## 1. Decision record and changelog
 
-- [x] 1.1 Add `docs/decisions/tune-publish-path.md`. It records the publish method throttle and its 2,000 rps / 1,000 burst default against the shared account throttle, the throttle budget warning, the conditional admission cap, delivery `MaximumConcurrency` versus reserved concurrency, batched delivery, the throttle-recovery budget (`maxReceiveCount` 25), the ACTIVE-only liveness window, and the rejected alternatives from design.md. Use the existing record format: recorded date, change ID, area, status, Decision and rationale, Evidence. Index it under "Event contracts and delivery" in `docs/decisions/README.md`. Verify that the index link resolves with `mkdocs build --strict`.
+- [x] 1.1 Add `docs/decisions/tune-publish-path.md`. It records the publish method throttle and its 2,000 rps / 1,000 burst default against the shared account throttle, the throttle budget warning, the conditional admission cap, delivery `MaximumConcurrency` versus reserved concurrency, batched delivery, the throttle-recovery budget (`maxReceiveCount` 26), the ACTIVE-only liveness window, and the rejected alternatives from design.md. Use the existing record format: recorded date, change ID, area, status, Decision and rationale, Evidence. Index it under "Event contracts and delivery" in `docs/decisions/README.md`. Verify that the index link resolves with `mkdocs build --strict`.
 - [x] 1.2 Add an `Unreleased` entry to `CHANGELOG.md`. It covers the dedicated publish throttle (default 2,000 rps with a burst of 1,000 per stage), the deploy-time throttle budget warning, the uncapped admission default and the optional cap, bounded delivery concurrency, batched delivery, throttle recovery, the five new settings, the new metrics and alarms, and the behavior change that disable now stops publishing within the domain liveness window (default 5 minutes). Verify that the entry sits under `## Unreleased` and names every new setting.
 
 ## 2. Shared library (`konductor-common`)
@@ -20,7 +20,7 @@
 - [x] 2.2 Backoff and jitter. Write the failing tests first in a new `backoff.rs`, and run them:
   - the in-invocation retry delay uses full jitter from a 100 ms base with a 1 s cap,
   - the visibility backoff for receive count `n` lies within `[d/2, d]` for `d = min(60, 2^(n-1))` seconds, rounds up to whole seconds, and is at least 1 s,
-  - the sum of the minimum visibility backoffs over receive counts 1-25 is at least 600 s, which ties the budget to the spec's 10-minute bar,
+  - the sum of the minimum visibility backoffs over the 25 delays preceding receive 26 is at least 600 s, which ties the budget to the spec's 10-minute bar,
   - a deterministic `JitterSource` yields reproducible delays.
 
   Then implement `JitterSource`, its uuid-v4-backed default, and the two delay functions. Verify with `cargo test -p konductor-common backoff`.
@@ -102,7 +102,7 @@
   - both authoring stages keep `/*` at 50 rps / 100 burst and add a `/~1publish` `POST` setting that references the throttle parameters,
   - admission `ReservedConcurrentExecutions` is the `HasPublishAdmissionConcurrencyCap` `!If` with `AWS::NoValue`,
   - `SqsTrigger` has `ScalingConfig.MaximumConcurrency` referencing its parameter,
-  - `PublishQueue` has `maxReceiveCount` 25 and `VisibilityTimeout` 30,
+  - `PublishQueue` has `maxReceiveCount` 26 and `VisibilityTimeout` 30,
   - delivery has `sqs:ChangeMessageVisibility` on `PublishQueue` only, and admission has `sqs:GetQueueAttributes`,
   - both functions carry `DOMAIN_LIVENESS_CACHE_SECONDS`, and delivery carries `PUBLISH_QUEUE_URL`,
   - the metric filters `PublishAdmissionLatency` (`AdmissionAccepted`, `$.fields.latency_ms`), `PublishQueueWait`, `PublishEnqueueToDelivery`, and `PublishDeliveryRetry` (count of messages reported for retry) exist,

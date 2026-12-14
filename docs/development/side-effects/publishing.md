@@ -14,7 +14,7 @@ Dated records from the [side-effects audit](README.md). These are rationale and 
 
 > **Update (2026-11-02, `tune-publish-path`):** the record above still holds under batched delivery. The commits are now up to one `PutEvents` request per bus group per batch, plus a `ChangeMessageVisibilityBatch` on messages that stay uncommitted; there is still no DynamoDB write. Rubric: (2) yes—every `PutEvents` entry hangs on its inbound SQS command, and the visibility change only reschedules a command that did not commit; (3) yes—entries carry the admission-fixed `idempotencyKey`; (4) yes—delivery is asynchronous; (5) not applicable—no stream; (6) yes—the SQS command is the durable envelope.
 >
-> **Throttle recovery.** Throttled entries are retried inside the invocation (full-jitter backoff, skipped under a 5-second deadline margin), then re-shown after an exponential visibility backoff, and the queue's `maxReceiveCount` is 25. All of this reschedules uncommitted commands; none of it introduces a second commit path.
+> **Throttle recovery.** Throttled entries are retried inside the invocation (full-jitter backoff, skipped under a 5-second deadline margin), then re-shown after an exponential visibility backoff, and the queue's `maxReceiveCount` is 26. All of this reschedules uncommitted commands; none of it introduces a second commit path.
 >
 > **Failure walk, widened.** A crash after a partially accepted batch now redelivers up to 10 messages instead of 1, so the duplicate window covers the batch; consumers dedupe on `idempotencyKey` as before. Delivery also reuses a confirmed-ACTIVE domain result within the liveness window, so a disable can lag up to that window on this path.
 >

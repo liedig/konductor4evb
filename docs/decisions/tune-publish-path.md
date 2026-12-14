@@ -118,7 +118,7 @@ Five levers, all operator-tunable through the
    response or the acknowledgements of already accepted entries; the
    standard timeout is the fallback. The publish
    queue's `maxReceiveCount` rises from 3 to
-   25, so even minimum-backoff redrives keep a message alive for over 600
+   26, so even minimum-backoff redrives keep a message alive for over 600
    seconds of sustained throttling before the DLQ. *Rejected alternatives:*
    the visibility timeout alone with a larger receive budget (slow recovery,
    synchronized retry herd), and a separate retry queue (another queue to
@@ -153,8 +153,8 @@ blind spot and the DLQ).
   cold `DescribeSchema` calls against the Schemas quota; the optional cap
   mitigates until a schema read model takes the registry off the publish
   path.
-- **Non-throttle failures wait longer.** With `maxReceiveCount` 25, a
-  malformed message takes about 12.5 minutes instead of about 90 seconds to
+- **Non-throttle failures wait longer.** With `maxReceiveCount` 26, a
+  malformed message takes about 13 minutes instead of about 90 seconds to
   reach the DLQ; the queue-age, delivery-retry, and DLQ alarms make this
   visible.
 

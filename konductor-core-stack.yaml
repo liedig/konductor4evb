@@ -625,11 +625,11 @@ Resources:
     Properties:
       QueueName: !Sub "konductor-publish-queue"
       VisibilityTimeout: 30
-      # 25 receives with delivery's exponential visibility backoff cover 10+
+      # 26 receives with delivery's exponential visibility backoff cover 10+
       # minutes of sustained EventBridge throttling before dead-lettering.
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt PublishDlq.Arn
-        maxReceiveCount: 25
+        maxReceiveCount: 26
 
   # Admission is the only legitimate writer: a queued command is proof of
   # validation, so any other principal able to SendMessage could inject
