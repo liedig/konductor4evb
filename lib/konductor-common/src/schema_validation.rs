@@ -113,6 +113,20 @@ fn parse_draft4(content: &str) -> Result<Value, ValidationError> {
             "schema document must be a JSON object".to_string(),
         ));
     }
+    reject_non_draft4_declaration(&schema)?;
+    reject_nested_non_draft4_declarations(&schema)?;
+    Ok(schema)
+}
+
+fn reject_nested_non_draft4_declarations(schema: &Value) -> Result<(), ValidationError> {
+    for subschema in jsonschema::Draft::Draft4.subresources_of(schema) {
+        reject_non_draft4_declaration(subschema)?;
+        reject_nested_non_draft4_declarations(subschema)?;
+    }
+    Ok(())
+}
+
+fn reject_non_draft4_declaration(schema: &Value) -> Result<(), ValidationError> {
     if let Some(declared) = schema.get("$schema").and_then(Value::as_str) {
         if !DRAFT4_DECLARATIONS.contains(&declared) {
             return Err(ValidationError::SchemaUnusable(format!(
@@ -120,20 +134,20 @@ fn parse_draft4(content: &str) -> Result<Value, ValidationError> {
             )));
         }
     }
-    Ok(schema)
+    Ok(())
 }
 
 fn build_draft4(schema: &Value) -> Result<jsonschema::Validator, ValidationError> {
+    let mut normalized = schema.clone();
+    deduplicate_equal_enum_members(&mut normalized);
     jsonschema::options()
         .with_draft(jsonschema::Draft::Draft4)
-        .build(schema)
+        .build(&normalized)
         .map_err(|e| ValidationError::SchemaUnusable(e.to_string()))
 }
 
-/// The largest `multipleOf` divisor the validator decides exactly
-/// (2^53 - 1). Above it, divisibility runs through `f64` and both accepts
-/// non-multiples and rejects true multiples.
-const MAX_EXACT_MULTIPLE_OF: u64 = 9_007_199_254_740_991;
+/// The largest `multipleOf` divisor allowed by Konductor's interoperability policy.
+const MAX_MULTIPLE_OF: u64 = 9_007_199_254_740_991;
 
 /// Keywords whose values are instances, not subschemas: a `multipleOf`
 /// inside them is data and never constrains validation.
@@ -148,10 +162,48 @@ const SCHEMA_MAP_KEYWORDS: [&str; 4] = [
     "dependencies",
 ];
 
+fn deduplicate_equal_enum_members(schema: &mut Value) {
+    match schema {
+        Value::Object(keywords) => {
+            if let Some(Value::Array(members)) = keywords.get_mut("enum") {
+                let mut unique: Vec<Value> = Vec::with_capacity(members.len());
+                for member in members.drain(..) {
+                    if !unique
+                        .iter()
+                        .any(|existing| jsonschema::json::cmp::equal(existing, &member))
+                    {
+                        unique.push(member);
+                    }
+                }
+                *members = unique;
+            }
+            for (keyword, value) in keywords {
+                if matches!(keyword.as_str(), "enum" | "default" | "const") {
+                    continue;
+                }
+                match value {
+                    Value::Object(entries) if SCHEMA_MAP_KEYWORDS.contains(&keyword.as_str()) => {
+                        for subschema in entries.values_mut() {
+                            deduplicate_equal_enum_members(subschema);
+                        }
+                    }
+                    _ => deduplicate_equal_enum_members(value),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                deduplicate_equal_enum_members(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Validates that `content` is a usable JSON Schema draft-4 document — the
 /// create/append-time gate, so nothing unvalidatable is ever stored in a
 /// registry. Beyond compiling, the gate refuses `multipleOf` divisors above
-/// 2^53 - 1, which the validator cannot decide exactly. Publish-time
+/// 2^53 - 1 under Konductor's interoperability policy. Publish-time
 /// compilation deliberately skips this check so documents stored before it
 /// existed keep validating instead of failing as unusable.
 pub fn check_draft4_document(content: &str) -> Result<(), ValidationError> {
@@ -162,7 +214,7 @@ pub fn check_draft4_document(content: &str) -> Result<(), ValidationError> {
 
 /// Walks every position that can hold a subschema, including unknown
 /// keywords (a `$ref` can target them), and rejects the first `multipleOf`
-/// divisor the validator cannot decide exactly.
+/// divisor above Konductor's interoperability bound.
 fn reject_inexact_multiple_of(schema: &Value, path: &str) -> Result<(), ValidationError> {
     match schema {
         Value::Object(keywords) => {
@@ -175,7 +227,7 @@ fn reject_inexact_multiple_of(schema: &Value, path: &str) -> Result<(), Validati
                         if exceeds_exact_multiple_of(divisor) {
                             return Err(ValidationError::SchemaUnusable(format!(
                                 "multipleOf at '{path}' is {divisor}, above \
-                                 {MAX_EXACT_MULTIPLE_OF}, the largest divisor validated exactly"
+                                 {MAX_MULTIPLE_OF}, the Konductor interoperability policy cap"
                             )));
                         }
                     }
@@ -203,9 +255,9 @@ fn reject_inexact_multiple_of(schema: &Value, path: &str) -> Result<(), Validati
 
 fn exceeds_exact_multiple_of(divisor: &serde_json::Number) -> bool {
     match (divisor.as_u64(), divisor.as_i64(), divisor.as_f64()) {
-        (Some(unsigned), _, _) => unsigned > MAX_EXACT_MULTIPLE_OF,
+        (Some(unsigned), _, _) => unsigned > MAX_MULTIPLE_OF,
         (None, Some(_), _) => false,
-        (None, None, Some(float)) => float > MAX_EXACT_MULTIPLE_OF as f64,
+        (None, None, Some(float)) => float > MAX_MULTIPLE_OF as f64,
         (None, None, None) => true,
     }
 }
@@ -853,7 +905,9 @@ mod tests {
 
             let error = check_draft4_document(content).unwrap_err();
             assert!(
-                error.to_string().contains("only JSON Schema draft-4 is supported"),
+                error
+                    .to_string()
+                    .contains("only JSON Schema draft-4 is supported"),
                 "nested dialect rejection must name the supported dialect: {error}"
             );
             assert!(ValidatorCache::new(1).get_or_compile(content).is_err());
@@ -894,8 +948,14 @@ mod tests {
             let message = error.to_string();
 
             assert!(message.contains("9007199254740991"), "{message}");
-            assert!(message.contains("Konductor interoperability policy"), "{message}");
-            assert!(!message.contains("largest divisor validated exactly"), "{message}");
+            assert!(
+                message.contains("Konductor interoperability policy"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("largest divisor validated exactly"),
+                "{message}"
+            );
         }
     }
 }
