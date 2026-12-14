@@ -31,6 +31,33 @@ test('modal contains focus, isolates background and restores the opener', async 
   await expect(opener).toBeFocused()
 })
 
+test('an unmounted modal layer can be garbage collected', async ({ page }) => {
+  await page.getByRole('button', { name: 'Open modal', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Modal', exact: true })
+  await expect(dialog).toBeVisible()
+  await dialog.evaluate((element) => {
+    Reflect.set(globalThis, '__rekaLayerUnderTest', new WeakRef(element))
+  })
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+
+  const cdp = await page.context().newCDPSession(page)
+  try {
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 1)))
+    await cdp.send('HeapProfiler.collectGarbage')
+    const retained = await page.evaluate(() => {
+      const layer = Reflect.get(globalThis, '__rekaLayerUnderTest')
+      return layer instanceof WeakRef && layer.deref() !== undefined
+    })
+    expect(retained).toBe(false)
+  } finally {
+    await page.evaluate(() => {
+      Reflect.deleteProperty(globalThis, '__rekaLayerUnderTest')
+    })
+    await cdp.detach()
+  }
+})
+
 test('removed opener has a logical focus fallback', async ({ page }) => {
   await page.getByRole('button', { name: 'Removed opener demo' }).click()
   await page.getByRole('button', { name: 'Remove opening control' }).click()
