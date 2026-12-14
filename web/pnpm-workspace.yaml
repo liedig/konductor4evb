@@ -25,3 +25,5 @@ allowBuilds:
   vue-demi: true
 minimumReleaseAgeExclude:
   - eslint-plugin-import-x@4.18.0
+patchedDependencies:
+  reka-ui@2.12.0: patches/reka-ui@2.12.0.patch
