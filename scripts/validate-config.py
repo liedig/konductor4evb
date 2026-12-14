@@ -551,6 +551,14 @@ def throttle_budget(cfg, quota):
             "the configured capacity was not accepted as evidence of account capacity"
         )
         return []
+    burst = cfg["publish_throttle_burst_limit"]
+    burst_quota = quota // 2
+    if burst > burst_quota:
+        warn(
+            f"publish_throttle_burst_limit ({burst:,}) exceeds the observed estimated "
+            f"account burst of {burst_quota:,}. Lower the publish throttle burst or "
+            "request a quota increase."
+        )
     stages = 2 * len(cfg["environments"])
     rate = cfg["publish_throttle_rate_limit"]
     aggregate = stages * rate
