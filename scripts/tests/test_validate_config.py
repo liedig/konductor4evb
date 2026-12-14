@@ -156,8 +156,9 @@ def write_toml(extra_lines):
 
 class PublishPathSettingsTest(unittest.TestCase):
     SETTINGS = {
-        "publish_throttle_rate_limit": ("PublishThrottleRateLimit", 2000),
-        "publish_throttle_burst_limit": ("PublishThrottleBurstLimit", 1000),
+        "publish_throttle_rate_limit": ("PublishThrottleRateLimit", 1000),
+        "publish_throttle_burst_limit": ("PublishThrottleBurstLimit", 500),
+        "control_plane_reserved_concurrency": ("ControlPlaneReservedConcurrency", 10),
         "publish_admission_concurrency_cap": ("PublishAdmissionConcurrencyCap", 0),
         "publish_delivery_max_concurrency": ("PublishDeliveryMaxConcurrency", 50),
         "domain_liveness_cache_seconds": ("DomainLivenessCacheSeconds", 300),
@@ -208,6 +209,7 @@ class PublishPathSettingsTest(unittest.TestCase):
             "publish_throttle_rate_limit": (0, "1"),
             "publish_throttle_burst_limit": (-1, "0"),
             "publish_admission_concurrency_cap": (-1, "0"),
+            "control_plane_reserved_concurrency": (0, "1"),
             "publish_delivery_max_concurrency": (1, "2-1000"),
             "domain_liveness_cache_seconds": (901, "0-900"),
         }
@@ -230,6 +232,7 @@ class PublishPathSettingsTest(unittest.TestCase):
             publish_throttle_rate_limit=1,
             publish_throttle_burst_limit=0,
             publish_admission_concurrency_cap=0,
+            control_plane_reserved_concurrency=1,
             publish_delivery_max_concurrency=2,
             domain_liveness_cache_seconds=900,
         )
@@ -277,158 +280,119 @@ class PublishPathSettingsTest(unittest.TestCase):
 
 
 class ThrottleBudgetTest(unittest.TestCase):
-    """The throttle budget check warns (never fails) when one stage at its
-    publish limit plus every stage's control-plane limit exceeds the account
-    API Gateway throttle, and always notes the all-stages totals."""
-
     def cfg(self, **overrides):
         cfg = dict(vc.DEFAULTS)
-        cfg.update(
-            {
-                "organization": "acme",
-                "aws_organization_arn": "arn:aws:organizations::123456789012:organization/o-abc123def4",
-            }
-        )
+        cfg.update({
+            "organization": "acme",
+            "aws_organization_arn": "arn:aws:organizations::123456789012:organization/o-abc123def4",
+        })
         cfg.update(overrides)
         return cfg
 
     def run_budget(self, cfg, quota):
         import io
         from contextlib import redirect_stderr
-
         buffer = io.StringIO()
         with redirect_stderr(buffer):
-            vc.throttle_budget(cfg, quota)
-        return buffer.getvalue()
+            errors = vc.throttle_budget(cfg, quota)
+        return errors, buffer.getvalue()
 
-    def test_defaults_fit_the_default_quota_without_warning(self):
-        output = self.run_budget(self.cfg(), 10000)
-        self.assertNotIn("WARNING", output)
-        for expected in ("19,950", "21,900", "10,000", "5,000"):
+    def test_default_aggregate_fits_exact_quota_boundary(self):
+        errors, output = self.run_budget(self.cfg(), 10000)
+        self.assertEqual(errors, [])
+        for expected in ("6,000", "4,000", "10,000"):
             self.assertIn(expected, output)
 
-    def test_lower_quota_triggers_rate_warning(self):
-        output = self.run_budget(self.cfg(), 2500)
+    def test_undersized_quota_fails_with_all_budget_values(self):
+        errors, output = self.run_budget(self.cfg(), 9999)
+        self.assertEqual(len(errors), 1)
+        for expected in ("6,000", "10,000", "9,999"):
+            self.assertIn(expected, errors[0])
+        self.assertIn("publish_throttle_rate_limit", errors[0])
         self.assertIn("WARNING", output)
-        self.assertIn("publish_throttle_rate_limit", output)
-        self.assertIn("x 3 environments", output)  # the per-method control-plane ceiling
-        self.assertIn("9,950", output)
-        self.assertIn("2,500", output)
-        self.assertNotIn("publish_throttle_burst_limit", output)
 
-    def test_raised_publish_rate_triggers_rate_warning(self):
-        output = self.run_budget(self.cfg(publish_throttle_rate_limit=9600), 10000)
-        self.assertIn("WARNING", output)
-        self.assertIn("publish_throttle_rate_limit", output)
-        self.assertIn("17,550", output)
-        self.assertIn("10,000", output)
+    def test_custom_environments_and_rate_use_both_api_surfaces(self):
+        cfg = self.cfg(environments=["dev", "qa"], publish_throttle_rate_limit=750)
+        errors, _ = self.run_budget(cfg, 7000)
+        self.assertEqual(errors, [])
+        errors, _ = self.run_budget(cfg, 6999)
+        self.assertEqual(len(errors), 1)
+        for expected in ("3,000", "7,000", "6,999"):
+            self.assertIn(expected, errors[0])
 
-    def test_publish_burst_alone_triggers_burst_warning(self):
-        output = self.run_budget(self.cfg(publish_throttle_burst_limit=6000), 10000)
-        self.assertIn("WARNING", output)
-        self.assertIn("publish_throttle_burst_limit", output)
-        self.assertIn("6,000", output)
-        self.assertIn("5,000", output)
-        self.assertNotIn("publish_throttle_rate_limit", output)
-
-    def test_warning_preserves_exit_code_and_render_output(self):
+    def test_undersized_quota_blocks_supported_validation_path(self):
         import subprocess
-
-        path = write_toml("")
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(MODULE),
-                path,
-                "--region", "us-east-1",
-                "--skip-aws-checks",
-                "--quota-fixture", "2500",
-                "--render",
-            ],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("WARNING", result.stderr)
-        self.assertEqual(result.stdout, vc.render_overrides(self.cfg()) + "\n")
+        result = subprocess.run([
+            sys.executable, str(MODULE), write_toml(""), "--region", "us-east-1",
+            "--skip-aws-checks", "--quota-fixture", "9999", "--render",
+        ], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        for expected in ("6,000", "10,000", "9,999"):
+            self.assertIn(expected, result.stderr)
 
     def test_applied_quota_is_preferred_over_the_aws_default(self):
         from unittest import mock
-
         calls = []
-
         def fake_run(cmd, **kwargs):
             calls.append(cmd)
-            result = mock.Mock()
-            result.returncode = 0
-            result.stdout = json.dumps({"Quota": {"Value": 7500.0}})
-            return result
-
+            return mock.Mock(returncode=0, stdout=json.dumps({"Quota": {"Value": 7500.0}}))
         with mock.patch.object(vc.subprocess, "run", side_effect=fake_run):
             quota, quota_note = vc.account_throttle_quota("us-east-1", None, None, False)
         self.assertEqual(quota, 7500)
         self.assertIsNone(quota_note)
-        subcommands = [cmd[2] for cmd in calls]
-        self.assertIn("get-service-quota", subcommands)
-        self.assertNotIn("get-aws-default-service-quota", subcommands)
+        self.assertNotIn("get-aws-default-service-quota", [cmd[2] for cmd in calls])
 
     def test_service_quota_subprocesses_are_time_bounded_and_timeouts_fall_back(self):
         import subprocess
         from unittest import mock
-
         def fake_run(cmd, **kwargs):
             self.assertEqual(kwargs.get("timeout"), 5)
             raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
-
         for subcommand in ("get-service-quota", "get-aws-default-service-quota"):
             with self.subTest(subcommand=subcommand):
                 with mock.patch.object(vc.subprocess, "run", side_effect=fake_run):
                     self.assertIsNone(vc.service_quota_value(subcommand, "us-east-1", None))
 
-    def test_failed_lookup_falls_back_to_the_documented_default(self):
+    def test_unobserved_quota_warns_unverified_without_new_failure(self):
+        import io
+        import subprocess
+        from contextlib import redirect_stderr
         from unittest import mock
-
-        def fake_run(cmd, **kwargs):
-            result = mock.Mock()
-            result.returncode = 1
-            result.stdout = ""
-            result.stderr = "AccessDenied"
-            return result
-
-        with mock.patch.object(vc.subprocess, "run", side_effect=fake_run):
+        with mock.patch.object(vc.subprocess, "run", side_effect=subprocess.TimeoutExpired("aws", 5)):
             quota, quota_note = vc.account_throttle_quota("us-east-1", None, None, False)
-        self.assertEqual(quota, 10000)
+        self.assertIsNone(quota)
         self.assertIn("10,000", quota_note)
+        self.assertIn("unverified", quota_note)
+        buffer = io.StringIO()
+        with redirect_stderr(buffer):
+            errors = vc.throttle_budget(self.cfg(), quota)
+        self.assertEqual(errors, [])
+        self.assertIn("WARNING", buffer.getvalue())
+        self.assertIn("unverified", buffer.getvalue())
 
-    def test_skip_aws_checks_falls_back_to_the_documented_default(self):
+    def test_skip_aws_checks_warns_that_quota_is_unverified(self):
         quota, quota_note = vc.account_throttle_quota("us-east-1", None, None, True)
-        self.assertEqual(quota, 10000)
+        self.assertIsNone(quota)
         self.assertIn("10,000", quota_note)
+        self.assertIn("unverified", quota_note)
 
     def test_quota_fixture_wins(self):
         quota, quota_note = vc.account_throttle_quota("us-east-1", None, 2500, False)
         self.assertEqual(quota, 2500)
         self.assertIsNone(quota_note)
 
-    def test_the_aws_default_quota_fallback_is_disclosed(self):
+    def test_aws_default_does_not_verify_the_observed_prerequisite(self):
         from unittest import mock
-
         def fake_run(cmd, **kwargs):
-            result = mock.Mock()
             if "get-service-quota" in cmd:
-                result.returncode = 1
-                result.stdout = ""
-                result.stderr = "AccessDenied"
-            else:
-                result.returncode = 0
-                result.stdout = json.dumps({"Quota": {"Value": 2500.0}})
-            return result
-
+                return mock.Mock(returncode=1, stdout="", stderr="AccessDenied")
+            return mock.Mock(returncode=0, stdout=json.dumps({"Quota": {"Value": 2500.0}}))
         with mock.patch.object(vc.subprocess, "run", side_effect=fake_run):
             quota, quota_note = vc.account_throttle_quota("us-east-1", None, None, False)
-        self.assertEqual(quota, 2500)
-        self.assertIsNotNone(quota_note)
-        self.assertIn("AWS default", quota_note)
+        self.assertIsNone(quota)
+        self.assertIn("unverified", quota_note)
+        self.assertIn("10,000", quota_note)
 
 
 class ControlPlaneMethodCountTest(unittest.TestCase):

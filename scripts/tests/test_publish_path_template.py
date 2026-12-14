@@ -60,14 +60,20 @@ class PublishPathTemplateTest(unittest.TestCase):
     def test_publish_throttle_rate_limit_parameter(self):
         param = self.parameter("PublishThrottleRateLimit")
         self.assertEqual(param["Type"], "Number")
-        self.assertEqual(param["Default"], 2000)
+        self.assertEqual(param["Default"], 1000)
         self.assertEqual(param["MinValue"], 1)
 
     def test_publish_throttle_burst_limit_parameter(self):
         param = self.parameter("PublishThrottleBurstLimit")
         self.assertEqual(param["Type"], "Number")
-        self.assertEqual(param["Default"], 1000)
+        self.assertEqual(param["Default"], 500)
         self.assertEqual(param["MinValue"], 0)
+
+    def test_control_plane_reserved_concurrency_parameter(self):
+        param = self.parameter("ControlPlaneReservedConcurrency")
+        self.assertEqual(param["Type"], "Number")
+        self.assertEqual(param["Default"], 10)
+        self.assertEqual(param["MinValue"], 1)
 
     def test_publish_admission_concurrency_cap_parameter(self):
         param = self.parameter("PublishAdmissionConcurrencyCap")
@@ -125,6 +131,39 @@ class PublishPathTemplateTest(unittest.TestCase):
                 ]
             },
         )
+
+    def test_every_non_publish_api_function_has_reserved_concurrency(self):
+        expected = {
+            "OAuthAuthorizerFunction", "ListDomainsFunction",
+            "PendingRegistrationsFunction", "DescribeDomainFunction",
+            "DomainStateFunction", "ListSubscriptionsFunction",
+            "DescribeSubscriptionFunction", "ListSchemasFunction",
+            "DescribeSchemaFunction", "SchemaAdminFunction",
+            "SchemaPromotionsFunction", "DecideFunction",
+            "BindingAdminFunction", "EntitlementAdminFunction",
+            "MetadataAdminFunction",
+        }
+        api_functions = {
+            name for name, resource in self.resources.items()
+            if resource.get("Type") == "AWS::Serverless::Function"
+            and any(event.get("Type") == "Api" for event in resource.get("Properties", {}).get("Events", {}).values())
+            and name != "PublishEventsAdmissionFunction"
+        }
+        self.assertEqual(api_functions | {"OAuthAuthorizerFunction"}, expected)
+        for name in expected:
+            with self.subTest(function=name):
+                self.assertEqual(
+                    self.resources[name]["Properties"]["ReservedConcurrentExecutions"],
+                    {"Ref": "ControlPlaneReservedConcurrency"},
+                )
+
+    def test_domain_disable_path_is_reserved_end_to_end(self):
+        for name in ("OAuthAuthorizerFunction", "DomainStateFunction"):
+            with self.subTest(function=name):
+                self.assertEqual(
+                    self.resources[name]["Properties"]["ReservedConcurrentExecutions"],
+                    {"Ref": "ControlPlaneReservedConcurrency"},
+                )
 
     def test_delivery_scaling_config_bounds_concurrency(self):
         trigger = self.resources["PublishEventsFunction"]["Properties"]["Events"]["SqsTrigger"]["Properties"]
