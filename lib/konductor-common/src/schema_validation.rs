@@ -942,6 +942,99 @@ mod tests {
         }
 
         #[test]
+        fn later_draft_keywords_and_property_dependencies_remain_data() {
+            let draft7 = "http://json-schema.org/draft-07/schema#";
+            let nested = serde_json::json!({"$schema": draft7});
+            let cases = [
+                ("if", serde_json::json!({"if": nested.clone()})),
+                ("then", serde_json::json!({"then": nested.clone()})),
+                ("else", serde_json::json!({"else": nested.clone()})),
+                ("contains", serde_json::json!({"contains": nested.clone()})),
+                (
+                    "propertyNames",
+                    serde_json::json!({"propertyNames": nested.clone()}),
+                ),
+                (
+                    "$defs",
+                    serde_json::json!({"$defs": {"nested": nested.clone()}}),
+                ),
+                (
+                    "prefixItems",
+                    serde_json::json!({"prefixItems": [nested.clone()]}),
+                ),
+                (
+                    "dependentSchemas",
+                    serde_json::json!({"dependentSchemas": {"nested": nested}}),
+                ),
+            ];
+
+            let rejections: Vec<String> = cases
+                .into_iter()
+                .filter_map(|(keyword, schema)| {
+                    check_draft4_document(&schema.to_string())
+                        .err()
+                        .map(|error| format!("{keyword}: {error}"))
+                })
+                .collect();
+            assert!(
+                rejections.is_empty(),
+                "later-draft keywords must remain uninterpreted data: {rejections:#?}"
+            );
+            assert!(check_draft4_document(
+                &serde_json::json!({"dependencies": {"amount": ["$schema", "other"]}}).to_string()
+            )
+            .is_ok());
+        }
+
+        #[test]
+        fn every_actual_draft4_position_rejects_a_newer_nested_dialect() {
+            let draft7 = "http://json-schema.org/draft-07/schema#";
+            let nested = serde_json::json!({"$schema": draft7});
+            let cases = [
+                (
+                    "additionalItems",
+                    serde_json::json!({"additionalItems": nested.clone()}),
+                ),
+                (
+                    "additionalProperties",
+                    serde_json::json!({"additionalProperties": nested.clone()}),
+                ),
+                ("not", serde_json::json!({"not": nested.clone()})),
+                ("single items", serde_json::json!({"items": nested.clone()})),
+                (
+                    "array items",
+                    serde_json::json!({"items": [nested.clone()]}),
+                ),
+                ("allOf", serde_json::json!({"allOf": [nested.clone()]})),
+                ("anyOf", serde_json::json!({"anyOf": [nested.clone()]})),
+                ("oneOf", serde_json::json!({"oneOf": [nested.clone()]})),
+                (
+                    "properties",
+                    serde_json::json!({"properties": {"nested": nested.clone()}}),
+                ),
+                (
+                    "patternProperties",
+                    serde_json::json!({"patternProperties": {"^x$": nested.clone()}}),
+                ),
+                (
+                    "definitions",
+                    serde_json::json!({"definitions": {"nested": nested.clone()}}),
+                ),
+                (
+                    "schema dependencies",
+                    serde_json::json!({"dependencies": {"amount": nested}}),
+                ),
+            ];
+
+            for (position, schema) in cases {
+                assert!(
+                    check_draft4_document(&schema.to_string()).is_err(),
+                    "actual Draft 4 position must reject a nested newer dialect: {position}"
+                );
+            }
+        }
+
+        #[test]
         fn large_divisor_rejection_describes_konductor_policy() {
             let error = check_draft4_document(r#"{"multipleOf": 9007199254740992}"#)
                 .expect_err("the interoperability cap must remain enforced");
