@@ -17,7 +17,7 @@ See proposal.md (Why) for the benchmark and the bottlenecks. The current shape t
 
 - Replace the fixed limits Konductor sets on itself with operator settings. The defaults keep publish traffic from using up the account's shared API Gateway throttle, and otherwise only operator-raisable AWS quotas bound the publish path.
 - Cut per-event delivery cost and latency by batching, and cut admission latency by caching domain liveness and pre-warming connections.
-- Under sustained EventBridge throttling, build a delayed backlog and never dead-letter valid events.
+- Under sustained EventBridge throttling, build a delayed backlog with at least approximately ten minutes of minimum-backoff recovery for fresh messages; longer outages can exhaust the receive budget and require DLQ recovery.
 - Change no wire contract: the request and response bodies, the queue message format (legacy and format 2), and the delivered envelope all stay byte-for-byte the same.
 
 **Non-Goals:**
@@ -126,7 +126,7 @@ The log lines carry no data, principal, or token fields.
 
 Validation computes aggregate = 2 × environment count × per-stage publish rate, then requires aggregate + 4,000 rps <= observed account quota. The default is 6,000 + 4,000 = 10,000. Undersized observation returns a validation error naming all three values. The existing two Service Quotas calls each retain their five-second timeout. If the applied quota cannot be observed, validation returns no capacity error and warns that the prerequisite is unverified; neither an AWS default nor the documented default is treated as an observation.
 
-ControlPlaneReservedConcurrency defaults to 10 and is referenced by all 14 non-publish API-backed functions and OAuthAuthorizerFunction. DomainStateFunction performs the disable directly (DynamoDB update and EventBridge emission), starts no workflow, and invokes no Lambda, so OAuth authorizer plus DomainStateFunction is the complete disable call path. IAM has no disable route. Publish admission is excluded. Default reservations total 150; account quota must leave at least Lambda's required 100 unreserved executions after all Regional reservations.
+ControlPlaneReservedConcurrency defaults to 10 and is referenced by all 14 non-publish API-backed functions and OAuthAuthorizerFunction. DomainStateFunction performs disable as a conditional DynamoDB transition only; EventBridge emission belongs to retry-provisioning. Disable starts no workflow and invokes no Lambda, so OAuth authorizer plus DomainStateFunction is the complete call path. IAM has no disable route. Publish admission is excluded. Default reservations total 150; account quota must leave at least Lambda's required 100 unreserved executions after all Regional reservations.
 
 ### 10. Side-effects classification
 
@@ -156,7 +156,7 @@ Both records in `docs/development/side-effects/publishing.md` get dated updates.
 - [Uncapped admission can consume account concurrency that other functions need] → Reserved concurrency protects every non-publish API handler and OAuth authorizer; operators must keep at least 100 unreserved executions after all Regional reservations.
 - [Disable is no longer immediate, so publishes for up to one window (default 5 min) still deliver] → The window is configurable, and 0 restores per-request reads. The behavior change appears in the CHANGELOG, `domain-statuses.md`, `publish-validation.md`, and the publishing guide.
 - [`maxReceiveCount` 26 makes non-throttle failures, such as a malformed or `INACTIVE` message, take about 13 min instead of about 90 s to reach the DLQ] → Accepted. Admission makes such messages rare, and the new queue-age and DLQ alarms make them visible.
-- [Partial-batch crash widens the duplicate window from 1 to up to 10 events] → At-least-once delivery is already the contract, and consumers dedupe on `idempotencyKey`.
+- [Concurrent batching changes duplicate timing] → The previous serial handler could redeliver as many as nine accepted records when crashing on the tenth. Concurrent batching changes commit timing, not the maximum duplicate count; consumers deduplicate on `idempotencyKey`.
 - [In-invocation retries lengthen invocations against a 30 s visibility timeout] → The retry budget stops 5 s before the invocation's deadline, and the remaining throttled entries move to the visibility backoff.
 - [`ChangeMessageVisibility` fails] → It is logged, and the message falls back to the standard visibility timeout. No message is lost.
 - [The publish throttle admits faster than the Region's `PutEvents` quota can deliver] → Admitted events queue up and drain at the EventBridge rate (`202` still means owned). The queue-age alarm signals a sustained deficit, and `service-quotas.md` explains how to size each limit.
@@ -165,7 +165,7 @@ Both records in `docs/development/side-effects/publishing.md` get dated updates.
 
 ## Migration Plan
 
-1. **Deploy.** This is a normal `make deploy-core`. Validation now also prints the throttle budget note, and a warning when one stage could exceed the account throttle. Reading the quota needs `servicequotas:GetServiceQuota` and `servicequotas:GetAWSDefaultServiceQuota`. Without them, the check falls back to 10,000 and says so. Every new parameter has a default, and `make build` re-renders stages, so rendered stages pick up the publish method setting. CloudFormation removes admission's reserved concurrency, adds `ScalingConfig` to the event source mapping, and updates the queue's redrive policy in place. No resource is replaced.
+1. **Deploy.** This is a normal `make deploy-core`. Validation enforces 2 × environments × rate + 4,000 <= observed quota and fails an undersized observation with aggregate, required, and observed values. Reading the quota needs `servicequotas:GetServiceQuota` and `servicequotas:GetAWSDefaultServiceQuota`. An unavailable applied quota remains nonfatal and explicitly unverified; neither default is an observation. The independent burst advisory remains nonfatal. Every new parameter has a default, and `make build` re-renders stages, so rendered stages pick up the publish method setting. CloudFormation removes admission's reserved concurrency, adds `ScalingConfig` to the event source mapping, and updates the queue's redrive policy in place. No resource is replaced.
 2. **Compatibility.** The queue message format and the envelope do not change, so in-flight messages deliver identically before, during, and after the update.
 3. **Validation.** Re-run the issue #6 load profile against a dev deployment. Compare median and p99 enqueue-to-delivery times, admission throttles, and DLQ arrivals.
 4. **Rollback.** Redeploy the previous version. Messages with a receive count above 3 at rollback time go to the DLQ on their next receive, and are re-driven by re-publishing, as `PublishQueueAdmissionOnlyPolicy` requires.

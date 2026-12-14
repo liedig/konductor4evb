@@ -44,9 +44,10 @@ Five levers, all operator-tunable through the
    Publish admission remains uncapped by default. Instead,
    `control_plane_reserved_concurrency` (default 10) applies to all 14
    non-publish API-backed handlers and the OAuth authorizer. Domain disable
-   calls only `DomainStateFunction`, which writes DynamoDB and emits an
-   EventBridge event; it starts no workflow and invokes no other Lambda, so
-   its complete Lambda call path is OAuth authorizer → domain-state handler.
+   calls only `DomainStateFunction`, whose disable action performs only the
+   conditional DynamoDB transition; EventBridge emission belongs to
+   retry-provisioning. Disable starts no workflow and invokes no other
+   Lambda, so its complete call path is OAuth authorizer → domain-state handler.
    IAM callers have no disable route. The default 15 × 10 reservations total
    150; the Regional account quota must leave Lambda's required minimum of
    100 unreserved executions after every reservation in that account/Region.

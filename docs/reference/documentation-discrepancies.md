@@ -850,3 +850,21 @@ instances at activation time, and event rate multiplies it indirectly by
 driving instance scale-out. The correct bound and the per-instance semantics
 need a technical review and a runbook correction; reported here rather than
 resolved silently.
+
+## D35
+
+**The publish-capacity records attributed retry-provisioning emission to
+disable.** The [publish-path decision](../decisions/tune-publish-path.md) and
+`tune-publish-path` design said domain disable writes DynamoDB and emits an
+EventBridge event. The implementation's disable action performs only the
+conditional DynamoDB transition; `DomainStateFunction` emits EventBridge only
+for `retry-provisioning`. This did not change the reservation conclusion:
+OAuth authorizer → `DomainStateFunction` remains the complete disable call
+path, with no workflow or additional Lambda invocation.
+
+**Documentation resolved 2026-12-14:** verifier review of PR #17 identified the
+conflict. The decision and OpenSpec design now distinguish the conditional
+disable transition from retry-provisioning emission. Evidence:
+`platform_admin_disables_an_active_domain` and
+`retry_on_failed_domain_approves_and_emits_retry_event` in
+`domain-management/functions/domain-state/src/handler.rs`.

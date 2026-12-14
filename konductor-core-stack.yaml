@@ -102,8 +102,9 @@ Parameters:
       environment stage of both control-plane APIs. Method-level, so every
       other route keeps the stage-wide 50 rps / burst 100. Stage and method
       throttles are ceilings against the account API Gateway throttle, not
-      reservations; validation warns when a raised value no longer fits the
-      account quota.
+      reservations; validation requires aggregate publish rate plus 4,000
+      rps headroom to fit the observed account quota and separately warns
+      when the configured burst exceeds the estimated account burst.
   PublishThrottleBurstLimit:
     Type: Number
     Default: 500

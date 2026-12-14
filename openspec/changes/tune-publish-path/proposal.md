@@ -24,7 +24,7 @@ The publish API should perform as well as the platform allows. Its limits should
 - **Throttle recovery.**
   - Throttled entries are retried inside the invocation with backoff and jitter.
   - Messages still throttled after that become visible again after a short exponential backoff with jitter, instead of the full visibility timeout.
-  - The queue's receive budget rises so that sustained throttling does not send valid events to the DLQ.
+  - Fresh messages receive at least approximately ten minutes of minimum-backoff recovery during sustained throttling; longer outages can exhaust the receive budget and require DLQ recovery.
   - Failures for other reasons keep today's timing.
 - **Domain liveness cache.** Admission and delivery share a cache in `konductor-common` that remembers only `ACTIVE` domains. Its lifetime is configurable, defaults to 5 minutes, and a value of 0 turns caching off. `INACTIVE` and missing domains are never cached. **Behavior change:** disabling a domain now stops publishing and delivery within the configured lifetime, instead of on the next request. Re-enabling still takes effect immediately.
 - **Init pre-warm.** Admission opens its DynamoDB and SQS connections during Lambda init with best-effort calls, so the first request on a new instance doesn't pay for the TLS handshakes.
@@ -66,7 +66,7 @@ None. The behavior belongs to the existing event-publishing and domain-managemen
   - the publish queue's `maxReceiveCount`,
   - IAM changes: delivery gets `sqs:ChangeMessageVisibility`, admission gets `sqs:GetQueueAttributes`,
   - environment variables, metric filters, and alarms.
-- **Configuration:** `scripts/validate-config.py`, `konductor-platform.toml.example`, and `docs/reference/configuration.md` gain six updateable settings. The rendered environment stages carry the publish throttle. `validate-config.py` reads the API Gateway account throttle quota (`L-8A5B8E43`) through the Service Quotas API with the operator's credentials. When that read is not possible, it falls back to the documented default and says so.
+- **Configuration:** `scripts/validate-config.py`, `konductor-platform.toml.example`, and `docs/reference/configuration.md` gain six updateable settings. The rendered environment stages carry the publish throttle. `validate-config.py` reads the API Gateway account throttle quota (`L-8A5B8E43`) through the Service Quotas API with the operator's credentials. Validation enforces 2 × environments × rate + 4,000 <= observed quota. An undersized observed quota fails with aggregate, required, and observed values. An unavailable applied quota remains nonfatal and explicitly unverified; neither the AWS default nor the documented default is treated as an observation. A separate nonfatal burst advisory remains.
 - **APIs:** request and response contracts are unchanged. `429` responses from API Gateway now start at the publish throttle rather than the shared 50 rps stage limit.
 - **Operations:** the publish throttle setting, the account Lambda concurrency, the API Gateway account throttle, and the EventBridge `PutEvents` quota become the publish path's main limits.
   - Without a cap, admission can scale far beyond 100 instances. Each new instance fetches its schemas from the registry, so with a low Schemas API quota a sharp scale-out can trigger fail-closed `503`s. The optional cap mitigates this until a schema read model takes the registry off the publish path.
