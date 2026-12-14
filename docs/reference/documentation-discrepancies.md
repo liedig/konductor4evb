@@ -814,3 +814,21 @@ maintenance rules are authoritative for this ordering.
 [documentation-site requirement](../../openspec/specs/documentation-site/spec.md#requirement-reader-oriented-navigation-and-onboarding-paths)
 now matches the implemented application-team-first order. The archived delta
 retains its original wording as historical intent.
+
+## D35
+
+**The multipleOf divisor cap was documented as a current validator limitation.**
+The [divisor decision](../decisions/refuse-inexact-multiple-of-divisors.md) and
+[schema-management requirement](../../openspec/specs/schema-management/spec.md#requirement-flat-publisher-schema-creation-api)
+attributed the 2^53 - 1 cap to inexact arithmetic in the installed validator.
+The `jsonschema` 0.64.1 release repaired large-number `multipleOf` arithmetic,
+while the implementation and compatibility tests continue to enforce the same
+admission boundary as Konductor policy.
+
+**Documentation resolved 2026-12-14:** the decision, requirement, and rejection
+message now describe the retained cap as Konductor interoperability policy. The
+cap and its accepted and rejected inputs are unchanged. Evidence:
+`schema_validation::tests::integer_multiple_of_divisors_above_the_exact_bound_are_rejected_wherever_they_appear`,
+`schema_validation::tests::exact_multiple_of_divisors_and_non_schema_values_are_not_rejected`,
+and
+`schema_validation::tests::draft4_upgrade_compatibility::large_divisor_rejection_describes_konductor_policy`.
