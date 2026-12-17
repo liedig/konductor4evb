@@ -92,14 +92,15 @@ def test_remediation_delivery_reservation_matches_single_mapping_maximum():
     assert delivery["ReservedConcurrentExecutions"] == maximum
 
 
-def test_remediation_retry_alarm_describes_two_consecutive_periods():
+def test_remediation_retry_alarm_describes_sparse_evaluation():
     alarm = load_template()["Resources"]["PublishDeliveryRetryAlarm"]["Properties"]
 
     assert alarm["Period"] == 300
     assert alarm["EvaluationPeriods"] == 2
     assert alarm["AlarmDescription"] == (
-        "At least one publish delivery retry in each of two consecutive "
-        "five-minute periods — sustained EventBridge throttling, an inactive "
-        "domain, or poison messages; the queue-age metric cannot see repeatedly "
-        "received messages on standard queues"
+        "At least one publish delivery retry in each of two evaluated "
+        "five-minute periods — missing periods may be skipped, so evaluated "
+        "periods need not be adjacent; sustained EventBridge throttling, an "
+        "inactive domain, or poison messages; the queue-age metric cannot see "
+        "repeatedly received messages on standard queues"
     )
