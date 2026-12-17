@@ -4,6 +4,12 @@ use serde_json::{json, Value};
 
 use crate::error::{ControlPlaneError, ValidationExceptionField, ValidationExceptionReason};
 
+#[cfg(test)]
+thread_local! {
+    static DETAIL_SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ENTRY_MEASUREMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Maximum length EventBridge allows for a rule name.
 pub const RULE_NAME_MAX_LEN: usize = 64;
 
@@ -222,6 +228,8 @@ impl EventEnvelope {
                 "idempotency key must not be empty".to_string(),
             ));
         }
+        #[cfg(test)]
+        DETAIL_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
         let detail = serde_json::to_string(&self.detail).map_err(|e| {
             validation_error("detail", format!("envelope is not serializable: {e}"))
         })?;
@@ -293,6 +301,8 @@ pub fn put_events_entry_bytes(
     event_bus_name: &str,
     detail: &str,
 ) -> usize {
+    #[cfg(test)]
+    ENTRY_MEASUREMENTS.with(|count| count.set(count.get() + 1));
     serde_json::to_vec(&put_events_entry_value(
         source,
         detail_type,
@@ -612,6 +622,25 @@ mod tests {
             json!({}),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn remediation_validated_detail_is_serialized_and_measured_once() {
+        DETAIL_SERIALIZATIONS.with(|count| count.set(0));
+        ENTRY_MEASUREMENTS.with(|count| count.set(0));
+
+        let envelope = sample_envelope();
+        let (detail, size) = envelope.validated_detail();
+        let entry = envelope.entry_json();
+
+        assert_eq!(entry["Detail"], json!(detail));
+        assert_eq!(
+            size,
+            serde_json::to_vec(&entry).unwrap().len(),
+            "validation and grouping must share the measured entry size"
+        );
+        assert_eq!(DETAIL_SERIALIZATIONS.with(|count| count.get()), 1);
+        assert_eq!(ENTRY_MEASUREMENTS.with(|count| count.get()), 1);
     }
 
     #[test]

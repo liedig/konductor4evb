@@ -548,6 +548,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remediation_timeout_derives_unresolved_ids_from_outcomes_and_lost_tasks() {
+        let entry = |message_id: &str| PreparedEntry {
+            message_id: message_id.to_string(),
+            receipt_handle: None,
+            receive_count: 1,
+            sent_timestamp_ms: 1_000,
+            domain: "orders".to_string(),
+            request_entry: PutEventsRequestEntry::builder()
+                .event_bus_name("acme-prod-orders-event-bus")
+                .source("acme-orders")
+                .detail_type("OrderNotification")
+                .detail("{}")
+                .build(),
+            size_bytes: 100,
+        };
+        let outcomes = vec![ChunkOutcome {
+            entry: entry("msg-accepted"),
+            result: EntrySendResult::Accepted,
+            accepted_ms: 1_100,
+        }];
+        let lost = vec![("msg-lost".to_string(), "task failed".to_string())];
+
+        assert_eq!(
+            unresolved_messages(
+                vec![
+                    "msg-accepted".to_string(),
+                    "msg-lost".to_string(),
+                    "msg-pending".to_string(),
+                ],
+                &outcomes,
+                &lost,
+            ),
+            vec![(
+                "msg-pending".to_string(),
+                "the invocation ran out of time during the send".to_string(),
+            )]
+        );
+    }
+
+    #[test]
     fn the_visibility_budget_reserves_the_response_margin() {
         assert_eq!(
             visibility_budget(Duration::from_secs(5)),

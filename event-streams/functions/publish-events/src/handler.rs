@@ -434,6 +434,20 @@ mod tests {
 
     const SENT_MS: &str = "1785407400123"; // 2026-07-30T10:30:00.123Z
 
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     fn set_env() {
         std::env::set_var("ORGANIZATION", "acme");
         std::env::set_var("DOMAINS_TABLE", "domains-test");
@@ -2270,6 +2284,55 @@ mod tests {
         .unwrap();
 
         assert_eq!(failures(&response), ["msg-t"]);
+    }
+
+    #[test]
+    fn remediation_delivered_logs_carry_each_entrys_domain_and_environment() {
+        let buffer = LogBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let failed = record_outcomes(
+                vec![
+                    send::DeliveryOutcome::Delivered {
+                        sent_timestamp_ms: 1_000,
+                        accepted_ms: 1_100,
+                        domain: "orders".to_string(),
+                        environment: "prod".to_string(),
+                    },
+                    send::DeliveryOutcome::Delivered {
+                        sent_timestamp_ms: 1_001,
+                        accepted_ms: 1_101,
+                        domain: "payments".to_string(),
+                        environment: "dev".to_string(),
+                    },
+                ],
+                1_050,
+            );
+            assert!(failed.is_empty());
+        });
+
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        let entries: Vec<Value> = logs
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["fields"]["domain"], "orders");
+        assert_eq!(entries[0]["fields"]["environment"], "prod");
+        assert_eq!(entries[1]["fields"]["domain"], "payments");
+        assert_eq!(entries[1]["fields"]["environment"], "dev");
+        for forbidden in ["payload", "principal", "token", "receipt_handle"] {
+            assert!(
+                !logs.contains(forbidden),
+                "delivered logs must not contain {forbidden}"
+            );
+        }
     }
 
     #[test]
