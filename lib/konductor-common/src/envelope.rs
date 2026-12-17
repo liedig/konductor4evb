@@ -4,10 +4,34 @@ use serde_json::{json, Value};
 
 use crate::error::{ControlPlaneError, ValidationExceptionField, ValidationExceptionReason};
 
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static DETAIL_SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ENTRY_MEASUREMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Resets envelope accounting instrumentation for a production-path regression test.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub fn reset_envelope_accounting_for_test() {
+    DETAIL_SERIALIZATIONS.with(|count| count.set(0));
+    ENTRY_MEASUREMENTS.with(|count| count.set(0));
+}
+
+/// Returns detail serialization and entry measurement counts for the current thread.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub fn envelope_accounting_for_test() -> (usize, usize) {
+    (
+        DETAIL_SERIALIZATIONS.with(|count| count.get()),
+        ENTRY_MEASUREMENTS.with(|count| count.get()),
+    )
+}
+
 /// Maximum length EventBridge allows for a rule name.
 pub const RULE_NAME_MAX_LEN: usize = 64;
 
-/// Maximum size EventBridge accepts for a single PutEvents entry.
+/// Maximum size publish admission accepts for a single PutEvents entry.
 pub const PUT_EVENTS_ENTRY_MAX_BYTES: usize = 256 * 1024;
 
 /// Canonical `detail.metadata` stamped by the publish path. All three fields
@@ -114,6 +138,8 @@ pub struct EventEnvelope {
     pub detail_type: String,
     pub event_bus_name: String,
     pub detail: EnvelopeDetail,
+    detail_json: String,
+    entry_size_bytes: usize,
 }
 
 impl EventEnvelope {
@@ -142,9 +168,15 @@ impl EventEnvelope {
                 }),
                 data,
             },
+            detail_json: String::new(),
+            entry_size_bytes: 0,
         };
-        envelope.validate()?;
-        Ok(envelope)
+        let (detail_json, entry_size_bytes) = envelope.validate_and_measure()?;
+        Ok(Self {
+            detail_json,
+            entry_size_bytes,
+            ..envelope
+        })
     }
 
     /// Builds the new-format envelope: the legacy built-ins plus the exact
@@ -181,14 +213,31 @@ impl EventEnvelope {
                 metadata: MetadataBlock::Composed(composed),
                 data,
             },
+            detail_json: String::new(),
+            entry_size_bytes: 0,
         };
-        envelope.validate()?;
-        Ok(envelope)
+        let (detail_json, entry_size_bytes) = envelope.validate_and_measure()?;
+        Ok(Self {
+            detail_json,
+            entry_size_bytes,
+            ..envelope
+        })
     }
 
     /// Envelope and EventBridge entry constraints, checked before delivery.
+    /// Successful validation refreshes the serialized detail and measured size.
     /// Business data is never validated against schema content.
-    pub fn validate(&self) -> Result<(), ControlPlaneError> {
+    pub fn validate(&mut self) -> Result<(), ControlPlaneError> {
+        if let MetadataBlock::Composed(metadata) = &self.detail.metadata {
+            metadata.check_reserved()?;
+        }
+        let (detail_json, entry_size_bytes) = self.validate_and_measure()?;
+        self.detail_json = detail_json;
+        self.entry_size_bytes = entry_size_bytes;
+        Ok(())
+    }
+
+    fn validate_and_measure(&self) -> Result<(String, usize), ControlPlaneError> {
         if self.source.is_empty() {
             return Err(validation_error(
                 "source",
@@ -222,31 +271,121 @@ impl EventEnvelope {
                 "idempotency key must not be empty".to_string(),
             ));
         }
-        let entry_bytes = serde_json::to_vec(&self.entry_json()).map_err(|e| {
+        #[cfg(any(test, feature = "test-util"))]
+        DETAIL_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
+        let detail = serde_json::to_string(&self.detail).map_err(|e| {
             validation_error("detail", format!("envelope is not serializable: {e}"))
         })?;
-        if entry_bytes.len() > PUT_EVENTS_ENTRY_MAX_BYTES {
+        let entry_bytes = put_events_entry_bytes(
+            &self.source,
+            &self.detail_type,
+            &self.event_bus_name,
+            &detail,
+        );
+        if entry_bytes > PUT_EVENTS_ENTRY_MAX_BYTES {
             return Err(validation_error(
                 "detail",
                 format!(
-                    "entry is {} bytes; EventBridge allows at most {PUT_EVENTS_ENTRY_MAX_BYTES}",
-                    entry_bytes.len()
+                    "entry is {entry_bytes} bytes; publish admission allows at most {PUT_EVENTS_ENTRY_MAX_BYTES}"
                 ),
             ));
         }
-        Ok(())
+        Ok((detail, entry_bytes))
+    }
+
+    /// The detail JSON and entry size established by validation, reused by
+    /// delivery preparation and request grouping without repeating either.
+    pub fn validated_detail(&self) -> (&str, usize) {
+        (&self.detail_json, self.entry_size_bytes)
     }
 
     /// The PutEvents entry shape: top-level envelope fields plus the
     /// serialized detail, mirroring the wire format for size validation.
     pub fn entry_json(&self) -> Value {
-        json!({
-            "Source": self.source,
-            "DetailType": self.detail_type,
-            "EventBusName": self.event_bus_name,
-            "Detail": serde_json::to_string(&self.detail).unwrap_or_default(),
-        })
+        put_events_entry_value(
+            &self.source,
+            &self.detail_type,
+            &self.event_bus_name,
+            &self.detail_json,
+        )
     }
+}
+
+/// Maximum entries EventBridge accepts in one `PutEvents` request.
+pub const PUT_EVENTS_MAX_ENTRIES_PER_REQUEST: usize = 10;
+
+/// Exclusive aggregate size budget for all entries in one `PutEvents` request.
+/// Admission separately retains [`PUT_EVENTS_ENTRY_MAX_BYTES`] per entry.
+pub const PUT_EVENTS_REQUEST_MAX_BYTES: usize = 1024 * 1024;
+
+/// The `PutEvents` entry shape: source, detail-type, bus, and the serialized
+/// detail. One definition serves both the wire format ([`EventEnvelope::entry_json`])
+/// and the size measurement ([`put_events_entry_bytes`]), so the two can
+/// never disagree about what an entry carries.
+fn put_events_entry_value(
+    source: &str,
+    detail_type: &str,
+    event_bus_name: &str,
+    detail: &str,
+) -> Value {
+    json!({
+        "Source": source,
+        "DetailType": detail_type,
+        "EventBusName": event_bus_name,
+        "Detail": detail,
+    })
+}
+
+/// The size of a `PutEvents` entry as the publish path measures it: the
+/// serialized entry envelope (source, detail-type, bus, and detail) in
+/// bytes. This covers every field EventBridge's documented accounting counts
+/// (source, detail-type, detail, and resources, of which the publish path
+/// uses none) plus the JSON envelope overhead and the bus name, so it is
+/// always at least as strict as the service-side check. Admission's
+/// per-entry validation and delivery's request chunking both use this
+/// measure, so the two never disagree about an entry's size.
+pub fn put_events_entry_bytes(
+    source: &str,
+    detail_type: &str,
+    event_bus_name: &str,
+    detail: &str,
+) -> usize {
+    #[cfg(any(test, feature = "test-util"))]
+    ENTRY_MEASUREMENTS.with(|count| count.set(count.get() + 1));
+    serde_json::to_vec(&put_events_entry_value(
+        source,
+        detail_type,
+        event_bus_name,
+        detail,
+    ))
+    .map(|bytes| bytes.len())
+    .unwrap_or(usize::MAX)
+}
+
+/// Splits prepared entries — `(size in bytes, entry)` pairs — into
+/// `PutEvents` requests of at most [`PUT_EVENTS_MAX_ENTRIES_PER_REQUEST`]
+/// entries and less than [`PUT_EVENTS_REQUEST_MAX_BYTES`] in total, keeping
+/// entry order. An entry that fills the budget on its own forms its own
+/// request.
+pub fn chunk_put_events_entries<T>(entries: Vec<(usize, T)>) -> Vec<Vec<T>> {
+    let mut requests: Vec<Vec<T>> = Vec::new();
+    let mut current: Vec<T> = Vec::new();
+    let mut current_bytes = 0usize;
+    for (size, entry) in entries {
+        if !current.is_empty()
+            && (current.len() >= PUT_EVENTS_MAX_ENTRIES_PER_REQUEST
+                || current_bytes + size >= PUT_EVENTS_REQUEST_MAX_BYTES)
+        {
+            requests.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current.push(entry);
+        current_bytes += size;
+    }
+    if !current.is_empty() {
+        requests.push(current);
+    }
+    requests
 }
 
 /// ISO 8601 with exactly millisecond precision and a `Z` suffix, matching the
@@ -535,6 +674,48 @@ mod tests {
     }
 
     #[test]
+    fn remediation_validated_detail_is_serialized_and_measured_once() {
+        DETAIL_SERIALIZATIONS.with(|count| count.set(0));
+        ENTRY_MEASUREMENTS.with(|count| count.set(0));
+
+        let envelope = sample_envelope();
+        let (detail, size) = envelope.validated_detail();
+        let entry = envelope.entry_json();
+
+        assert_eq!(entry["Detail"], json!(detail));
+        assert_eq!(
+            size,
+            serde_json::to_vec(&entry).unwrap().len(),
+            "validation and grouping must share the measured entry size"
+        );
+        assert_eq!(DETAIL_SERIALIZATIONS.with(|count| count.get()), 1);
+        assert_eq!(ENTRY_MEASUREMENTS.with(|count| count.get()), 1);
+    }
+
+    #[test]
+    fn validation_refreshes_serialized_detail_and_size_after_public_field_mutation() {
+        let mut envelope = sample_envelope();
+        envelope.source = "changed-source".to_string();
+        envelope.detail_type = "ChangedDetail".to_string();
+        envelope.event_bus_name = "changed-bus".to_string();
+        envelope.detail.data = json!({"orderId": 456, "extra": "changed"});
+
+        envelope.validate().unwrap();
+
+        let (detail, size) = envelope.validated_detail();
+        let entry = envelope.entry_json();
+        assert_eq!(entry["Source"], json!("changed-source"));
+        assert_eq!(entry["DetailType"], json!("ChangedDetail"));
+        assert_eq!(entry["EventBusName"], json!("changed-bus"));
+        assert_eq!(
+            serde_json::from_str::<Value>(detail).unwrap()["data"],
+            json!({"orderId": 456, "extra": "changed"})
+        );
+        assert_eq!(entry["Detail"], json!(detail));
+        assert_eq!(size, serde_json::to_vec(&entry).unwrap().len());
+    }
+
+    #[test]
     fn envelope_rejects_oversized_entry() {
         let big_data = json!({ "blob": "x".repeat(PUT_EVENTS_ENTRY_MAX_BYTES) });
         let result = EventEnvelope::new(
@@ -651,6 +832,50 @@ mod tests {
         assert!(err.contains("positive"), "unexpected error: {err}");
     }
 
+    #[test]
+    fn composed_revalidation_rejects_revision_zero_without_refreshing_cache() {
+        let mut envelope = composed_envelope().unwrap();
+        let (cached_detail, cached_size) = envelope.validated_detail();
+        let cached_detail = cached_detail.to_string();
+        let MetadataBlock::Composed(metadata) = &mut envelope.detail.metadata else {
+            panic!("expected composed metadata");
+        };
+        metadata.metadata_revision = 0;
+        reset_envelope_accounting_for_test();
+
+        let err = envelope.validate().unwrap_err().to_string();
+
+        assert!(err.contains("positive"), "unexpected error: {err}");
+        assert_eq!(
+            envelope.validated_detail(),
+            (cached_detail.as_str(), cached_size)
+        );
+        assert_eq!(envelope_accounting_for_test(), (0, 0));
+    }
+
+    #[test]
+    fn composed_revalidation_rejects_reserved_extension_without_refreshing_cache() {
+        let mut envelope = composed_envelope().unwrap();
+        let (cached_detail, cached_size) = envelope.validated_detail();
+        let cached_detail = cached_detail.to_string();
+        let MetadataBlock::Composed(metadata) = &mut envelope.detail.metadata else {
+            panic!("expected composed metadata");
+        };
+        metadata
+            .values
+            .insert("publishedAt".to_string(), json!("hand-stamped"));
+        reset_envelope_accounting_for_test();
+
+        let err = envelope.validate().unwrap_err().to_string();
+
+        assert!(err.contains("reserved"), "unexpected error: {err}");
+        assert_eq!(
+            envelope.validated_detail(),
+            (cached_detail.as_str(), cached_size)
+        );
+        assert_eq!(envelope_accounting_for_test(), (0, 0));
+    }
+
     fn composed_envelope() -> Result<EventEnvelope, ControlPlaneError> {
         let mut values = serde_json::Map::new();
         values.insert("traceId".to_string(), json!("trace-abc"));
@@ -671,5 +896,128 @@ mod tests {
             values,
             json!({"orderId": 123}),
         )
+    }
+
+    fn detail_string(envelope: &EventEnvelope) -> String {
+        serde_json::to_string(&envelope.detail).unwrap()
+    }
+
+    #[test]
+    fn entry_size_matches_the_per_entry_check_measure() {
+        for envelope in [sample_envelope(), composed_envelope().unwrap()] {
+            let measured = serde_json::to_vec(&envelope.entry_json()).unwrap().len();
+            let size = put_events_entry_bytes(
+                &envelope.source,
+                &envelope.detail_type,
+                &envelope.event_bus_name,
+                &detail_string(&envelope),
+            );
+            assert_eq!(
+                size, measured,
+                "admission's per-entry check and delivery's chunking must count the same bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn entry_size_covers_every_field_eventbridge_accounts_for() {
+        let base = put_events_entry_bytes("s", "t", "b", "d");
+        assert_eq!(
+            put_events_entry_bytes("sss", "t", "b", "d") - base,
+            2,
+            "source bytes count"
+        );
+        assert_eq!(
+            put_events_entry_bytes("s", "ttt", "b", "d") - base,
+            2,
+            "detail-type bytes count"
+        );
+        assert_eq!(
+            put_events_entry_bytes("s", "t", "bbb", "d") - base,
+            2,
+            "bus bytes count"
+        );
+        assert_eq!(
+            put_events_entry_bytes("s", "t", "b", "ddd") - base,
+            2,
+            "detail bytes count"
+        );
+    }
+
+    #[test]
+    fn an_entry_at_the_size_limit_passes_and_one_byte_over_fails() {
+        let build = |blob_len: usize| {
+            EventEnvelope::new(
+                "acme-orders".to_string(),
+                "OrderNotification".to_string(),
+                "acme-prod-orders-event-bus".to_string(),
+                1,
+                "key-123".to_string(),
+                Utc::now(),
+                json!({ "blob": "x".repeat(blob_len) }),
+            )
+        };
+        let mut lo = 0usize;
+        let mut hi = PUT_EVENTS_ENTRY_MAX_BYTES;
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if build(mid).is_ok() {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let envelope = build(lo).unwrap();
+        let size = put_events_entry_bytes(
+            &envelope.source,
+            &envelope.detail_type,
+            &envelope.event_bus_name,
+            &detail_string(&envelope),
+        );
+        assert_eq!(
+            size, PUT_EVENTS_ENTRY_MAX_BYTES,
+            "the boundary entry fills the budget exactly"
+        );
+        assert!(
+            build(lo + 1).is_err(),
+            "one byte over the budget is rejected"
+        );
+    }
+
+    #[test]
+    fn chunking_splits_at_ten_entries_keeping_order() {
+        let entries: Vec<(usize, usize)> = (0..11).map(|i| (100, i)).collect();
+        let chunks = chunk_put_events_entries(entries);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0], (0..10).collect::<Vec<_>>());
+        assert_eq!(chunks[1], vec![10]);
+    }
+
+    #[test]
+    fn chunking_uses_the_one_mebibyte_aggregate_request_budget() {
+        let entries: Vec<(usize, usize)> = (0..10).map(|i| (90 * 1024, i)).collect();
+        let chunks = chunk_put_events_entries(entries);
+        assert_eq!(chunks, vec![(0..10).collect::<Vec<_>>()]);
+    }
+
+    #[test]
+    fn chunking_splits_at_the_size_limit_keeping_order() {
+        let entries: Vec<(usize, usize)> = vec![(500_000, 0), (500_000, 1), (500_000, 2)];
+        let chunks = chunk_put_events_entries(entries);
+        assert_eq!(chunks, vec![vec![0, 1], vec![2]]);
+    }
+
+    #[test]
+    fn chunking_does_not_admit_an_aggregate_of_one_mebibyte() {
+        let entries: Vec<(usize, usize)> = vec![(500_000, 0), (1024 * 1024 - 500_000, 1)];
+        let chunks = chunk_put_events_entries(entries);
+        assert_eq!(chunks, vec![vec![0], vec![1]]);
+    }
+
+    #[test]
+    fn a_single_entry_at_the_aggregate_size_limit_gets_its_own_request() {
+        let entries: Vec<(usize, usize)> = vec![(100, 0), (1024 * 1024, 1), (100, 2)];
+        let chunks = chunk_put_events_entries(entries);
+        assert_eq!(chunks, vec![vec![0], vec![1], vec![2]]);
     }
 }

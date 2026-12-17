@@ -386,6 +386,8 @@ paths:
         Authorization (403), unknown domain or schema (404), and payload
         conformance failures (422) are reported synchronously.
       x-amazon-apigateway-request-validator: validate-body
+      security:
+        - PublishOAuthRequestAuthorizer: []
       requestBody:
         required: true
         content:
@@ -1996,6 +1998,12 @@ paths:
           Fn::Sub: "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BindingAdminFunction.Arn}/invocations"
 
 components:
+  securitySchemes:
+    PublishOAuthRequestAuthorizer:
+      type: apiKey
+      name: Authorization
+      in: header
+      x-amazon-apigateway-authtype: custom
   schemas:
     BindingPrincipal:
       description: A principal that can hold a role binding. The `type` discriminator selects the shape.

@@ -28,6 +28,26 @@ Older rationale is available through the [decision index](docs/decisions/README.
   issues are skipped, and re-runs never comment twice. Bare mentions
   count, so reference issue numbers deliberately. See
   [the decision](docs/decisions/resolve-issues-on-merge.md).
+- Tune the publish path end to end (`tune-publish-path`). `POST /publish`
+  gains dedicated configurable throttling and deploy-time quota validation;
+  control-plane and delivery reservations protect critical capacity. The
+  entitlement stream consumer and coverage sweep each reserve one execution;
+  the revocation worker reserves two executions with a matching SQS mapping so
+  independent producers' revocations can progress concurrently during
+  publish-authentication saturation. This does not guarantee strict per-producer
+  fairness. Admission remains uncapped unless configured otherwise.
+  Delivery batches same-bus events, maps failures per entry, and adds bounded
+  retries with
+  visibility backoff and a larger receive budget. Admission and delivery share
+  an ACTIVE-only domain liveness cache, so disabling a domain stops publishing
+  within the configured window rather than immediately. New latency metrics and
+  DLQ, queue-age, and delivery-retry alarms cover the tuned path. The retry
+  alarm requires retries in two evaluated periods; missing periods may be
+  skipped, so those periods need not be adjacent. Upgrades may require Lambda
+  reservation headroom, and rollbacks require previous-version-compatible
+  configuration. See [service quotas](docs/operations/service-quotas.md) for
+  quota sizing and upgrade procedures, and the
+  [decision record](docs/decisions/tune-publish-path.md) for rationale and limits.
 - Add `konductor-sdk`, a pre-alpha Python SDK (Python 3.11+) for the
   application APIs: synchronous `publish`, `subscribe`, `unsubscribe`, and
   `describe_subscription` against the OAuth API with a Cognito access token
