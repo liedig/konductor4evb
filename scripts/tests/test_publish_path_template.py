@@ -312,7 +312,8 @@ class PublishPathTemplateTest(unittest.TestCase):
 
     def assert_sparse_alarm_wording(self, text, anchor):
         start = text.lower().index(anchor)
-        passage = text[start:].split("\n\n", 1)[0].lower()
+        passage = text[start:].split("\n\n", 1)[0]
+        passage = passage.split("\n- ", 1)[0].lower()
         self.assertNotIn("consecutive", passage)
         self.assertRegex(passage, r"missing|empty|no retry data")
 
@@ -365,6 +366,16 @@ class PublishPathTemplateTest(unittest.TestCase):
         document = (
             "An unrelated alarm treats missing data as breaching.\n\n"
             "The retry alarm requires retries in two evaluated periods."
+        )
+        with self.assertRaises(AssertionError):
+            self.assert_sparse_alarm_wording(
+                document, "the retry alarm requires retries"
+            )
+
+    def test_sparse_alarm_wording_ignores_missing_wording_in_a_later_bullet(self):
+        document = (
+            "The retry alarm requires retries in two evaluated periods.\n"
+            "- Another alarm treats missing data as breaching."
         )
         with self.assertRaises(AssertionError):
             self.assert_sparse_alarm_wording(
