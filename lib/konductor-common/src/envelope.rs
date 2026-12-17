@@ -228,6 +228,9 @@ impl EventEnvelope {
     /// Successful validation refreshes the serialized detail and measured size.
     /// Business data is never validated against schema content.
     pub fn validate(&mut self) -> Result<(), ControlPlaneError> {
+        if let MetadataBlock::Composed(metadata) = &self.detail.metadata {
+            metadata.check_reserved()?;
+        }
         let (detail_json, entry_size_bytes) = self.validate_and_measure()?;
         self.detail_json = detail_json;
         self.entry_size_bytes = entry_size_bytes;
@@ -827,6 +830,50 @@ mod tests {
         );
         let err = result.unwrap_err().to_string();
         assert!(err.contains("positive"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn composed_revalidation_rejects_revision_zero_without_refreshing_cache() {
+        let mut envelope = composed_envelope().unwrap();
+        let (cached_detail, cached_size) = envelope.validated_detail();
+        let cached_detail = cached_detail.to_string();
+        let MetadataBlock::Composed(metadata) = &mut envelope.detail.metadata else {
+            panic!("expected composed metadata");
+        };
+        metadata.metadata_revision = 0;
+        reset_envelope_accounting_for_test();
+
+        let err = envelope.validate().unwrap_err().to_string();
+
+        assert!(err.contains("positive"), "unexpected error: {err}");
+        assert_eq!(
+            envelope.validated_detail(),
+            (cached_detail.as_str(), cached_size)
+        );
+        assert_eq!(envelope_accounting_for_test(), (0, 0));
+    }
+
+    #[test]
+    fn composed_revalidation_rejects_reserved_extension_without_refreshing_cache() {
+        let mut envelope = composed_envelope().unwrap();
+        let (cached_detail, cached_size) = envelope.validated_detail();
+        let cached_detail = cached_detail.to_string();
+        let MetadataBlock::Composed(metadata) = &mut envelope.detail.metadata else {
+            panic!("expected composed metadata");
+        };
+        metadata
+            .values
+            .insert("publishedAt".to_string(), json!("hand-stamped"));
+        reset_envelope_accounting_for_test();
+
+        let err = envelope.validate().unwrap_err().to_string();
+
+        assert!(err.contains("reserved"), "unexpected error: {err}");
+        assert_eq!(
+            envelope.validated_detail(),
+            (cached_detail.as_str(), cached_size)
+        );
+        assert_eq!(envelope_accounting_for_test(), (0, 0));
     }
 
     fn composed_envelope() -> Result<EventEnvelope, ControlPlaneError> {
