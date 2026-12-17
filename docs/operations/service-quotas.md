@@ -274,6 +274,8 @@ The publish path's remaining limits, in the order traffic meets them:
 | Delivery concurrency | `publish_delivery_max_concurrency` | 50 (range 2–1000) | Sets both SQS `MaximumConcurrency` and Lambda `ReservedConcurrentExecutions`; size against the Region's `PutEvents` quota |
 | EventBridge `PutEvents` | `events` / `L-9B653E91` | per Region (see [Data-plane throughput](#data-plane-throughput-traffic-not-counts)) | When admission outruns this quota, admitted events queue and drain at the EventBridge rate (`202` still means owned); the `konductor-publish-queue-age-alarm` (oldest message over 300 s) signals a sustained deficit |
 
+`EntitlementStreamConsumerFunction` and `EntitlementCoverageSweepFunction` reserve `1` each, while `EntitlementRevocationWorkerFunction` reserves `2`.
+
 The default reserved-concurrency budget is **15 × 10 + 50 + 1 + 2 + 1 = 204**:
 150 control-plane executions, 50 delivery executions, one stream consumer, two
 revocation workers, and one coverage sweep. The minimum Regional quota is
@@ -335,10 +337,11 @@ make reservation-rollout MODE=upgrade
 ```
 
 The target validates the tuned configuration, releases admission's old
-reservation, verifies its removal, and deploys the tuned version. It then
-prints admission, delivery, and management OAuth authorizer reservations.
-With default settings these are `None`, `50`, and `10`. Confirm all other
-expected control-plane reservations and verify that
+reservation unless it already matches a nonzero configured cap, verifies any
+required removal, and deploys the tuned version. It then verifies and prints
+admission's configured reservation plus the delivery and management OAuth
+authorizer reservations. With default settings these are `None`, `50`, and
+`10`. Confirm all other expected control-plane reservations and verify that
 `EntitlementStreamConsumerFunction` and `EntitlementCoverageSweepFunction`
 each report `1`, while `EntitlementRevocationWorkerFunction` reports `2`.
 Confirm the account's remaining unreserved capacity.

@@ -11,6 +11,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent.parent
 RUNBOOK = REPO / "docs/operations/service-quotas.md"
+DESIGN = REPO / "openspec/changes/tune-publish-path/design.md"
 HELPER = REPO / "scripts/reservation-rollout.sh"
 
 AWS_MOCK = r'''#!/usr/bin/env python3
@@ -57,16 +58,27 @@ if key.startswith("discover:"):
     assert args[args.index("--query") + 1] == "StackResources[0].PhysicalResourceId"
     value = scenario.get("discovery", {}).get(logical_id)
 elif key == "list":
-    value = "\t".join(scenario.get("functions", []))
+    separator = "\n" if scenario.get("multiline") else "\t"
+    value = separator.join(scenario.get("functions", []))
 elif key.startswith("concurrency:"):
     function_name = key.split(":", 1)[1]
-    values = state.get(function_name)
-    if values is None:
-        values = list(scenario.get("concurrency", {}).get(function_name, []))
-    value = values.pop(0) if values else "None"
-    state[function_name] = values
+    if scenario.get("stateful"):
+        if function_name not in state:
+            values = scenario.get("concurrency", {}).get(function_name, [None])
+            state[function_name] = values[0]
+        value = state[function_name]
+    else:
+        values = state.get(function_name)
+        if values is None:
+            values = list(scenario.get("concurrency", {}).get(function_name, []))
+        value = values.pop(0) if values else "None"
+        state[function_name] = values
     state_path.write_text(json.dumps(state))
 else:
+    if scenario.get("stateful"):
+        function_name = key.split(":", 1)[1]
+        state[function_name] = None
+        state_path.write_text(json.dumps(state))
     value = ""
 
 print("None" if value is None or value == "" and key.startswith("discover:") else value)
@@ -78,6 +90,7 @@ import os
 import sys
 from pathlib import Path
 
+scenario = json.loads(Path(os.environ["MOCK_SCENARIO"]).read_text())
 with Path(os.environ["MOCK_LOG"]).open("a") as log:
     log.write(json.dumps({
         "kind": "make",
@@ -85,6 +98,7 @@ with Path(os.environ["MOCK_LOG"]).open("a") as log:
         "profile": os.environ.get("AWS_PROFILE"),
         "region": os.environ.get("AWS_REGION"),
         "default_region": os.environ.get("AWS_DEFAULT_REGION"),
+        "empty_change_set": scenario.get("empty_change_set", False),
     }) + "\n")
 if "fail-" + sys.argv[1] in os.environ.get("MOCK_MAKE_FAILURES", "").split():
     sys.exit(1)
@@ -95,10 +109,15 @@ if "fail-" + sys.argv[1] in os.environ.get("MOCK_MAKE_FAILURES", "").split():
 def rollout(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    direct_bin_dir = tmp_path / "direct-bin"
+    direct_bin_dir.mkdir()
     for name, body in (("aws", AWS_MOCK), ("mock-make", DEPLOY_MOCK)):
         executable = bin_dir / name
         executable.write_text(body)
         executable.chmod(executable.stat().st_mode | stat.S_IEXEC)
+    direct_make = direct_bin_dir / "make"
+    direct_make.write_text(DEPLOY_MOCK)
+    direct_make.chmod(direct_make.stat().st_mode | stat.S_IEXEC)
     log = tmp_path / "calls.jsonl"
     log.touch()
     scenario = tmp_path / "scenario.json"
@@ -114,22 +133,38 @@ def rollout(tmp_path):
         "MOCK_STATE": str(tmp_path / "state.json"),
         "MOCK_MAKE_FAILURES": "",
     }
+    env.pop("STACK_NAME", None)
 
     def configure(**values):
         scenario.write_text(json.dumps(values))
 
-    def run(mode="upgrade", helper=HELPER):
-        command = [
-            "make",
-            "--no-print-directory",
-            "reservation-rollout",
-            f"MODE={mode}",
-            f"MAKE={bin_dir / 'mock-make'}",
-        ]
-        if helper != HELPER:
-            command.append(f"ROLLOUT_HELPER={helper}")
+    def run(
+        mode="upgrade",
+        helper=HELPER,
+        direct=False,
+        config=None,
+        stack_name=None,
+    ):
+        if config is not None:
+            (tmp_path / "konductor-platform.toml").write_text(config)
+        run_env = env.copy()
+        if stack_name is not None:
+            run_env["STACK_NAME"] = stack_name
+        if direct:
+            run_env["PATH"] = f"{direct_bin_dir}:{run_env['PATH']}"
+            command = [str(helper), mode]
+            cwd = tmp_path
+        else:
+            command = [
+                "make",
+                "--no-print-directory",
+                "reservation-rollout",
+                f"MODE={mode}",
+                f"MAKE={bin_dir / 'mock-make'}",
+            ]
+            cwd = REPO
         return subprocess.run(
-            command, cwd=REPO, env=env, capture_output=True, text=True
+            command, cwd=cwd, env=run_env, capture_output=True, text=True
         )
 
     def calls():
@@ -149,6 +184,124 @@ def aws_calls(calls, operation=None):
 
 def deployed(calls):
     return any(call["kind"] == "make" and call["args"] == ["deploy-core"] for call in calls)
+
+
+def test_make_dry_run_never_executes_rollout_helper(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (tmp_path / "Makefile").write_bytes((REPO / "Makefile").read_bytes())
+    sentinel = tmp_path / "helper-invoked"
+    helper = scripts / "reservation-rollout.sh"
+    helper.write_text("#!/bin/sh\necho invoked > \"$ROLLOUT_SENTINEL\"\nexit 97\n")
+    helper.chmod(0o755)
+
+    result = subprocess.run(
+        [
+            "make",
+            "--no-print-directory",
+            "-n",
+            "reservation-rollout",
+            "MODE=rollback",
+            "AWS_REGION=ap-southeast-2",
+            "PLATFORM_PROFILE=platform-profile",
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "ROLLOUT_SENTINEL": str(sentinel)},
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not sentinel.exists(), "make -n executed the destructive rollout helper"
+
+
+def test_repeated_upgrade_preserves_tuned_admission_cap_with_empty_change_set(rollout):
+    configure, run, calls = rollout
+    configure(
+        stateful=True,
+        empty_change_set=True,
+        discovery={
+            "PublishEventsAdmissionFunction": "admission",
+            "PublishEventsFunction": "delivery",
+            "OAuthAuthorizerFunction": "authorizer",
+        },
+        concurrency={"admission": [50], "delivery": [50], "authorizer": [10]},
+    )
+
+    result = run(direct=True, config="publish_admission_concurrency_cap = 50\n")
+
+    assert result.returncode == 0, result.stderr
+    assert "PublishEventsAdmissionFunction: 50" in result.stdout
+    deployments = [
+        call for call in calls()
+        if call["kind"] == "make" and call["args"] == ["deploy-core"]
+    ]
+    assert len(deployments) == 1
+    assert deployments[0]["empty_change_set"] is True
+
+
+def test_inherited_stack_name_cannot_redirect_reservation_release(rollout):
+    configure, run, calls = rollout
+    configure(
+        discovery={"PublishEventsAdmissionFunction": "admission"},
+        functions=["admission"],
+        concurrency={"admission": [10, None, 100]},
+    )
+
+    result = run("rollback", stack_name="another-stack")
+
+    assert result.returncode == 0, result.stderr
+    stack_calls = [
+        call for call in aws_calls(calls())
+        if call["args"][0] == "cloudformation"
+    ]
+    assert stack_calls
+    assert all(
+        call["args"][call["args"].index("--stack-name") + 1] == "konductor-core"
+        for call in stack_calls
+    )
+
+
+def test_rollback_releases_and_verifies_every_multiline_discovery_result(rollout):
+    configure, run, calls = rollout
+    configure(
+        multiline=True,
+        discovery={"PublishEventsAdmissionFunction": "admission"},
+        functions=["admission", "delivery", "sweep"],
+        concurrency={
+            "admission": [10, None, 100],
+            "delivery": [20, None],
+            "sweep": [30, None],
+        },
+    )
+
+    result = run("rollback")
+
+    assert result.returncode == 0, result.stderr
+    deleted = {
+        call["args"][call["args"].index("--function-name") + 1]
+        for call in aws_calls(calls(), "lambda delete-function-concurrency")
+    }
+    assert deleted == {"admission", "delivery", "sweep"}
+    lookups = aws_calls(calls(), "lambda get-function-concurrency")
+    for function_name in deleted:
+        assert sum(
+            call["args"][call["args"].index("--function-name") + 1] == function_name
+            for call in lookups
+        ) >= 2
+    assert deployed(calls())
+
+
+def test_rollout_uses_one_make_executable_and_fixed_targets():
+    script = HELPER.read_text()
+    makefile = (REPO / "Makefile").read_text()
+
+    assert "VALIDATE_COMMAND" not in script + makefile
+    assert "DEPLOY_COMMAND" not in script + makefile
+    assert "MAKE=${MAKE:-make}" in script
+    assert script.count('"$MAKE" validate-config') == 1
+    assert script.count('"$MAKE" deploy-core') == 1
+    assert script.index('"$MAKE" validate-config') < script.index('"$MAKE" deploy-core')
 
 
 def test_upgrade_releases_existing_reservation_then_deploys(rollout):
@@ -319,10 +472,43 @@ def test_saved_helper_supports_rollback_after_checkout(rollout, tmp_path):
         concurrency={"admission": [None, None, 100]},
     )
 
-    result = run("rollback", helper=saved_helper)
+    result = run("rollback", helper=saved_helper, direct=True)
 
     assert result.returncode == 0, result.stderr
     assert deployed(calls())
+    make_calls = [call for call in calls() if call["kind"] == "make"]
+    assert [call["args"] for call in make_calls] == [["validate-config"], ["deploy-core"]]
+    makefile = (REPO / "Makefile").read_text()
+    target = makefile.split("reservation-rollout:", 1)[1].split("\n\ndeploy-core:", 1)[0]
+    assert "ROLLOUT_HELPER" not in makefile
+    assert "./scripts/reservation-rollout.sh" in target
+
+
+def test_design_links_canonical_rollout_runbook_without_duplicate_procedure():
+    migration = DESIGN.read_text().split("## Migration Plan", 1)[1]
+    migration = migration.split("## Open Questions", 1)[0]
+    runbook_link = (
+        "../../../docs/operations/service-quotas.md"
+        "#upgrade-and-rollback-without-temporary-lambda-reservation-headroom"
+    )
+
+    assert migration.count(runbook_link) == 2
+    assert "documented AWS CLI step" not in migration
+    assert "release the new control-plane" not in migration
+
+
+def test_capacity_docs_use_coordinated_revocation_reservation():
+    wording = (
+        "`EntitlementStreamConsumerFunction` and `EntitlementCoverageSweepFunction` "
+        "reserve `1` each, while `EntitlementRevocationWorkerFunction` reserves `2`"
+    )
+    for document in (DESIGN, RUNBOOK):
+        text = document.read_text()
+        assert wording in text
+        assert "204" in text
+        assert "304" in text
+        assert "203" not in text
+        assert "303" not in text
 
 
 def test_runbook_uses_helper_and_documents_sparse_retry_periods():
