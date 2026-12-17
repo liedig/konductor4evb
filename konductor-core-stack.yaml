@@ -754,7 +754,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub "konductor-publish-delivery-retry-alarm"
-      AlarmDescription: Publish delivery kept reporting messages for retry for ten minutes — sustained EventBridge throttling, an inactive domain, or poison messages; the queue-age metric cannot see repeatedly received messages on standard queues
+      AlarmDescription: At least one publish delivery retry in each of two consecutive five-minute periods — sustained EventBridge throttling, an inactive domain, or poison messages; the queue-age metric cannot see repeatedly received messages on standard queues
       Namespace: Konductor/EventStreams
       MetricName: PublishDeliveryRetry
       Statistic: Sum
@@ -1097,6 +1097,16 @@ Resources:
               Context:
                 - httpMethod
                 - resourcePath
+          PublishOAuthRequestAuthorizer:
+            FunctionPayloadType: REQUEST
+            FunctionArn: !GetAtt PublishOAuthAuthorizerFunction.Arn
+            AuthorizerResultTtlInSeconds: 300
+            Identity:
+              Headers:
+                - Authorization
+              Context:
+                - httpMethod
+                - resourcePath
       DefinitionBody:
         Fn::Transform:
           Name: AWS::Include
@@ -1326,6 +1336,30 @@ Resources:
       Handler: bootstrap
       ReservedConcurrentExecutions: !Ref ControlPlaneReservedConcurrency
       Description: REQUEST authorizer validating Cognito access tokens for the interactive OAuth control-plane API
+      Environment:
+        Variables:
+          COGNITO_ISSUER: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${KonductorUserPool}"
+          COGNITO_CLIENT_ID: !Ref KonductorUserPoolClient
+          COGNITO_JWKS_URI: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${KonductorUserPool}/.well-known/jwks.json"
+
+  PublishOAuthAuthorizerLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/konductor-publish-oauth-authorizer"
+      RetentionInDays: 30
+
+  PublishOAuthAuthorizerFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: PublishOAuthAuthorizerLogGroup
+    Metadata:
+      BuildMethod: rust-cargolambda
+    Properties:
+      FunctionName: !Sub "konductor-publish-oauth-authorizer"
+      CodeUri: ./control-plane/functions/oauth-authorizer
+      Handler: bootstrap
+      Description: REQUEST authorizer validating Cognito access tokens for publish admission
       Environment:
         Variables:
           COGNITO_ISSUER: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${KonductorUserPool}"
@@ -2065,6 +2099,7 @@ Resources:
       FunctionName: !Sub "konductor-publish-events"
       CodeUri: ./event-streams/functions/publish-events
       Handler: bootstrap
+      ReservedConcurrentExecutions: !Ref PublishDeliveryMaxConcurrency
       Environment:
         Variables:
           PUBLISH_QUEUE_URL: !Ref PublishQueue
