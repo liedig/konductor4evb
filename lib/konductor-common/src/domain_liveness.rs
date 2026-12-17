@@ -211,20 +211,23 @@ mod tests {
         let cache = DomainLivenessCache::with_clock(Duration::from_secs(10), clock.clone());
         let older_cache = cache.clone();
         let newer_cache = cache.clone();
+        let older_started = Arc::new(tokio::sync::Notify::new());
+        let start_newer = Arc::clone(&older_started);
         let finish_older = Arc::new(tokio::sync::Notify::new());
         let older_finish = Arc::clone(&finish_older);
         let newer_clock = clock.clone();
 
         let older = older_cache.confirm_active("orders", || async move {
+            start_newer.notify_one();
             older_finish.notified().await;
             Ok::<_, String>(true)
         });
-        let newer = newer_cache.confirm_active("orders", || async move {
-            newer_clock.advance(Duration::from_secs(1));
-            Ok::<_, String>(true)
-        });
         let (older_result, newer_result) = tokio::join!(older, async {
-            let result = newer.await;
+            older_started.notified().await;
+            newer_clock.advance(Duration::from_secs(1));
+            let result = newer_cache
+                .confirm_active("orders", || async { Ok::<_, String>(true) })
+                .await;
             finish_older.notify_one();
             result
         });
