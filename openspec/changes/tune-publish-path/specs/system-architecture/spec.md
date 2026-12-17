@@ -77,7 +77,13 @@ Validation SHALL fail unless aggregate publish rate across both API surfaces plu
 #### Scenario: Quota cannot be observed
 
 - **WHEN** neither Service Quotas lookup observes the applied quota, including timeout
-- **THEN** validation SHALL preserve its non-fatal fallback and warn that the 10,000-rps prerequisite is unverified
+- **THEN** validation SHALL preserve its non-fatal fallback and warn that the configured prerequisite is unverified
+- **AND THEN** the warning SHALL report the requirement calculated from the deployed environment count and publish rate, using 10,000 rps only as the default-configuration example
+
+#### Scenario: Custom prerequisite cannot be observed
+
+- **WHEN** six stages use 1,500 rps or two environments on both surfaces use 750 rps and no applied quota can be observed
+- **THEN** validation SHALL remain non-fatal and report a required quota of 13,000 rps or 7,000 rps respectively
 
 ### Requirement: Independent publish burst advisory
 

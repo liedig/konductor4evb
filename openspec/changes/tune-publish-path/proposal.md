@@ -17,9 +17,9 @@ The publish API should perform as well as the platform allows. Its limits should
 ## What Changes
 
 - **Aggregate publish capacity.** Every OAuth and IAM environment stage gives POST /publish a 1,000-rps / 500-burst method throttle. Six default stages aggregate to 6,000 rps. Validation requires that aggregate plus 4,000 rps of non-publish/control-plane headroom to fit the observed account quota (10,000 rps by default), and fails when undersized. An unobservable quota keeps the bounded non-fatal fallback with an explicit unverified warning.
-- **Critical control-plane isolation.** A new reserved-concurrency setting defaults to 10 for every non-publish API Lambda and the OAuth authorizer, protecting domain disable end to end. The default 150 total reservations require the Regional account quota to retain Lambda's minimum 100 unreserved executions after all reservations.
+- **Critical control-plane isolation.** A reserved-concurrency setting defaults to 10 for every non-publish API Lambda and the management OAuth authorizer. A separate uncapped publish OAuth authorizer isolates management authentication from publish-originated JWKS misses. Delivery reserves 50 executions by default in addition to the 150 control-plane reservations, so the default Regional account quota must be at least 300 to retain Lambda's minimum 100 unreserved executions.
 - **No admission concurrency cap by default.** `publish-events-admission` loses its fixed reserved concurrency. An optional setting restores a cap.
-- **Bounded delivery concurrency.** The publish queue's event source mapping gets a configurable `MaximumConcurrency` (default 50), so EventBridge throttling builds a backlog in the queue instead of an invocation storm.
+- **Bounded and protected delivery concurrency.** The publish queue's event source mapping gets a configurable `MaximumConcurrency` (default 50), and delivery reserves the same number of executions. Admission cannot starve accepted events of delivery capacity, and the poller cannot invoke beyond delivery's protected allocation.
 - **Batched delivery.** `publish-events` groups a batch by target bus into `PutEvents` requests within EventBridge's entry-count and request-size limits, sends the groups concurrently, and maps each failed entry back to its SQS message. The delivered envelope does not change.
 - **Throttle recovery.**
   - Throttled entries are retried inside the invocation with backoff and jitter.
@@ -62,7 +62,8 @@ None. The behavior belongs to the existing event-publishing and domain-managemen
   - new parameters,
   - publish method throttles on the authoring stages,
   - conditional admission reserved concurrency,
-  - delivery `ScalingConfig`,
+  - a separate uncapped publish OAuth authorizer selected only by POST /publish,
+  - delivery `ScalingConfig` and matched reserved concurrency,
   - the publish queue's `maxReceiveCount`,
   - IAM changes: delivery gets `sqs:ChangeMessageVisibility`, admission gets `sqs:GetQueueAttributes`,
   - environment variables, metric filters, and alarms.

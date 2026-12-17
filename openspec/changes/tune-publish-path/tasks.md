@@ -137,6 +137,15 @@
 - [x] 6.1 Run the full local gates and confirm they all pass: `make check`, `make test`, `uv run --with pytest --with pyyaml pytest scripts/tests`, `sam validate --config-file samconfig-core.toml --lint`, `mkdocs build --strict`, and `openspec validate tune-publish-path --strict`.
 - [x] 6.2 Run the `rust-reviewer` droid on the Rust changes in `lib/konductor-common`, `publish-events`, and `publish-events-admission`. Resolve every finding, then re-run the gates in 6.1. There are no `web/` changes, so the `ui-reviewer` droid is not needed.
 
+## 7. Review remediation
+
+- [ ] 7.1 Fix commit-boundary behavior (T1). Add failing `remediation_` regressions first for zero-window admission and delivery, preparation crossing the time floor, a stalled first-bus lookup with a healthy second bus, and backoff crossing the retry cutoff. Then implement the minimal Rust changes and run both affected crate suites.
+- [ ] 7.2 Improve delivery accounting (T2). Add failing `remediation_` regressions first for mixed-domain log identity, reuse of validated serialization and size accounting, and timeout outcome derivation. Remove redundant payload and completion-index work without changing acknowledgement behavior.
+- [ ] 7.3 Repair validator contracts (T3). Add failing `remediation_` tests first for template-derived defaults, renderer-derived stage counts, and custom unverified-quota diagnostics. Remove the unused method-counting path and its exact-count tests while preserving template parsing and supported validation.
+- [ ] 7.4 Isolate Lambda capacity (T4). Add failing `remediation_` template tests first for the separate uncapped publish OAuth authorizer, management-route isolation, and delivery reserved concurrency equal to SQS `MaximumConcurrency`. Then update the OAuth contract and core template.
+- [ ] 7.5 Correct operational guidance (T5). Document release-before-allocation upgrade and rollback, previous-version-compatible configuration, the actual two-period retry alarm condition, AWS's 2,500-rps Regional exceptions, and the minimum 4,002-rps supported configuration. Synchronize the decision record and changelog.
+- [ ] 7.6 Run the full local gates and independent verification on the merged remediation. Do not invoke the specialized `rust-reviewer`; the user has a separate fix for it.
+
 ## Workflow follow-up
 
 - [x] Re-ran the issue #6 load profile against a dev deployment. Median and p99 enqueue-to-delivery times, admission throttles, and DLQ arrivals are recorded in the decision record's Evidence; the `PublishDeliveryMaxConcurrency` default and the queue-age threshold both held (design.md Open Questions).

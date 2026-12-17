@@ -20,13 +20,14 @@ Every OAuth and IAM environment stage SHALL give POST /publish a method-level th
 
 ### Requirement: Critical control-plane Lambda isolation
 
-Every non-publish control-plane API Lambda and the OAuth authorizer SHALL reserve the configured control-plane concurrency, defaulting to 10 per function. Domain disable SHALL retain capacity through both its OAuth authorizer and domain-state handler. Publish admission SHALL remain uncapped by default. The account quota SHALL be planned to leave at least 100 unreserved executions after all reservations in the Region.
+Every non-publish control-plane API Lambda and the management OAuth authorizer SHALL reserve the configured control-plane concurrency, defaulting to 10. POST /publish SHALL use a separate uncapped OAuth authorizer. Domain disable SHALL retain capacity through its management authorizer and domain-state handler. Publish admission SHALL remain uncapped by default. Regional quota planning SHALL retain at least 100 unreserved executions after all reservations.
 
 #### Scenario: Operator disables a domain during publish saturation
 
-- **WHEN** publish admission consumes available unreserved concurrency
-- **THEN** the OAuth authorizer and domain-state handler SHALL each retain 10 reserved executions by default
+- **WHEN** publish admission and publish authentication consume available unreserved concurrency, including repeated JWKS misses
+- **THEN** the management OAuth authorizer and domain-state handler SHALL each retain 10 reserved executions by default
 - **AND THEN** every other non-publish API handler SHALL have the same configured reservation
+- **AND THEN** publish authentication SHALL use a separate uncapped authorizer rather than the management authorizer's reservation
 
 ### Requirement: Admission concurrency is uncapped by default
 
@@ -45,7 +46,7 @@ Publish admission SHALL NOT reserve or cap Lambda concurrency unless the operato
 
 ### Requirement: Bounded delivery concurrency
 
-The publish delivery consumer SHALL process the publish queue with at most the operator-configured number of concurrent invocations, defaulting to 50. When delivery is saturated, admitted events SHALL wait in the queue rather than fail.
+The publish delivery consumer SHALL process the publish queue with at most the operator-configured number of concurrent invocations, defaulting to 50, and SHALL reserve the same number of executions. The reserved concurrency SHALL be greater than or equal to the total SQS maximum concurrency for the function. When delivery is saturated or admission consumes the unreserved pool, admitted events SHALL wait in the queue rather than fail without executing delivery.
 
 #### Scenario: Saturated delivery builds a backlog, not failures
 
@@ -57,6 +58,7 @@ The publish delivery consumer SHALL process the publish queue with at most the o
 
 - **WHEN** the platform is deployed without a delivery concurrency setting
 - **THEN** the publish delivery consumer SHALL run at most 50 concurrent invocations
+- **AND THEN** delivery SHALL reserve 50 executions so admission cannot consume its invocation capacity
 
 ### Requirement: Batched delivery to domain buses
 
@@ -84,6 +86,12 @@ Delivery SHALL send admitted events bound for the same event bus in shared `PutE
 - **WHEN** a delivery batch contains a malformed message or a message for a domain that is not `ACTIVE`
 - **THEN** that message SHALL be reported for retry without being sent to EventBridge
 - **AND THEN** the batch's other messages SHALL be delivered
+
+#### Scenario: A stalled domain lookup does not block another bus
+
+- **WHEN** one bus requires a domain read that stalls while another bus has a fresh confirmation
+- **THEN** the healthy bus SHALL dispatch independently within the round budget
+- **AND THEN** only the unresolved messages SHALL be reported for retry
 
 ### Requirement: Throttled delivery recovery
 
@@ -116,6 +124,18 @@ When EventBridge throttles delivery, the consumer SHALL retry the throttled entr
 
 - **WHEN** EventBridge throttles delivery continuously for 10 minutes
 - **THEN** no admitted event SHALL reach the publish DLQ because of throttling alone
+
+#### Scenario: Backoff cannot cross the retry cutoff
+
+- **WHEN** jittered backoff crosses the five-second retry cutoff
+- **THEN** delivery SHALL NOT start another `PutEvents` attempt
+- **AND THEN** the throttled messages SHALL use the visibility-backoff path while budget remains
+
+#### Scenario: Preparation cannot consume the send reserve
+
+- **WHEN** an in-flight preparation read crosses the preparation time floor
+- **THEN** delivery SHALL stop preparing new records
+- **AND THEN** already-prepared entries SHALL retain a send round while unprepared records are reported for retry
 
 #### Scenario: Other failures keep standard retry timing
 
@@ -154,11 +174,11 @@ Admission and delivery SHALL each reuse a confirmation that a domain is `ACTIVE`
 - **WHEN** a publish observed a domain as `INACTIVE` or missing and the domain then becomes `ACTIVE`
 - **THEN** the next publish for that domain SHALL read the domain store and SHALL be admitted when otherwise valid
 
-#### Scenario: Zero window reads every time
+#### Scenario: Zero window reads at commit boundaries
 
-- **WHEN** the domain liveness window is configured as 0
-- **THEN** every admission SHALL read the domain store
-- **AND THEN** every delivery batch SHALL read the domain store for each domain its messages target before sending them
+- **WHEN** the domain liveness window is configured as 0 and a domain is disabled after initial preparation
+- **THEN** admission SHALL read the domain store again immediately before enqueueing and reject an inactive domain without queueing
+- **AND THEN** delivery SHALL read the domain store again immediately before every dispatch and reject an inactive domain without sending
 
 #### Scenario: Cached liveness does not bypass authorization
 
@@ -177,7 +197,7 @@ Admission and delivery SHALL each reuse a confirmation that a domain is `ACTIVE`
 
 ### Requirement: Publish latency observability
 
-The platform SHALL publish metrics for admission latency, the time an admitted event waits in the publish queue, and the time from queue acceptance to EventBridge acceptance. It SHALL alarm when the publish DLQ holds messages, when the oldest queued publish message exceeds an age threshold, and when delivery keeps reporting publish messages for retry. These metrics SHALL NOT carry payload data, principals, or tokens.
+The platform SHALL publish metrics for admission latency, queue wait, and queue-to-EventBridge latency. Delivery logs SHALL include domain and environment for Logs Insights without adding metric dimensions. Alarms SHALL cover DLQ depth, queue age, and retries in consecutive evaluation periods. Metrics and logs SHALL NOT carry payload data, principals, or tokens.
 
 #### Scenario: Latency metrics are emitted
 
@@ -199,7 +219,8 @@ The platform SHALL publish metrics for admission latency, the time an admitted e
 - **WHEN** the oldest message in the publish queue exceeds the age threshold
 - **THEN** the publish queue age alarm SHALL enter the alarm state
 
-#### Scenario: Sustained delivery retries raise an alarm
+#### Scenario: Consecutive delivery retry periods raise an alarm
 
-- **WHEN** delivery reports publish messages for retry continuously for ten minutes — for example sustained EventBridge throttling, an inactive domain, or poison messages — while the queue age metric cannot see repeatedly received messages on a standard queue
+- **WHEN** delivery reports at least one publish message for retry in each of two consecutive five-minute evaluation periods, while the queue age metric cannot see repeatedly received messages on a standard queue
 - **THEN** the publish delivery retry alarm SHALL enter the alarm state
+- **AND THEN** the alarm SHALL NOT be described as proof of continuous failure throughout those periods
