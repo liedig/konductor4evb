@@ -256,8 +256,9 @@ The check reads the applied quota with
 `aws service-quotas get-service-quota --service-code apigateway --quota-code L-8A5B8E43`,
 with a five-second timeout, then attempts `get-aws-default-service-quota`.
 If the applied quota cannot be observed, validation does not invent a new
-failure: it retains the fallback but explicitly warns that the 10,000-rps
-prerequisite is unverified. The AWS default does not verify the account's
+failure: it retains the fallback but explicitly warns that the configured
+prerequisite is unverified and reports its value (10,000 rps by default).
+The AWS default does not verify the account's
 applied quota. These reads need `servicequotas:GetServiceQuota` and
 `servicequotas:GetAWSDefaultServiceQuota`.
 
@@ -267,9 +268,9 @@ The publish path's remaining limits, in the order traffic meets them:
 |---|---|---|---|
 | Publish throttle per stage | `publish_throttle_rate_limit` / `publish_throttle_burst_limit` | 1,000 rps / 500 burst | Aggregate across every stage is capped by validation; raise only with account quota headroom |
 | Account API Gateway throttle | `apigateway` / `L-8A5B8E43` | 10,000 rps / 5,000 burst per Region | Shared by every API in the account; the budget check above guards it |
-| Control-plane Lambda isolation | `control_plane_reserved_concurrency` | 10 per function, 150 total | Reserves every non-publish API handler plus OAuth authorizer, including domain-disable; keep at least 100 unreserved after every regional reservation |
+| Control-plane Lambda isolation | `control_plane_reserved_concurrency` | 10 per management function, 150 total | Reserves every non-publish API handler plus the management OAuth authorizer; `POST /publish` uses a separate uncapped authorizer |
 | Admission Lambda concurrency | `publish_admission_concurrency_cap` | 0 (uncapped) | Uncapped admission draws from the account pool; each cold instance fetches its schemas from the registry, so size a cap against the Schemas API rate if a sharp scale-out risks fail-closed `503`s |
-| Delivery concurrency | `publish_delivery_max_concurrency` | 50 (range 2–1000) | Enforced by the event source mapping so a saturated consumer builds a queue backlog instead of an invocation storm; size against the Region's `PutEvents` quota |
+| Delivery concurrency | `publish_delivery_max_concurrency` | 50 (range 2–1000) | Sets both SQS `MaximumConcurrency` and Lambda `ReservedConcurrentExecutions`; with control plane this makes 200 total reservations and requires a Regional quota of at least 300 to retain 100 unreserved; size against the Region's `PutEvents` quota |
 | EventBridge `PutEvents` | `events` / `L-9B653E91` | per Region (see [Data-plane throughput](#data-plane-throughput-traffic-not-counts)) | When admission outruns this quota, admitted events queue and drain at the EventBridge rate (`202` still means owned); the `konductor-publish-queue-age-alarm` (oldest message over 300 s) signals a sustained deficit |
 
 Three alarms watch the queue and the delivery path:

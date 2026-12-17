@@ -35,7 +35,8 @@ Older rationale is available through the [decision index](docs/decisions/README.
   six publish stages aggregate to 6,000 rps, and `make validate-config`
   fails unless that aggregate plus 4,000 rps of control-plane headroom fits
   the observed account quota. An unavailable quota lookup remains non-fatal
-  but warns that the 10,000-rps prerequisite is unverified. AWS's 2,500-rps
+  but warns that the configured prerequisite is unverified and reports its value
+  (10,000 rps by default). AWS's 2,500-rps
   account-level default in 13 Regions cannot fit even the minimum 4,002-rps
   configured requirement by lowering publish rate alone; request enough applied
   quota. Accounts without temporary Lambda reservation headroom must release
@@ -52,19 +53,26 @@ Older rationale is available through the [decision index](docs/decisions/README.
   into shared `PutEvents` requests with per-entry failure mapping, retries
   throttled entries inside the invocation (re-checking expired domain
   liveness before every send, as admission does before enqueueing, and never
-  trusting a domain read slower than the window) and then
-  re-shows them with an exponential visibility
+  trusting a domain read slower than the window); a zero window disables reuse,
+  not those
+  commit-boundary checks. Delivery then re-shows them with an exponential
+  visibility
   backoff, bounds every send round and visibility change by the remaining
   invocation time so a slow request cannot cost the batch its
   acknowledgements, and stops preparing records once less than the response
   margin plus a one-second send floor remains, reporting the rest for retry
-  so prepared entries still send; its concurrency is bounded by the event source mapping
-  (`publish_delivery_max_concurrency`, default 50). Admission's reserved
+  so prepared entries still send; its event source mapping maximum and Lambda
+  `ReservedConcurrentExecutions` both use `publish_delivery_max_concurrency`
+  (default 50), giving matched Lambda reserved concurrency. Admission's reserved
   concurrency is now optional (`publish_admission_concurrency_cap`, default
-  0 for uncapped). Every non-publish control-plane API Lambda and the OAuth
+  0 for uncapped). Every non-publish control-plane API Lambda and the management
+  OAuth
   authorizer reserves `control_plane_reserved_concurrency` executions
-  (default 10 each, 150 total), protecting domain disable end to end; keep
-  at least 100 unreserved executions after all regional reservations. The publish queue's `maxReceiveCount` rises from 3 to
+  (default 10 each, 150 total), protecting domain disable end to end.
+  `POST /publish` uses a separate uncapped OAuth authorizer. Delivery adds 50,
+  making 200 total reservations and a minimum Regional quota of 300 to retain
+  100 unreserved executions. The publish queue's `maxReceiveCount` rises from 3
+  to
   26, giving fresh messages at least about ten minutes of minimum-backoff
   recovery during sustained EventBridge throttling before the DLQ. Longer
   outages can still exhaust the receive budget and require DLQ recovery.

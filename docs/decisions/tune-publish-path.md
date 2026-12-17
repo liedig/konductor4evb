@@ -37,20 +37,28 @@ Five levers, all operator-tunable through the
    limits to exhaust the shared regional account bucket. Other routes keep
    50 rps / 100 burst.
 2. **Aggregate quota enforcement and critical Lambda isolation.** Validation
-   fails when 2 × environments × publish rate + 4,000 rps headroom exceeds the
+   fails when `len(STAGE_APIS)` × environments × publish rate + 4,000 rps
+   headroom exceeds the
    observed account quota; the default prerequisite is 10,000 rps. Existing
    five-second Service Quotas timeout/fallback remains non-fatal when the
-   applied quota cannot be observed, with an explicit unverified warning.
+   applied quota cannot be observed, with an explicit unverified warning that
+   reports the configured requirement.
    Publish admission remains uncapped by default. Instead,
    `control_plane_reserved_concurrency` (default 10) applies to all 14
-   non-publish API-backed handlers and the OAuth authorizer. Domain disable
+   non-publish API-backed handlers and the management OAuth authorizer.
+   `POST /publish`
+   uses a separate uncapped OAuth authorizer with the same validation code, so
+   publish-originated JWKS misses cannot consume management authentication
+   capacity. Domain disable
    calls only `DomainStateFunction`, whose disable action performs only the
    conditional DynamoDB transition; EventBridge emission belongs to
    retry-provisioning. Disable starts no workflow and invokes no other
    Lambda, so its complete call path is OAuth authorizer → domain-state handler.
-   IAM callers have no disable route. The default 15 × 10 reservations total
-   150; the Regional account quota must leave Lambda's required minimum of
-   100 unreserved executions after every reservation in that account/Region.
+   IAM callers have no disable route. The default 15 × 10 control-plane
+   reservations total
+   150. Delivery adds 50, so all default reservations total 200, and the
+   minimum Regional account quota is 300, retaining 100 unreserved
+   executions after every reservation in that account/Region.
    Reserving only the HTTP handler would leave OAuth authentication
    unprotected, while reserving admission would recreate the self-imposed
    publish cap this decision rejects.
@@ -69,8 +77,10 @@ Five levers, all operator-tunable through the
    chunk's domains immediately before its `PutEvents` request is
    dispatched; each check reads the store only for a confirmation that
    expired while the request was validated, the batch was prepared, another
-   domain was checked, or a throttle backoff ran. With a zero window every
-   request and batch already reads at its start, so only resends re-read.
+   domain was checked, or a throttle backoff ran. A zero window disables reuse,
+   not commit-boundary reads:
+   admission re-reads immediately before every enqueue, and delivery re-reads
+   immediately before the first and every later dispatch.
    Both admission's `SendMessage` and delivery's `PutEvents` run with
    SDK-level retries disabled (one attempt per call), because a delayed
    automatic retry would skip the liveness re-check; transient failures
@@ -87,14 +97,15 @@ Five levers, all operator-tunable through the
    less than 1 MiB in total, sends them concurrently, and maps each failed
    entry back to its SQS message by index (Accepted / Throttled / Failed).
    Admission retains its separate 256 KiB per-entry cap; the larger budget
-   applies only to the aggregate delivery request. Delivery concurrency
-   is bounded by the event source mapping's `MaximumConcurrency`
-   (`publish_delivery_max_concurrency`, default 50, range 2–1000) rather than
-   reserved concurrency, so a saturated consumer leaves messages queued
-   instead of raising their receive counts. *Rejected alternatives:* one
+   applies only to the aggregate delivery request. Delivery uses
+   `publish_delivery_max_concurrency` (default 50, range 2–1000)
+   for both the event source mapping's `MaximumConcurrency` and Lambda
+   `ReservedConcurrentExecutions`. The matched values leave messages queued
+   when delivery saturates and prevent admission from consuming delivery's
+   protected allocation. *Rejected alternatives:* one
    request per record sent concurrently (keeps 10× the `PutEvents` calls),
-   reserved concurrency on delivery (the poller keeps receiving and Lambda
-   throttles, which is the DLQ path this change exists to close).
+   reserved concurrency without a matched event-source maximum (the poller
+   can invoke beyond the function's protected allocation).
 5. **Throttle recovery.** Throttled entries are retried inside the
    invocation with full-jitter backoff (100 ms base, 1 s cap, up to 3
    retries, skipped when under 5 seconds remain before the deadline).
