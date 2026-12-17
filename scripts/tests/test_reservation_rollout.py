@@ -47,6 +47,8 @@ elif operation == "lambda get-function-concurrency":
     key = "concurrency:" + args[args.index("--function-name") + 1]
 elif operation == "lambda delete-function-concurrency":
     key = "delete:" + args[args.index("--function-name") + 1]
+elif operation == "lambda put-function-concurrency":
+    key = "put:" + args[args.index("--function-name") + 1]
 else:
     print("unexpected aws call: " + " ".join(args), file=sys.stderr)
     sys.exit(95)
@@ -76,6 +78,12 @@ elif key.startswith("concurrency:"):
         value = values.pop(0) if values else "None"
         state[function_name] = values
     state_path.write_text(json.dumps(state))
+elif key.startswith("put:"):
+    if scenario.get("stateful"):
+        function_name = key.split(":", 1)[1]
+        state[function_name] = args[args.index("--reserved-concurrent-executions") + 1]
+        state_path.write_text(json.dumps(state))
+    value = ""
 else:
     if scenario.get("stateful"):
         function_name = key.split(":", 1)[1]
@@ -360,6 +368,90 @@ def test_actual_sam_failure_through_deploy_core_stops_verification(rollout):
     assert "mock deployment failure" in result.stderr
     assert len(aws_calls(calls(), "cloudformation describe-stack-resources")) == 1
     assert len(aws_calls(calls(), "lambda get-function-concurrency")) == 1
+    assert not aws_calls(calls(), "lambda put-function-concurrency")
+
+
+def test_upgrade_restores_admission_cap_lost_during_failed_rollback(rollout):
+    configure, run, calls = rollout
+    configure(
+        stateful=True,
+        empty_change_set=True,
+        discovery={
+            "PublishEventsAdmissionFunction": "admission",
+            "PublishEventsFunction": "delivery",
+            "OAuthAuthorizerFunction": "authorizer",
+        },
+        concurrency={"admission": [None], "delivery": [50], "authorizer": [10]},
+    )
+
+    result = run(direct=True, config="publish_admission_concurrency_cap = 50\n")
+
+    assert result.returncode == 0, result.stderr
+    assert "PublishEventsAdmissionFunction: 50" in result.stdout
+    restores = aws_calls(calls(), "lambda put-function-concurrency")
+    assert len(restores) == 1
+    assert restores[0]["args"][restores[0]["args"].index("--function-name") + 1] == "admission"
+    assert restores[0]["args"][
+        restores[0]["args"].index("--reserved-concurrent-executions") + 1
+    ] == "50"
+    admission_reads = [
+        call for call in aws_calls(calls(), "lambda get-function-concurrency")
+        if call["args"][call["args"].index("--function-name") + 1] == "admission"
+    ]
+    assert len(admission_reads) == 4
+    assert calls().index(restores[0]) < calls().index(admission_reads[-1])
+
+
+def test_failed_admission_reconciliation_fails_rollout(rollout):
+    configure, run, calls = rollout
+    configure(
+        stateful=True,
+        empty_change_set=True,
+        failures=["put:admission"],
+        discovery={
+            "PublishEventsAdmissionFunction": "admission",
+            "PublishEventsFunction": "delivery",
+            "OAuthAuthorizerFunction": "authorizer",
+        },
+        concurrency={"admission": [None], "delivery": [50], "authorizer": [10]},
+    )
+
+    result = run(direct=True, config="publish_admission_concurrency_cap = 50\n")
+
+    assert result.returncode != 0
+    assert "Failed to restore admission reservation 50 after deployment" in result.stderr
+    assert len(aws_calls(calls(), "lambda put-function-concurrency")) == 1
+    assert "PublishEventsAdmissionFunction: 50" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("configured_cap", "live_reservation"),
+    [(0, None), (50, 50)],
+)
+def test_matching_or_uncapped_admission_needs_no_reconciliation(
+    rollout, configured_cap, live_reservation
+):
+    configure, run, calls = rollout
+    configure(
+        stateful=True,
+        discovery={
+            "PublishEventsAdmissionFunction": "admission",
+            "PublishEventsFunction": "delivery",
+            "OAuthAuthorizerFunction": "authorizer",
+        },
+        concurrency={
+            "admission": [live_reservation],
+            "delivery": [50],
+            "authorizer": [10],
+        },
+    )
+
+    result = run(
+        direct=True,
+        config=f"publish_admission_concurrency_cap = {configured_cap}\n",
+    )
+
+    assert result.returncode == 0, result.stderr
     assert not aws_calls(calls(), "lambda put-function-concurrency")
 
 
