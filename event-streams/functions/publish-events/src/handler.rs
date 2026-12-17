@@ -1903,7 +1903,7 @@ mod tests {
                     .build()
             });
         let put = mock!(aws_sdk_eventbridge::Client::put_events)
-            .match_requests(|req| req.entries().len() == 8)
+            .match_requests(|req| req.entries().len() == 6)
             .then_output(|| put_events_success_output(10));
         let clients = Clients {
             ddb: mock_client!(
@@ -1944,7 +1944,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(failures(&response), ["msg-9", "msg-10"]);
+        assert_eq!(failures(&response), ["msg-7", "msg-8", "msg-9", "msg-10"]);
         assert_eq!(
             put.num_calls(),
             1,
@@ -1952,8 +1952,76 @@ mod tests {
         );
         assert_eq!(
             domain.num_calls(),
-            10,
-            "eight completed preparation reads, one timed-out read, and one dispatch read"
+            7,
+            "six strongly consistent preparation reads and one dispatch read"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remediation_full_batch_zero_window_reserves_three_second_dispatch_read() {
+        set_env();
+        let domain = mock!(aws_sdk_dynamodb::Client::get_item)
+            .match_requests(|req| req.consistent_read() == Some(true))
+            .then_output(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
+                    .item("status", s("ACTIVE"))
+                    .build()
+            });
+        let put = mock!(aws_sdk_eventbridge::Client::put_events)
+            .match_requests(|req| req.entries().len() == 2)
+            .then_output(|| put_events_success_output(10));
+        let clients = Clients {
+            ddb: mock_client!(
+                aws_sdk_dynamodb,
+                RuleMode::MatchAny,
+                std::slice::from_ref(&domain),
+                |conf| conf.http_client(DelayedHttpClient::delaying(
+                    "orders",
+                    Duration::from_millis(3_200)
+                ))
+            ),
+            eb: mock_client!(
+                aws_sdk_eventbridge,
+                RuleMode::MatchAny,
+                std::slice::from_ref(&put)
+            ),
+            sqs: mock_client!(aws_sdk_sqs, RuleMode::MatchAny, &[]),
+        };
+        let records = (1..=10)
+            .map(|index| {
+                legacy_record(
+                    &format!("msg-{index}"),
+                    &format!("key-{index}"),
+                    "orders",
+                    json!({}),
+                )
+            })
+            .collect();
+        let deadline_ms = (chrono::Utc::now().timestamp_millis() + 14_000) as u64;
+
+        let response = handle(
+            &clients,
+            &validators(),
+            &no_liveness_cache(),
+            &ZeroJitter,
+            sqs_event_with_deadline(records, deadline_ms),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            failures(&response),
+            ["msg-3", "msg-4", "msg-5", "msg-6", "msg-7", "msg-8", "msg-9", "msg-10"]
+        );
+        assert_eq!(
+            put.num_calls(),
+            1,
+            "both prepared entries must survive the 3.2-second dispatch check"
+        );
+        assert_eq!(
+            domain.num_calls(),
+            4,
+            "two completed preparation reads, one timed-out read, and one dispatch read"
         );
     }
 
