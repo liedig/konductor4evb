@@ -333,6 +333,13 @@ class PublishPathTemplateTest(unittest.TestCase):
                 self.assertNotIn("consecutive", text.lower())
                 self.assertRegex(text.lower(), r"missing|empty")
 
+    def test_changelog_notes_entitlement_enforcement_capacity(self):
+        changelog = (REPO / "CHANGELOG.md").read_text().lower()
+        self.assertIn("entitlement stream consumer", changelog)
+        self.assertIn("revocation worker", changelog)
+        self.assertIn("coverage sweep", changelog)
+        self.assertIn("one execution", changelog)
+
     def test_publish_queue_age_alarm(self):
         props = self.resources["PublishQueueAgeAlarm"]["Properties"]
         self.assertEqual(props["Namespace"], "AWS/SQS")
