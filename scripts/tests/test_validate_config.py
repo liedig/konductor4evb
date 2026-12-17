@@ -351,7 +351,7 @@ class ThrottleBudgetTest(unittest.TestCase):
             calls.append(cmd)
             return mock.Mock(returncode=0, stdout=json.dumps({"Quota": {"Value": 7500.0}}))
         with mock.patch.object(vc.subprocess, "run", side_effect=fake_run):
-            quota, quota_note = vc.account_throttle_quota("us-east-1", None, None, False)
+            quota, quota_note = vc.account_throttle_quota("us-east-1", None, None, False, 10000)
         self.assertEqual(quota, 7500)
         self.assertIsNone(quota_note)
         subcommands = [cmd[2] for cmd in calls]
@@ -375,7 +375,7 @@ class ThrottleBudgetTest(unittest.TestCase):
         from contextlib import redirect_stderr
         from unittest import mock
         with mock.patch.object(vc.subprocess, "run", side_effect=subprocess.TimeoutExpired("aws", 5)):
-            quota, quota_note = vc.account_throttle_quota("us-east-1", None, None, False)
+            quota, quota_note = vc.account_throttle_quota("us-east-1", None, None, False, 10000)
         self.assertIsNone(quota)
         self.assertIn("10,000", quota_note)
         self.assertIn("unverified", quota_note)
@@ -387,7 +387,7 @@ class ThrottleBudgetTest(unittest.TestCase):
         self.assertIn("unverified", buffer.getvalue())
 
     def test_skip_aws_checks_warns_that_quota_is_unverified(self):
-        quota, quota_note = vc.account_throttle_quota("us-east-1", None, None, True)
+        quota, quota_note = vc.account_throttle_quota("us-east-1", None, None, True, 10000)
         self.assertIsNone(quota)
         self.assertIn("10,000", quota_note)
         self.assertIn("unverified", quota_note)
@@ -404,7 +404,7 @@ class ThrottleBudgetTest(unittest.TestCase):
         self.assertIn("unverified", result.stderr)
 
     def test_quota_fixture_wins(self):
-        quota, quota_note = vc.account_throttle_quota("us-east-1", None, 2500, False)
+        quota, quota_note = vc.account_throttle_quota("us-east-1", None, 2500, False, 10000)
         self.assertEqual(quota, 2500)
         self.assertIsNone(quota_note)
 
@@ -415,7 +415,7 @@ class ThrottleBudgetTest(unittest.TestCase):
                 return mock.Mock(returncode=1, stdout="", stderr="AccessDenied")
             return mock.Mock(returncode=0, stdout=json.dumps({"Quota": {"Value": 2500.0}}))
         with mock.patch.object(vc.subprocess, "run", side_effect=fake_run):
-            quota, quota_note = vc.account_throttle_quota("us-east-1", None, None, False)
+            quota, quota_note = vc.account_throttle_quota("us-east-1", None, None, False, 10000)
         self.assertIsNone(quota)
         self.assertIn("unverified", quota_note)
         self.assertIn("10,000", quota_note)
@@ -438,6 +438,28 @@ class RemediationTemplateDefaultsTest(unittest.TestCase):
                 self.assertEqual(defaults[key], parameters[parameter]["Default"])
                 self.assertEqual(vc.DEFAULTS[key], parameters[parameter]["Default"])
 
+    def test_remediation_defaults_read_the_template_path_directly(self):
+        from unittest import mock
+
+        local_template = mock.Mock()
+        local_template.read_text.return_value = "template text"
+        declared = {
+            parameter: index
+            for index, key in enumerate(vc.PUBLISH_PATH_SETTINGS, start=1)
+            for parameter in [vc.SETTINGS[key][0]]
+        }
+        with mock.patch.object(vc, "TEMPLATE_PATH", local_template):
+            with mock.patch.object(
+                vc, "template_parameter_defaults", return_value=declared
+            ) as parse_defaults:
+                defaults = vc.publish_path_defaults()
+        local_template.read_text.assert_called_once_with()
+        parse_defaults.assert_called_once_with("template text")
+        self.assertEqual(
+            defaults,
+            dict(zip(vc.PUBLISH_PATH_SETTINGS, range(1, len(vc.PUBLISH_PATH_SETTINGS) + 1))),
+        )
+
     def test_remediation_explicit_values_override_template_defaults(self):
         path = write_toml(
             "publish_throttle_rate_limit = 1500\n"
@@ -459,6 +481,7 @@ class RemediationStageInventoryTest(ThrottleBudgetTest):
         third_surface = [("ThirdApi", "ThirdApiAccessLogGroup")]
         cfg = self.cfg(environments=["dev", "qa"], publish_throttle_rate_limit=750)
         with mock.patch.object(vc, "STAGE_APIS", vc.STAGE_APIS + third_surface):
+            self.assertEqual(vc.required_account_quota(cfg), 8500)
             errors, output = self.run_budget(cfg, 8499)
         self.assertEqual(len(errors), 1)
         self.assertIn("4,500", errors[0])
@@ -483,6 +506,28 @@ class RemediationUnobservedQuotaTest(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+
+    def test_remediation_custom_quota_and_rate_use_the_real_cli(self):
+        import subprocess
+
+        config = write_toml("publish_throttle_rate_limit = 1500\n")
+        base = [sys.executable, str(MODULE), config, "--region", "us-east-1"]
+        undersized = subprocess.run(
+            base + ["--skip-aws-checks", "--quota-fixture", "12999"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(undersized.returncode, 1)
+        for expected in ("9,000", "13,000", "12,999"):
+            self.assertIn(expected, undersized.stderr)
+
+        accepted = subprocess.run(
+            base + ["--skip-aws-checks", "--quota-fixture", "13000", "--render"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertIn("PublishThrottleRateLimit=1500", accepted.stdout)
 
     def test_remediation_six_fast_stages_warn_with_configured_requirement(self):
         result = self.run_validator("publish_throttle_rate_limit = 1500\n")
