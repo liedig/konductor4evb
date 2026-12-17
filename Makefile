@@ -328,15 +328,17 @@ validate-config: ## Validate konductor-platform.toml against the configuration c
 	@python3 scripts/validate-config.py --region $(AWS_REGION) $(PLATFORM_PROFILE_OPTION)
 
 MODE ?= upgrade
+ROLLOUT_MAKE := $(MAKE)
 reservation-rollout: ## Release reservations, verify, then deploy with one profile and Region (MODE=upgrade|rollback)
 	@AWS_REGION="$(AWS_REGION)" AWS_DEFAULT_REGION="$(AWS_REGION)" \
 	AWS_PROFILE="$(PLATFORM_PROFILE)" \
+	MAKE='$(ROLLOUT_MAKE)' \
 	./scripts/reservation-rollout.sh "$(MODE)"
 
 deploy-core: build ## Deploy the Konductor core stack (validates konductor-platform.toml, builds, deploys)
 	@set -euo pipefail; \
 	OVERRIDES=$$(python3 scripts/validate-config.py --region $(AWS_REGION) $(PLATFORM_PROFILE_OPTION) --render); \
-	sam deploy --config-file samconfig-core.toml --region $(AWS_REGION) $(PLATFORM_PROFILE_OPTION) --parameter-overrides "$$OVERRIDES"
+	sam deploy --config-file samconfig-core.toml --region $(AWS_REGION) $(PLATFORM_PROFILE_OPTION) --parameter-overrides "$$OVERRIDES" --no-fail-on-empty-changeset
 
 deploy-notifications: ## Deploy the notifications stack (SES identities)
 ifndef NOTIFICATION_SENDER_EMAIL
