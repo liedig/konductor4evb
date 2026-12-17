@@ -336,7 +336,7 @@ reservation-rollout: ## Release reservations, verify, then deploy with one profi
 deploy-core: build ## Deploy the Konductor core stack (validates konductor-platform.toml, builds, deploys)
 	@set -euo pipefail; \
 	OVERRIDES=$$(python3 scripts/validate-config.py --region $(AWS_REGION) $(PLATFORM_PROFILE_OPTION) --render); \
-	sam deploy --config-file samconfig-core.toml --region $(AWS_REGION) $(PLATFORM_PROFILE_OPTION) --parameter-overrides "$$OVERRIDES"
+	sam deploy --config-file samconfig-core.toml --region $(AWS_REGION) $(PLATFORM_PROFILE_OPTION) --parameter-overrides "$$OVERRIDES" --no-fail-on-empty-changeset
 
 deploy-notifications: ## Deploy the notifications stack (SES identities)
 ifndef NOTIFICATION_SENDER_EMAIL
