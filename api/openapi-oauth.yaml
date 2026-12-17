@@ -386,6 +386,8 @@ paths:
         Authorization (403), unknown domain or schema (404), and payload
         conformance failures (422) are reported synchronously.
       x-amazon-apigateway-request-validator: validate-body
+      security:
+        - PublishOAuthRequestAuthorizer: []
       requestBody:
         required: true
         content:
