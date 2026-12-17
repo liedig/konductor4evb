@@ -50,7 +50,7 @@ use serde_json::{json, Value};
 use konductor_common::backoff::JitterSource;
 use konductor_common::domain_liveness::{Clock, DomainLivenessCache, Liveness};
 use konductor_common::dynamodb::{get_s, s};
-use konductor_common::envelope::{put_events_entry_bytes, EventEnvelope, SchemaName};
+use konductor_common::envelope::{EventEnvelope, SchemaName};
 use konductor_common::models::DomainStatus;
 use konductor_common::namespace::NamespaceResolver;
 use konductor_common::publish_queue::VersionedAdmission;
@@ -85,6 +85,7 @@ pub(crate) struct PreparedEntry {
     pub(crate) receive_count: u32,
     pub(crate) sent_timestamp_ms: i64,
     pub(crate) domain: String,
+    pub(crate) environment: String,
     pub(crate) request_entry: PutEventsRequestEntry,
     pub(crate) size_bytes: usize,
 }
@@ -233,11 +234,15 @@ fn record_outcomes(
             send::DeliveryOutcome::Delivered {
                 sent_timestamp_ms,
                 accepted_ms,
+                domain,
+                environment,
             } => {
                 let (queue_wait_ms, enqueue_to_delivery_ms) =
                     delivery_latency(sent_timestamp_ms, invocation_started_ms, accepted_ms);
                 tracing::info!(
                     metric = "PublishDelivered",
+                    domain,
+                    environment,
                     queue_wait_ms,
                     enqueue_to_delivery_ms,
                     "event published to domain bus"
@@ -281,9 +286,12 @@ async fn prepare<C: Clock>(
     let organization = env::var("ORGANIZATION").context("ORGANIZATION not set")?;
     let domains_table = env::var("DOMAINS_TABLE").context("DOMAINS_TABLE not set")?;
     let resolver = NamespaceResolver::default_pattern();
-    let domain = match &message.record {
-        ParsedRecord::Legacy(legacy) => legacy.request.domain.clone(),
-        ParsedRecord::Versioned { command } => command.body.domain.clone(),
+    let (domain, environment) = match &message.record {
+        ParsedRecord::Legacy(legacy) => (legacy.request.domain.clone(), legacy.environment.clone()),
+        ParsedRecord::Versioned { command } => (
+            command.body.domain.clone(),
+            command.admission.environment.clone(),
+        ),
     };
 
     let envelope = match &message.record {
@@ -326,19 +334,12 @@ async fn prepare<C: Clock>(
         }
     };
 
-    let detail_json =
-        serde_json::to_string(&envelope.detail).context("envelope not serializable")?;
-    let size_bytes = put_events_entry_bytes(
-        &envelope.source,
-        &envelope.detail_type,
-        &envelope.event_bus_name,
-        &detail_json,
-    );
+    let (detail_json, size_bytes) = envelope.validated_detail();
     let request_entry = PutEventsRequestEntry::builder()
+        .detail(detail_json)
         .event_bus_name(envelope.event_bus_name)
         .source(envelope.source)
         .detail_type(envelope.detail_type)
-        .detail(detail_json)
         .build();
     Ok(PreparedEntry {
         message_id: std::mem::take(message_id),
@@ -346,6 +347,7 @@ async fn prepare<C: Clock>(
         receive_count: message.receive_count,
         sent_timestamp_ms: message.published_at.timestamp_millis(),
         domain,
+        environment,
         request_entry,
         size_bytes,
     })
@@ -2553,6 +2555,7 @@ mod tests {
             receive_count: 1,
             sent_timestamp_ms: sent_ms,
             domain: domain.to_string(),
+            environment: "prod".to_string(),
             request_entry: PutEventsRequestEntry::builder()
                 .event_bus_name(event_bus_name)
                 .source("acme-orders")
@@ -3040,6 +3043,8 @@ mod tests {
                         Some(send::DeliveryOutcome::Delivered { accepted_ms, .. }) => *accepted_ms,
                         _ => 0,
                     },
+                    domain: "orders".to_string(),
+                    environment: "prod".to_string(),
                 },
                 send::DeliveryOutcome::Failed {
                     message_id: "msg-t".to_string(),

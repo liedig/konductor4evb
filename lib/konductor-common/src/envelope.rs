@@ -120,6 +120,8 @@ pub struct EventEnvelope {
     pub detail_type: String,
     pub event_bus_name: String,
     pub detail: EnvelopeDetail,
+    detail_json: String,
+    entry_size_bytes: usize,
 }
 
 impl EventEnvelope {
@@ -148,9 +150,15 @@ impl EventEnvelope {
                 }),
                 data,
             },
+            detail_json: String::new(),
+            entry_size_bytes: 0,
         };
-        envelope.validate()?;
-        Ok(envelope)
+        let (detail_json, entry_size_bytes) = envelope.validate_and_measure()?;
+        Ok(Self {
+            detail_json,
+            entry_size_bytes,
+            ..envelope
+        })
     }
 
     /// Builds the new-format envelope: the legacy built-ins plus the exact
@@ -187,14 +195,24 @@ impl EventEnvelope {
                 metadata: MetadataBlock::Composed(composed),
                 data,
             },
+            detail_json: String::new(),
+            entry_size_bytes: 0,
         };
-        envelope.validate()?;
-        Ok(envelope)
+        let (detail_json, entry_size_bytes) = envelope.validate_and_measure()?;
+        Ok(Self {
+            detail_json,
+            entry_size_bytes,
+            ..envelope
+        })
     }
 
     /// Envelope and EventBridge entry constraints, checked before delivery.
     /// Business data is never validated against schema content.
     pub fn validate(&self) -> Result<(), ControlPlaneError> {
+        self.validate_and_measure().map(|_| ())
+    }
+
+    fn validate_and_measure(&self) -> Result<(String, usize), ControlPlaneError> {
         if self.source.is_empty() {
             return Err(validation_error(
                 "source",
@@ -247,7 +265,13 @@ impl EventEnvelope {
                 ),
             ));
         }
-        Ok(())
+        Ok((detail, entry_bytes))
+    }
+
+    /// The detail JSON and entry size established by validation, reused by
+    /// delivery preparation and request grouping without repeating either.
+    pub fn validated_detail(&self) -> (&str, usize) {
+        (&self.detail_json, self.entry_size_bytes)
     }
 
     /// The PutEvents entry shape: top-level envelope fields plus the
@@ -257,7 +281,7 @@ impl EventEnvelope {
             &self.source,
             &self.detail_type,
             &self.event_bus_name,
-            &serde_json::to_string(&self.detail).unwrap_or_default(),
+            &self.detail_json,
         )
     }
 }
