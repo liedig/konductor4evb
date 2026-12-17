@@ -50,7 +50,7 @@ use serde_json::{json, Value};
 use konductor_common::backoff::JitterSource;
 use konductor_common::domain_liveness::{Clock, DomainLivenessCache, Liveness};
 use konductor_common::dynamodb::{get_s, s};
-use konductor_common::envelope::{put_events_entry_bytes, EventEnvelope, SchemaName};
+use konductor_common::envelope::{EventEnvelope, SchemaName};
 use konductor_common::models::DomainStatus;
 use konductor_common::namespace::NamespaceResolver;
 use konductor_common::publish_queue::VersionedAdmission;
@@ -85,6 +85,7 @@ pub(crate) struct PreparedEntry {
     pub(crate) receive_count: u32,
     pub(crate) sent_timestamp_ms: i64,
     pub(crate) domain: String,
+    pub(crate) environment: String,
     pub(crate) request_entry: PutEventsRequestEntry,
     pub(crate) size_bytes: usize,
 }
@@ -233,11 +234,15 @@ fn record_outcomes(
             send::DeliveryOutcome::Delivered {
                 sent_timestamp_ms,
                 accepted_ms,
+                domain,
+                environment,
             } => {
                 let (queue_wait_ms, enqueue_to_delivery_ms) =
                     delivery_latency(sent_timestamp_ms, invocation_started_ms, accepted_ms);
                 tracing::info!(
                     metric = "PublishDelivered",
+                    domain,
+                    environment,
                     queue_wait_ms,
                     enqueue_to_delivery_ms,
                     "event published to domain bus"
@@ -281,9 +286,12 @@ async fn prepare<C: Clock>(
     let organization = env::var("ORGANIZATION").context("ORGANIZATION not set")?;
     let domains_table = env::var("DOMAINS_TABLE").context("DOMAINS_TABLE not set")?;
     let resolver = NamespaceResolver::default_pattern();
-    let domain = match &message.record {
-        ParsedRecord::Legacy(legacy) => legacy.request.domain.clone(),
-        ParsedRecord::Versioned { command } => command.body.domain.clone(),
+    let (domain, environment) = match &message.record {
+        ParsedRecord::Legacy(legacy) => (legacy.request.domain.clone(), legacy.environment.clone()),
+        ParsedRecord::Versioned { command } => (
+            command.body.domain.clone(),
+            command.admission.environment.clone(),
+        ),
     };
 
     let envelope = match &message.record {
@@ -326,19 +334,12 @@ async fn prepare<C: Clock>(
         }
     };
 
-    let detail_json =
-        serde_json::to_string(&envelope.detail).context("envelope not serializable")?;
-    let size_bytes = put_events_entry_bytes(
-        &envelope.source,
-        &envelope.detail_type,
-        &envelope.event_bus_name,
-        &detail_json,
-    );
+    let (detail_json, size_bytes) = envelope.validated_detail();
     let request_entry = PutEventsRequestEntry::builder()
+        .detail(detail_json)
         .event_bus_name(envelope.event_bus_name)
         .source(envelope.source)
         .detail_type(envelope.detail_type)
-        .detail(detail_json)
         .build();
     Ok(PreparedEntry {
         message_id: std::mem::take(message_id),
@@ -346,6 +347,7 @@ async fn prepare<C: Clock>(
         receive_count: message.receive_count,
         sent_timestamp_ms: message.published_at.timestamp_millis(),
         domain,
+        environment,
         request_entry,
         size_bytes,
     })
@@ -433,6 +435,20 @@ mod tests {
     use aws_smithy_mocks::{mock, mock_client, Rule, RuleMode};
 
     const SENT_MS: &str = "1785407400123"; // 2026-07-30T10:30:00.123Z
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn set_env() {
         std::env::set_var("ORGANIZATION", "acme");
@@ -2273,6 +2289,55 @@ mod tests {
     }
 
     #[test]
+    fn remediation_delivered_logs_carry_each_entrys_domain_and_environment() {
+        let buffer = LogBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let failed = record_outcomes(
+                vec![
+                    send::DeliveryOutcome::Delivered {
+                        sent_timestamp_ms: 1_000,
+                        accepted_ms: 1_100,
+                        domain: "orders".to_string(),
+                        environment: "prod".to_string(),
+                    },
+                    send::DeliveryOutcome::Delivered {
+                        sent_timestamp_ms: 1_001,
+                        accepted_ms: 1_101,
+                        domain: "payments".to_string(),
+                        environment: "dev".to_string(),
+                    },
+                ],
+                1_050,
+            );
+            assert!(failed.is_empty());
+        });
+
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        let entries: Vec<Value> = logs
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["fields"]["domain"], "orders");
+        assert_eq!(entries[0]["fields"]["environment"], "prod");
+        assert_eq!(entries[1]["fields"]["domain"], "payments");
+        assert_eq!(entries[1]["fields"]["environment"], "dev");
+        for forbidden in ["payload", "principal", "token", "receipt_handle"] {
+            assert!(
+                !logs.contains(forbidden),
+                "delivered logs must not contain {forbidden}"
+            );
+        }
+    }
+
+    #[test]
     fn latency_fields_measure_from_the_sent_timestamp() {
         let (queue_wait_ms, enqueue_to_delivery_ms) = delivery_latency(1_000, 1_200, 1_450);
         assert_eq!(queue_wait_ms, 200, "invocation start minus SentTimestamp");
@@ -2490,6 +2555,7 @@ mod tests {
             receive_count: 1,
             sent_timestamp_ms: sent_ms,
             domain: domain.to_string(),
+            environment: "prod".to_string(),
             request_entry: PutEventsRequestEntry::builder()
                 .event_bus_name(event_bus_name)
                 .source("acme-orders")
@@ -2498,6 +2564,51 @@ mod tests {
                 .build(),
             size_bytes: 100,
         }
+    }
+
+    #[tokio::test]
+    async fn remediation_production_preparation_and_grouping_measure_each_entry_once() {
+        set_env();
+        let data = json!({"orderId": 123});
+        let expected = EventEnvelope::new(
+            "acme-orders".to_string(),
+            "OrderNotification".to_string(),
+            "acme-prod-orders-event-bus".to_string(),
+            4,
+            "key-1".to_string(),
+            konductor_common::envelope::published_at_from_sent_timestamp(SENT_MS).unwrap(),
+            data.clone(),
+        )
+        .unwrap();
+        let (expected_detail, expected_size) = expected.validated_detail();
+        let expected_detail = expected_detail.to_string();
+        konductor_common::envelope::reset_envelope_accounting_for_test();
+        let clients = clients(vec![active_domain_rule()], vec![]);
+        let record = legacy_record("msg-accounting", "key-1", "orders", data);
+        let mut message_id = "msg-accounting".to_string();
+
+        let prepared = prepare(
+            &clients,
+            &validators(),
+            &no_liveness_cache(),
+            &record,
+            &mut message_id,
+        )
+        .await
+        .unwrap();
+        let sent_detail = prepared.request_entry.detail().unwrap().to_string();
+        let cached_size = prepared.size_bytes;
+        let chunks = send::chunk_by_bus(vec![prepared]);
+
+        assert_eq!(sent_detail, expected_detail);
+        assert_eq!(cached_size, expected_size);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len(), 1);
+        assert_eq!(
+            konductor_common::envelope::envelope_accounting_for_test(),
+            (1, 1),
+            "real preparation and grouping must serialize and measure once per entry"
+        );
     }
 
     #[tokio::test]
@@ -2977,6 +3088,8 @@ mod tests {
                         Some(send::DeliveryOutcome::Delivered { accepted_ms, .. }) => *accepted_ms,
                         _ => 0,
                     },
+                    domain: "orders".to_string(),
+                    environment: "prod".to_string(),
                 },
                 send::DeliveryOutcome::Failed {
                     message_id: "msg-t".to_string(),

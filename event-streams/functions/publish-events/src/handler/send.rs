@@ -68,6 +68,8 @@ pub(crate) enum DeliveryOutcome {
     Delivered {
         sent_timestamp_ms: i64,
         accepted_ms: i64,
+        domain: String,
+        environment: String,
     },
     Throttled {
         message_id: String,
@@ -125,6 +127,8 @@ pub(crate) async fn deliver<C: Clock + Clone + 'static>(
                 EntrySendResult::Accepted => outcomes.push(DeliveryOutcome::Delivered {
                     sent_timestamp_ms: outcome.entry.sent_timestamp_ms,
                     accepted_ms: outcome.accepted_ms,
+                    domain: outcome.entry.domain,
+                    environment: outcome.entry.environment,
                 }),
                 EntrySendResult::Throttled => throttled.push(outcome.entry),
                 EntrySendResult::Failed(error) => outcomes.push(DeliveryOutcome::Failed {
@@ -233,7 +237,7 @@ async fn keep_entries_with_live_domains<C: Clock>(
     (live, rejected)
 }
 
-fn chunk_by_bus(entries: Vec<PreparedEntry>) -> Vec<Vec<PreparedEntry>> {
+pub(crate) fn chunk_by_bus(entries: Vec<PreparedEntry>) -> Vec<Vec<PreparedEntry>> {
     // Sorted by bus name, so the order in which requests are spawned — and
     // therefore which one is polled first — is deterministic across runs.
     let mut by_bus: std::collections::BTreeMap<String, Vec<(usize, PreparedEntry)>> =
@@ -272,7 +276,6 @@ async fn send_chunks<C: Clock + Clone + 'static>(
         .iter()
         .map(|entry| entry.message_id.clone())
         .collect::<Vec<_>>();
-    let mut completed_ids = HashSet::new();
     let mut set = tokio::task::JoinSet::new();
     let mut chunk_ids: HashMap<tokio::task::Id, Vec<String>> = HashMap::new();
     let mut outcomes = Vec::new();
@@ -299,11 +302,6 @@ async fn send_chunks<C: Clock + Clone + 'static>(
             match joined {
                 Ok((id, chunk_outcomes)) => {
                     chunk_ids.remove(&id);
-                    completed_ids.extend(
-                        chunk_outcomes
-                            .iter()
-                            .map(|outcome| outcome.entry.message_id.clone()),
-                    );
                     outcomes.extend(chunk_outcomes);
                 }
                 Err(e) => {
@@ -313,7 +311,6 @@ async fn send_chunks<C: Clock + Clone + 'static>(
                         message_ids = ?ids,
                         "a send task failed to complete; reporting its messages for retry"
                     );
-                    completed_ids.extend(ids.iter().cloned());
                     lost.extend(ids.into_iter().map(|id| (id, e.to_string())));
                 }
             }
@@ -321,19 +318,32 @@ async fn send_chunks<C: Clock + Clone + 'static>(
     };
     let timed_out = tokio::time::timeout(round_budget, collect).await.is_err();
     if timed_out {
-        lost.extend(
-            round_ids
-                .into_iter()
-                .filter(|id| !completed_ids.contains(id))
-                .map(|id| {
-                    (
-                        id,
-                        "the invocation ran out of time during the send".to_string(),
-                    )
-                }),
-        );
+        let unresolved = unresolved_messages(round_ids, &outcomes, &lost);
+        lost.extend(unresolved);
     }
     (outcomes, lost, timed_out)
+}
+
+fn unresolved_messages(
+    round_ids: Vec<String>,
+    outcomes: &[ChunkOutcome],
+    lost: &[(String, String)],
+) -> Vec<(String, String)> {
+    let completed: HashSet<&str> = outcomes
+        .iter()
+        .map(|outcome| outcome.entry.message_id.as_str())
+        .chain(lost.iter().map(|(message_id, _)| message_id.as_str()))
+        .collect();
+    round_ids
+        .into_iter()
+        .filter(|message_id| !completed.contains(message_id.as_str()))
+        .map(|message_id| {
+            (
+                message_id,
+                "the invocation ran out of time during the send".to_string(),
+            )
+        })
+        .collect()
 }
 
 async fn send_chunk(
@@ -546,6 +556,47 @@ async fn send_visibility_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remediation_timeout_derives_unresolved_ids_from_outcomes_and_lost_tasks() {
+        let entry = |message_id: &str| PreparedEntry {
+            message_id: message_id.to_string(),
+            receipt_handle: None,
+            receive_count: 1,
+            sent_timestamp_ms: 1_000,
+            domain: "orders".to_string(),
+            environment: "prod".to_string(),
+            request_entry: PutEventsRequestEntry::builder()
+                .event_bus_name("acme-prod-orders-event-bus")
+                .source("acme-orders")
+                .detail_type("OrderNotification")
+                .detail("{}")
+                .build(),
+            size_bytes: 100,
+        };
+        let outcomes = vec![ChunkOutcome {
+            entry: entry("msg-accepted"),
+            result: EntrySendResult::Accepted,
+            accepted_ms: 1_100,
+        }];
+        let lost = vec![("msg-lost".to_string(), "task failed".to_string())];
+
+        assert_eq!(
+            unresolved_messages(
+                vec![
+                    "msg-accepted".to_string(),
+                    "msg-lost".to_string(),
+                    "msg-pending".to_string(),
+                ],
+                &outcomes,
+                &lost,
+            ),
+            vec![(
+                "msg-pending".to_string(),
+                "the invocation ran out of time during the send".to_string(),
+            )]
+        );
+    }
 
     #[test]
     fn the_visibility_budget_reserves_the_response_margin() {

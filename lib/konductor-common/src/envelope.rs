@@ -4,6 +4,30 @@ use serde_json::{json, Value};
 
 use crate::error::{ControlPlaneError, ValidationExceptionField, ValidationExceptionReason};
 
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static DETAIL_SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ENTRY_MEASUREMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Resets envelope accounting instrumentation for a production-path regression test.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub fn reset_envelope_accounting_for_test() {
+    DETAIL_SERIALIZATIONS.with(|count| count.set(0));
+    ENTRY_MEASUREMENTS.with(|count| count.set(0));
+}
+
+/// Returns detail serialization and entry measurement counts for the current thread.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub fn envelope_accounting_for_test() -> (usize, usize) {
+    (
+        DETAIL_SERIALIZATIONS.with(|count| count.get()),
+        ENTRY_MEASUREMENTS.with(|count| count.get()),
+    )
+}
+
 /// Maximum length EventBridge allows for a rule name.
 pub const RULE_NAME_MAX_LEN: usize = 64;
 
@@ -114,6 +138,8 @@ pub struct EventEnvelope {
     pub detail_type: String,
     pub event_bus_name: String,
     pub detail: EnvelopeDetail,
+    detail_json: String,
+    entry_size_bytes: usize,
 }
 
 impl EventEnvelope {
@@ -142,9 +168,15 @@ impl EventEnvelope {
                 }),
                 data,
             },
+            detail_json: String::new(),
+            entry_size_bytes: 0,
         };
-        envelope.validate()?;
-        Ok(envelope)
+        let (detail_json, entry_size_bytes) = envelope.validate_and_measure()?;
+        Ok(Self {
+            detail_json,
+            entry_size_bytes,
+            ..envelope
+        })
     }
 
     /// Builds the new-format envelope: the legacy built-ins plus the exact
@@ -181,14 +213,24 @@ impl EventEnvelope {
                 metadata: MetadataBlock::Composed(composed),
                 data,
             },
+            detail_json: String::new(),
+            entry_size_bytes: 0,
         };
-        envelope.validate()?;
-        Ok(envelope)
+        let (detail_json, entry_size_bytes) = envelope.validate_and_measure()?;
+        Ok(Self {
+            detail_json,
+            entry_size_bytes,
+            ..envelope
+        })
     }
 
     /// Envelope and EventBridge entry constraints, checked before delivery.
     /// Business data is never validated against schema content.
     pub fn validate(&self) -> Result<(), ControlPlaneError> {
+        self.validate_and_measure().map(|_| ())
+    }
+
+    fn validate_and_measure(&self) -> Result<(String, usize), ControlPlaneError> {
         if self.source.is_empty() {
             return Err(validation_error(
                 "source",
@@ -222,6 +264,8 @@ impl EventEnvelope {
                 "idempotency key must not be empty".to_string(),
             ));
         }
+        #[cfg(any(test, feature = "test-util"))]
+        DETAIL_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
         let detail = serde_json::to_string(&self.detail).map_err(|e| {
             validation_error("detail", format!("envelope is not serializable: {e}"))
         })?;
@@ -239,7 +283,13 @@ impl EventEnvelope {
                 ),
             ));
         }
-        Ok(())
+        Ok((detail, entry_bytes))
+    }
+
+    /// The detail JSON and entry size established by validation, reused by
+    /// delivery preparation and request grouping without repeating either.
+    pub fn validated_detail(&self) -> (&str, usize) {
+        (&self.detail_json, self.entry_size_bytes)
     }
 
     /// The PutEvents entry shape: top-level envelope fields plus the
@@ -249,7 +299,7 @@ impl EventEnvelope {
             &self.source,
             &self.detail_type,
             &self.event_bus_name,
-            &serde_json::to_string(&self.detail).unwrap_or_default(),
+            &self.detail_json,
         )
     }
 }
@@ -293,6 +343,8 @@ pub fn put_events_entry_bytes(
     event_bus_name: &str,
     detail: &str,
 ) -> usize {
+    #[cfg(any(test, feature = "test-util"))]
+    ENTRY_MEASUREMENTS.with(|count| count.set(count.get() + 1));
     serde_json::to_vec(&put_events_entry_value(
         source,
         detail_type,
@@ -612,6 +664,25 @@ mod tests {
             json!({}),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn remediation_validated_detail_is_serialized_and_measured_once() {
+        DETAIL_SERIALIZATIONS.with(|count| count.set(0));
+        ENTRY_MEASUREMENTS.with(|count| count.set(0));
+
+        let envelope = sample_envelope();
+        let (detail, size) = envelope.validated_detail();
+        let entry = envelope.entry_json();
+
+        assert_eq!(entry["Detail"], json!(detail));
+        assert_eq!(
+            size,
+            serde_json::to_vec(&entry).unwrap().len(),
+            "validation and grouping must share the measured entry size"
+        );
+        assert_eq!(DETAIL_SERIALIZATIONS.with(|count| count.get()), 1);
+        assert_eq!(ENTRY_MEASUREMENTS.with(|count| count.get()), 1);
     }
 
     #[test]
