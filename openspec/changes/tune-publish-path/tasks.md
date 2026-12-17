@@ -146,6 +146,7 @@
 - [x] 7.5 Correct operational guidance (T5). Document release-before-allocation upgrade and rollback, previous-version-compatible configuration, the actual two-period retry alarm condition, AWS's 2,500-rps Regional exceptions, and the minimum 4,002-rps supported configuration. Synchronize the decision record and changelog.
 - [x] 7.6 Run the full local gates and independent verification on the merged remediation. Do not invoke the specialized `rust-reviewer`; the user has a separate fix for it.
 - [x] 7.7 Protect entitlement enforcement (T6). Reserve one execution on the entitlement stream consumer, revocation worker, and coverage sweep; update the default reservation budget to 203 and the minimum Regional quota to 303, including upgrade verification and rollback guidance.
+- [x] 7.8 Preserve concurrent revocation progress (T5). Add a two-producer regression, raise only the revocation worker and its SQS mapping to concurrency two, update the reservation budget to 204 and Regional quota floor to 304, and document that independent-producer progress is not strict per-producer fairness.
 
 ## Workflow follow-up
 

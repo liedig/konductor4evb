@@ -31,9 +31,11 @@ Older rationale is available through the [decision index](docs/decisions/README.
 - Tune the publish path end to end (`tune-publish-path`). `POST /publish`
   gains dedicated configurable throttling and deploy-time quota validation;
   control-plane and delivery reservations protect critical capacity. The
-  entitlement stream consumer, revocation worker, and coverage sweep each
-  reserve one execution to remain available during publish-authentication
-  saturation, while admission remains uncapped unless configured otherwise.
+  entitlement stream consumer and coverage sweep each reserve one execution;
+  the revocation worker reserves two with a matching SQS mapping so independent
+  producers' revocations can progress concurrently during publish-authentication
+  saturation. This does not guarantee strict per-producer fairness. Admission
+  remains uncapped unless configured otherwise.
   Delivery batches same-bus events, maps failures per entry, and adds bounded
   retries with
   visibility backoff and a larger receive budget. Admission and delivery share
