@@ -228,6 +228,9 @@ impl EventEnvelope {
     /// Successful validation refreshes the serialized detail and measured size.
     /// Business data is never validated against schema content.
     pub fn validate(&mut self) -> Result<(), ControlPlaneError> {
+        if let MetadataBlock::Composed(metadata) = &self.detail.metadata {
+            metadata.check_reserved()?;
+        }
         let (detail_json, entry_size_bytes) = self.validate_and_measure()?;
         self.detail_json = detail_json;
         self.entry_size_bytes = entry_size_bytes;
