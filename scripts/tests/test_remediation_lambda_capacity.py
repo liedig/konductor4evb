@@ -92,25 +92,49 @@ def test_remediation_delivery_reservation_matches_single_mapping_maximum():
     assert delivery["ReservedConcurrentExecutions"] == maximum
 
 
-def test_remediation_entitlement_enforcement_functions_reserve_one_execution():
+def test_remediation_revocation_worker_reservation_matches_mapping_maximum():
     resources = load_template()["Resources"]
-    enforcement_ids = {
-        "EntitlementStreamConsumerFunction",
-        "EntitlementRevocationWorkerFunction",
-        "EntitlementCoverageSweepFunction",
-    }
+    worker = resources["EntitlementRevocationWorkerFunction"]["Properties"]
+    maximum = worker["Events"]["RevocationQueue"]["Properties"]["ScalingConfig"][
+        "MaximumConcurrency"
+    ]
 
-    assert {
-        logical_id: resources[logical_id]["Properties"]["ReservedConcurrentExecutions"]
-        for logical_id in enforcement_ids
-    } == {logical_id: 1 for logical_id in enforcement_ids}
+    assert worker["ReservedConcurrentExecutions"] == maximum == 2
+    assert (
+        resources["EntitlementStreamConsumerFunction"]["Properties"][
+            "ReservedConcurrentExecutions"
+        ]
+        == 1
+    )
+    assert (
+        resources["EntitlementCoverageSweepFunction"]["Properties"][
+            "ReservedConcurrentExecutions"
+        ]
+        == 1
+    )
     assert (
         "ReservedConcurrentExecutions"
         not in resources["PublishOAuthAuthorizerFunction"]["Properties"]
     )
 
 
-def test_remediation_default_lambda_reservation_budget_is_203():
+def test_remediation_second_producer_starts_while_first_revocation_is_in_flight():
+    worker = load_template()["Resources"]["EntitlementRevocationWorkerFunction"][
+        "Properties"
+    ]
+    trigger = worker["Events"]["RevocationQueue"]["Properties"]
+    mapping_maximum = trigger.get("ScalingConfig", {}).get("MaximumConcurrency", 1)
+    configured_concurrency = min(
+        worker["ReservedConcurrentExecutions"], mapping_maximum
+    )
+    queued_batches = ["producer-a-batch", "producer-b-batch"]
+
+    in_flight = queued_batches[:configured_concurrency]
+
+    assert in_flight == ["producer-a-batch", "producer-b-batch"]
+
+
+def test_remediation_default_lambda_reservation_budget_is_204():
     template = load_template()
     resources = template["Resources"]
     control_plane_default = template["Parameters"]["ControlPlaneReservedConcurrency"][
@@ -131,17 +155,19 @@ def test_remediation_default_lambda_reservation_budget_is_203():
     assert resources["PublishEventsFunction"]["Properties"][
         "ReservedConcurrentExecutions"
     ] == {"Ref": "PublishDeliveryMaxConcurrency"}
-    assert 15 * control_plane_default + delivery_default + sum(
+    reserved_total = 15 * control_plane_default + delivery_default + sum(
         enforcement_reservations
-    ) == 203
-    assert 203 + 100 == 303
+    )
+    assert reserved_total == 204
+    assert reserved_total + 100 == 304
 
 
 def test_remediation_capacity_runbook_covers_entitlement_enforcement():
     runbook = (REPO / "docs" / "operations" / "service-quotas.md").read_text()
 
-    assert "15 × 10 + 50 + 3 × 1 = 203" in runbook
-    assert "203 + 100 = 303" in runbook
+    assert "15 × 10 + 50 + 1 + 2 + 1 = 204" in runbook
+    assert "204 + 100 = 304" in runbook
+    assert "does not guarantee strict per-producer fairness" in runbook
     for logical_id in (
         "EntitlementStreamConsumerFunction",
         "EntitlementRevocationWorkerFunction",
