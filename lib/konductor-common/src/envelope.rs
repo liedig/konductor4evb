@@ -225,9 +225,13 @@ impl EventEnvelope {
     }
 
     /// Envelope and EventBridge entry constraints, checked before delivery.
+    /// Successful validation refreshes the serialized detail and measured size.
     /// Business data is never validated against schema content.
-    pub fn validate(&self) -> Result<(), ControlPlaneError> {
-        self.validate_and_measure().map(|_| ())
+    pub fn validate(&mut self) -> Result<(), ControlPlaneError> {
+        let (detail_json, entry_size_bytes) = self.validate_and_measure()?;
+        self.detail_json = detail_json;
+        self.entry_size_bytes = entry_size_bytes;
+        Ok(())
     }
 
     fn validate_and_measure(&self) -> Result<(String, usize), ControlPlaneError> {
@@ -683,6 +687,29 @@ mod tests {
         );
         assert_eq!(DETAIL_SERIALIZATIONS.with(|count| count.get()), 1);
         assert_eq!(ENTRY_MEASUREMENTS.with(|count| count.get()), 1);
+    }
+
+    #[test]
+    fn validation_refreshes_serialized_detail_and_size_after_public_field_mutation() {
+        let mut envelope = sample_envelope();
+        envelope.source = "changed-source".to_string();
+        envelope.detail_type = "ChangedDetail".to_string();
+        envelope.event_bus_name = "changed-bus".to_string();
+        envelope.detail.data = json!({"orderId": 456, "extra": "changed"});
+
+        envelope.validate().unwrap();
+
+        let (detail, size) = envelope.validated_detail();
+        let entry = envelope.entry_json();
+        assert_eq!(entry["Source"], json!("changed-source"));
+        assert_eq!(entry["DetailType"], json!("ChangedDetail"));
+        assert_eq!(entry["EventBusName"], json!("changed-bus"));
+        assert_eq!(
+            serde_json::from_str::<Value>(detail).unwrap()["data"],
+            json!({"orderId": 456, "extra": "changed"})
+        );
+        assert_eq!(entry["Detail"], json!(detail));
+        assert_eq!(size, serde_json::to_vec(&entry).unwrap().len());
     }
 
     #[test]
