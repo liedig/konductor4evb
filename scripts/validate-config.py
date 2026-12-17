@@ -302,9 +302,8 @@ def template_parameter_defaults(template_text):
     return defaults
 
 
-def publish_path_defaults(template_text=None):
-    if template_text is None:
-        template_text = TEMPLATE_PATH.read_text()
+def publish_path_defaults():
+    template_text = TEMPLATE_PATH.read_text()
     declared = template_parameter_defaults(template_text)
     defaults = {}
     for key in PUBLISH_PATH_SETTINGS:
@@ -476,7 +475,6 @@ def drift_guard(cfg, stack_name, region, profile, stack_fixture, skip_aws):
 # 2:1 ratio, so the burst estimate is half the rate quota.
 
 APIGW_THROTTLE_QUOTA_CODE = "L-8A5B8E43"
-APIGW_THROTTLE_QUOTA_DEFAULT = 10000
 SERVICE_QUOTA_TIMEOUT_SECONDS = 5
 CONTROL_PLANE_RATE = 50
 CONTROL_PLANE_BURST = 100
@@ -509,13 +507,18 @@ def service_quota_value(subcommand, region, profile):
         return None
 
 
+def calculate_throttle_capacity(cfg):
+    stage_count = len(STAGE_APIS) * len(cfg["environments"])
+    aggregate_publish_rate = stage_count * cfg["publish_throttle_rate_limit"]
+    return stage_count, aggregate_publish_rate, aggregate_publish_rate + 4000
+
+
 def required_account_quota(cfg):
-    stages = len(STAGE_APIS) * len(cfg["environments"])
-    return stages * cfg["publish_throttle_rate_limit"] + 4000
+    return calculate_throttle_capacity(cfg)[2]
 
 
 def account_throttle_quota(
-    region, profile, quota_fixture, skip_aws, required=APIGW_THROTTLE_QUOTA_DEFAULT
+    region, profile, quota_fixture, skip_aws, required
 ):
     """(observed rate quota rps, warning explaining an unverified prerequisite)."""
     unverified = (
@@ -558,10 +561,8 @@ def throttle_budget(cfg, quota):
             f"account burst of {burst_quota:,}. Lower the publish throttle burst or "
             "request a quota increase."
         )
-    stages = len(STAGE_APIS) * len(cfg["environments"])
+    stages, aggregate, required = calculate_throttle_capacity(cfg)
     rate = cfg["publish_throttle_rate_limit"]
-    aggregate = stages * rate
-    required = required_account_quota(cfg)
     note(
         f"throttle budget: {stages} publish stages x {rate:,} rps = {aggregate:,} rps "
         f"aggregate + 4,000 rps control-plane headroom requires {required:,} rps "
