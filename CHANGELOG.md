@@ -30,9 +30,12 @@ Older rationale is available through the [decision index](docs/decisions/README.
   [the decision](docs/decisions/resolve-issues-on-merge.md).
 - Tune the publish path end to end (`tune-publish-path`). `POST /publish`
   gains dedicated configurable throttling and deploy-time quota validation;
-  control-plane and delivery reservations protect critical capacity, while
-  admission remains uncapped unless configured otherwise. Delivery batches
-  same-bus events, maps failures per entry, and adds bounded retries with
+  control-plane and delivery reservations protect critical capacity. The
+  entitlement stream consumer, revocation worker, and coverage sweep each
+  reserve one execution to remain available during publish-authentication
+  saturation, while admission remains uncapped unless configured otherwise.
+  Delivery batches same-bus events, maps failures per entry, and adds bounded
+  retries with
   visibility backoff and a larger receive budget. Admission and delivery share
   an ACTIVE-only domain liveness cache, so disabling a domain stops publishing
   within the configured window rather than immediately. New latency metrics and
