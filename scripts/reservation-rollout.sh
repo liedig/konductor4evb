@@ -126,6 +126,18 @@ if [ "$MODE" = "upgrade" ]; then
       if [ "$EXPECTED_RESERVATION" = "0" ]; then
         EXPECTED_RESERVATION=None
       fi
+      if [ "$RESERVED" != "$EXPECTED_RESERVATION" ] && [ "$ADMISSION_CAP" != "0" ]; then
+        if ! aws lambda put-function-concurrency \
+          --function-name "$FUNCTION_NAME" \
+          --reserved-concurrent-executions "$ADMISSION_CAP"; then
+          echo "Failed to restore admission reservation $ADMISSION_CAP after deployment" >&2
+          exit 1
+        fi
+        if ! RESERVED=$(reserved_concurrency "$FUNCTION_NAME"); then
+          echo "Failed to verify restored admission reservation after deployment" >&2
+          exit 1
+        fi
+      fi
       if [ "$RESERVED" != "$EXPECTED_RESERVATION" ]; then
         echo "Expected admission reservation $EXPECTED_RESERVATION after deployment, found $RESERVED" >&2
         exit 1

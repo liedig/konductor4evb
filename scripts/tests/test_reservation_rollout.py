@@ -28,9 +28,11 @@ log_path = Path(os.environ["MOCK_LOG"])
 scenario = json.loads(scenario_path.read_text())
 state = json.loads(state_path.read_text()) if state_path.exists() else {}
 args = sys.argv[1:]
+sequence = len(log_path.read_text().splitlines())
 with log_path.open("a") as log:
     log.write(json.dumps({
         "kind": "aws",
+        "sequence": sequence,
         "args": args,
         "profile": os.environ.get("AWS_PROFILE"),
         "region": os.environ.get("AWS_REGION"),

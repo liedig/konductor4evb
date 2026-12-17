@@ -341,7 +341,11 @@ reservation unless it already matches a nonzero configured cap, verifies any
 required removal, and deploys the tuned version. It then verifies and prints
 admission's configured reservation plus the delivery and management OAuth
 authorizer reservations. With default settings these are `None`, `50`, and
-`10`. Confirm all other expected control-plane reservations and verify that
+`10`. After a successful deployment, including an empty change set, the helper
+explicitly restores a missing or different positive admission reservation and
+reads it back before reporting success. A reconciliation failure stops the
+rollout; a failed deployment never triggers this write. Confirm all other
+expected control-plane reservations and verify that
 `EntitlementStreamConsumerFunction` and `EntitlementCoverageSweepFunction`
 each report `1`, while `EntitlementRevocationWorkerFunction` reports `2`.
 Confirm the account's remaining unreserved capacity.
