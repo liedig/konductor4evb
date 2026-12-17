@@ -144,7 +144,8 @@ pub async fn handle<C: Clock + Clone + 'static>(
 const PREP_TIME_FLOOR: Duration = Duration::from_millis(
     send::RESPONSE_TIME_MARGIN.as_millis() as u64 + DISPATCH_TIME_ALLOWANCE.as_millis() as u64,
 );
-const DISPATCH_TIME_ALLOWANCE: Duration = Duration::from_millis(1_500);
+const DISPATCH_TIME_ALLOWANCE: Duration = Duration::from_secs(4);
+const MIN_PREPARATION_BUDGET: Duration = Duration::from_secs(1);
 
 /// Parses, re-checks, and prepares every record, collecting per-message
 /// failures for SQS retry alongside the entries ready to send. Records that
@@ -168,8 +169,13 @@ async fn prepare_all<C: Clock>(
             tracing::error!("skipping SQS record without messageId");
             continue;
         };
-        let preparation_budget = remaining().saturating_sub(PREP_TIME_FLOOR);
-        if preparation_budget.is_zero() {
+        let remaining = remaining();
+        let mut preparation_budget = remaining.saturating_sub(PREP_TIME_FLOOR);
+        if prepared.is_empty() {
+            preparation_budget =
+                preparation_budget.max(remaining.saturating_sub(send::RESPONSE_TIME_MARGIN));
+        }
+        if preparation_budget < MIN_PREPARATION_BUDGET {
             report_prep_failure(
                 "invocation time floor reached during preparation",
                 message_id,
@@ -1887,8 +1893,8 @@ mod tests {
         );
         assert_eq!(
             domain.num_calls(),
-            3,
-            "two preparation reads plus the prepared entry's zero-window dispatch read"
+            2,
+            "the first preparation read plus the prepared entry's zero-window dispatch read"
         );
     }
 
@@ -2849,7 +2855,7 @@ mod tests {
         ];
         let budgets = std::sync::Mutex::new(std::collections::VecDeque::from([
             Duration::from_secs(10),
-            Duration::from_secs(6),
+            Duration::from_secs(8),
             Duration::from_secs(2),
         ]));
         let remaining = || {
