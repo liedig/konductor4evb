@@ -310,6 +310,13 @@ class PublishPathTemplateTest(unittest.TestCase):
         self.assertEqual(props["ComparisonOperator"], "GreaterThanOrEqualToThreshold")
         self.assertEqual(props["TreatMissingData"], "notBreaching")
 
+    def assert_sparse_alarm_wording(self, text, anchor):
+        start = text.lower().index(anchor)
+        passage = text[start:].split("\n\n", 1)[0]
+        passage = passage.split("\n- ", 1)[0].lower()
+        self.assertNotIn("consecutive", passage)
+        self.assertRegex(passage, r"missing|empty|no retry data")
+
     def test_sparse_alarm_documentation_allows_an_empty_intermediate_period(self):
         props = self.resources["PublishDeliveryRetryAlarm"]["Properties"]
         retry_counts_by_period = [1, 0, 1]
@@ -317,28 +324,91 @@ class PublishPathTemplateTest(unittest.TestCase):
         self.assertEqual(len(breaching_periods), props["EvaluationPeriods"])
 
         documents = {
-            "template alarm description": props["AlarmDescription"],
-            "changelog": (REPO / "CHANGELOG.md").read_text(),
-            "decision record": (REPO / "docs/decisions/tune-publish-path.md").read_text(),
+            "template alarm description": (
+                props["AlarmDescription"],
+                "at least one publish delivery retry",
+            ),
+            "changelog": (
+                (REPO / "CHANGELOG.md").read_text(),
+                "alarm requires retries in two evaluated periods",
+            ),
+            "decision record": (
+                (REPO / "docs/decisions/tune-publish-path.md").read_text(),
+                "evaluated five-minute periods",
+            ),
             "OpenSpec design": (
-                REPO / "openspec/changes/tune-publish-path/design.md"
-            ).read_text(),
+                (REPO / "openspec/changes/tune-publish-path/design.md").read_text(),
+                "`publishdeliveryretryalarm`",
+            ),
             "OpenSpec event-publishing spec": (
-                REPO
-                / "openspec/changes/tune-publish-path/specs/event-publishing/spec.md"
-            ).read_text(),
+                (
+                    REPO
+                    / "openspec/changes/tune-publish-path/specs/event-publishing/spec.md"
+                ).read_text(),
+                "- **when** delivery reports at least one publish message for retry",
+            ),
         }
-        for name, text in documents.items():
+        for name, (text, anchor) in documents.items():
             with self.subTest(document=name):
-                self.assertNotIn("consecutive", text.lower())
-                self.assertRegex(text.lower(), r"missing|empty")
+                self.assert_sparse_alarm_wording(text, anchor)
+
+    def test_sparse_alarm_wording_ignores_unrelated_consecutive_wording(self):
+        document = (
+            "Another component recovered after consecutive connection failures.\n\n"
+            "The retry alarm requires retries in two evaluated periods; missing "
+            "periods may be skipped."
+        )
+        self.assert_sparse_alarm_wording(
+            document, "the retry alarm requires retries"
+        )
+
+    def test_sparse_alarm_wording_requires_an_explanation_in_the_alarm_passage(self):
+        document = (
+            "An unrelated alarm treats missing data as breaching.\n\n"
+            "The retry alarm requires retries in two evaluated periods."
+        )
+        with self.assertRaises(AssertionError):
+            self.assert_sparse_alarm_wording(
+                document, "the retry alarm requires retries"
+            )
+
+    def test_sparse_alarm_wording_ignores_missing_wording_in_a_later_bullet(self):
+        document = (
+            "The retry alarm requires retries in two evaluated periods.\n"
+            "- Another alarm treats missing data as breaching."
+        )
+        with self.assertRaises(AssertionError):
+            self.assert_sparse_alarm_wording(
+                document, "the retry alarm requires retries"
+            )
 
     def test_changelog_notes_entitlement_enforcement_capacity(self):
         changelog = (REPO / "CHANGELOG.md").read_text().lower()
         self.assertIn("entitlement stream consumer", changelog)
         self.assertIn("revocation worker", changelog)
         self.assertIn("coverage sweep", changelog)
-        self.assertIn("one execution", changelog)
+        sentences = changelog.split(".")
+        self.assertTrue(
+            any(
+                "entitlement stream consumer" in sentence
+                and "coverage sweep" in sentence
+                and "each" in sentence
+                and "one execution" in sentence
+                for sentence in sentences
+            ),
+            "stream consumer and coverage sweep must each reserve one execution",
+        )
+        self.assertTrue(
+            any(
+                "revocation worker" in sentence
+                and (
+                    "two executions" in sentence
+                    or "two reserved executions" in sentence
+                )
+                for sentence in sentences
+            ),
+            "revocation worker must reserve two executions",
+        )
 
     def test_publish_queue_age_alarm(self):
         props = self.resources["PublishQueueAgeAlarm"]["Properties"]
