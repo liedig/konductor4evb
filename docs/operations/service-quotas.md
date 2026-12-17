@@ -269,16 +269,19 @@ The publish path's remaining limits, in the order traffic meets them:
 | Publish throttle per stage | `publish_throttle_rate_limit` / `publish_throttle_burst_limit` | 1,000 rps / 500 burst | Aggregate across every stage is capped by validation; raise only with account quota headroom |
 | Account API Gateway throttle | `apigateway` / `L-8A5B8E43` | 10,000 rps / 5,000 burst per Region | Shared by every API in the account; the budget check above guards it |
 | Control-plane Lambda isolation | `control_plane_reserved_concurrency` | 10 per management function, 150 total | Reserves every non-publish API handler plus the management OAuth authorizer; `POST /publish` uses a separate uncapped authorizer |
-| Entitlement enforcement Lambda isolation | Fixed template reservations | 1 per function, 3 total | Protects `EntitlementStreamConsumerFunction`, `EntitlementRevocationWorkerFunction`, and `EntitlementCoverageSweepFunction` so stream consumption, rule disablement, and coverage reconciliation retain capacity during publish saturation |
+| Entitlement enforcement Lambda isolation | Fixed template reservations | 1 stream, 2 worker, 1 sweep; 4 total | Protects `EntitlementStreamConsumerFunction`, `EntitlementRevocationWorkerFunction`, and `EntitlementCoverageSweepFunction`; the worker's SQS `MaximumConcurrency` matches its reservation |
 | Admission Lambda concurrency | `publish_admission_concurrency_cap` | 0 (uncapped) | Uncapped admission draws from the account pool; each cold instance fetches its schemas from the registry, so size a cap against the Schemas API rate if a sharp scale-out risks fail-closed `503`s |
 | Delivery concurrency | `publish_delivery_max_concurrency` | 50 (range 2–1000) | Sets both SQS `MaximumConcurrency` and Lambda `ReservedConcurrentExecutions`; size against the Region's `PutEvents` quota |
 | EventBridge `PutEvents` | `events` / `L-9B653E91` | per Region (see [Data-plane throughput](#data-plane-throughput-traffic-not-counts)) | When admission outruns this quota, admitted events queue and drain at the EventBridge rate (`202` still means owned); the `konductor-publish-queue-age-alarm` (oldest message over 300 s) signals a sustained deficit |
 
-The default reserved-concurrency budget is **15 × 10 + 50 + 3 × 1 = 203**:
-150 control-plane executions, 50 delivery executions, and three entitlement
-enforcement executions. The minimum Regional quota is **203 + 100 = 303**,
-which retains Lambda's required 100 unreserved executions. Upgrade planning
-must account for the three additional enforcement reservations.
+The default reserved-concurrency budget is **15 × 10 + 50 + 1 + 2 + 1 = 204**:
+150 control-plane executions, 50 delivery executions, one stream consumer, two
+revocation workers, and one coverage sweep. The minimum Regional quota is
+**204 + 100 = 304**, which retains Lambda's required 100 unreserved executions.
+Upgrade planning must account for the four additional enforcement reservations.
+Two revocation workers let a second producer's batch start while another
+producer's batch remains in flight. This improves independent-producer progress
+but does not guarantee strict per-producer fairness.
 
 Three alarms watch the queue and the delivery path:
 `konductor-publish-dlq-depth-alarm` (any message in the publish DLQ),
@@ -336,9 +339,9 @@ reservation, verifies its removal, and deploys the tuned version. It then
 prints admission, delivery, and management OAuth authorizer reservations.
 With default settings these are `None`, `50`, and `10`. Confirm all other
 expected control-plane reservations and verify that
-`EntitlementStreamConsumerFunction`, `EntitlementRevocationWorkerFunction`,
-and `EntitlementCoverageSweepFunction` each report `1`. Confirm the account's
-remaining unreserved capacity.
+`EntitlementStreamConsumerFunction` and `EntitlementCoverageSweepFunction`
+each report `1`, while `EntitlementRevocationWorkerFunction` reports `2`.
+Confirm the account's remaining unreserved capacity.
 
 If deployment fails, inspect `aws cloudformation describe-stack-events
 --stack-name konductor-core` before retrying. Admission may remain uncapped

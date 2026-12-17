@@ -31,13 +31,20 @@ Every non-publish control-plane API Lambda and the management OAuth authorizer S
 
 ### Requirement: Entitlement enforcement Lambda isolation
 
-The entitlement stream consumer, revocation worker, and coverage sweep SHALL each reserve one concurrent execution. Default reservations SHALL total 203, requiring a Regional quota of at least 303 to retain 100 unreserved executions.
+The entitlement stream consumer and coverage sweep SHALL each reserve one concurrent execution. The revocation worker SHALL reserve two concurrent executions, and its revocation queue event-source mapping SHALL set `MaximumConcurrency` to two. Default reservations SHALL total 204, requiring a Regional quota of at least 304 to retain 100 unreserved executions. Two concurrent revocation batches SHALL improve independent-producer progress without guaranteeing strict per-producer fairness.
 
 #### Scenario: Entitlement enforcement continues during publish saturation
 
 - **WHEN** publish admission and publish authentication consume available unreserved concurrency
-- **THEN** the entitlement stream consumer, revocation worker, and coverage sweep SHALL each retain one reserved execution
-- **AND THEN** the default reservation budget SHALL be 203 with a minimum Regional quota of 303
+- **THEN** the entitlement stream consumer and coverage sweep SHALL each retain one reserved execution
+- **AND THEN** the revocation worker SHALL retain two reserved executions with a matching SQS mapping maximum
+- **AND THEN** the default reservation budget SHALL be 204 with a minimum Regional quota of 304
+
+#### Scenario: Independent producer revocation progresses concurrently
+
+- **WHEN** one producer-scoped revocation batch remains in flight and another producer's batch is queued
+- **THEN** the configured worker and mapping concurrency SHALL allow the second batch to start before the first completes
+- **AND THEN** this capacity SHALL NOT be represented as strict per-producer fairness
 
 ### Requirement: Admission concurrency is uncapped by default
 

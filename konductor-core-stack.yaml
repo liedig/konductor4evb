@@ -3477,7 +3477,7 @@ Resources:
       FunctionName: !Sub "konductor-entitlement-revocation-worker"
       CodeUri: ./control-plane/functions/entitlement-revocation-worker
       Handler: bootstrap
-      ReservedConcurrentExecutions: 1
+      ReservedConcurrentExecutions: 2
       Timeout: 120
       Environment:
         Variables:
@@ -3516,6 +3516,8 @@ Resources:
           Properties:
             Queue: !GetAtt EntitlementRevocationQueue.Arn
             BatchSize: 10
+            ScalingConfig:
+              MaximumConcurrency: 2
             FunctionResponseTypes:
               - ReportBatchItemFailures
 

@@ -55,13 +55,14 @@ Five levers. Publish limits are operator-tunable through the
    retry-provisioning. Disable starts no workflow and invokes no other
    Lambda, so its complete call path is OAuth authorizer → domain-state handler.
    IAM callers have no disable route. The default 15 × 10 control-plane
-   reservations total 150. Delivery adds 50. The entitlement stream consumer,
-   revocation worker, and coverage sweep each reserve one execution so
-   entitlement stream consumption, rule disablement, and coverage
-   reconciliation retain capacity during publish saturation. All default
-   reservations therefore total 203, and the minimum Regional account quota is
-   303, retaining 100 unreserved executions after every reservation in that
-   account/Region.
+   reservations total 150. Delivery adds 50. The entitlement stream consumer
+   and coverage sweep each reserve one execution. The revocation worker reserves
+   two executions, matched by its SQS mapping's `MaximumConcurrency` of two,
+   so a second producer's batch can start while another producer's batch remains
+   in flight. This improves independent-producer progress but does not guarantee
+   strict per-producer fairness. All default reservations therefore total 204,
+   and the minimum Regional account quota is 304, retaining 100 unreserved
+   executions after every reservation in that account/Region.
    Reserving only the HTTP handler would leave OAuth authentication
    unprotected, while reserving admission would recreate the self-imposed
    publish cap this decision rejects.
