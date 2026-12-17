@@ -277,9 +277,12 @@ Three alarms watch the queue and the delivery path:
 `konductor-publish-dlq-depth-alarm` (any message in the publish DLQ),
 `konductor-publish-queue-age-alarm` (the oldest queued message over 300 s),
 and `konductor-publish-delivery-retry-alarm`. The retry alarm fires when
-at least one retry occurs in each of two consecutive five-minute evaluation periods.
-It is not evidence of continuous failure throughout ten minutes; a
-single retry in each period is sufficient, with possible causes including
+at least one retry occurs in each of two evaluated five-minute periods.
+CloudWatch treats missing data as missing: two evaluated periods containing
+retries are sufficient, missing periods may be skipped, and those periods
+need not be adjacent. It is not evidence of continuous failure throughout
+ten minutes; a single retry in each evaluated period is sufficient, with
+possible causes including
 EventBridge throttling, an inactive domain, or poison messages. SQS stops
 counting repeatedly received, undeleted messages in
 `ApproximateAgeOfOldestMessage` after three receives, so a small batch stuck
@@ -301,91 +304,56 @@ least 100 unreserved executions. Run them in a controlled deployment window;
 while a reservation is absent, that function draws from the shared pool and
 loses its isolation.
 
-Set one Region and, when needed, one profile for every command. The AWS CLI
-and `make` then use the same credentials and Region:
+Set the platform profile and Region once. The rollout helper exports both to
+validation, discovery, release, verification, and deployment. Omit
+`PLATFORM_PROFILE` only when using ambient credentials.
 
 ```bash
 export AWS_REGION=ap-southeast-2
-export AWS_PROFILE=YOUR_PLATFORM_PROFILE  # omit when using ambient credentials
-
-physical_id() {
-  aws cloudformation describe-stack-resources \
-    --stack-name konductor-core --logical-resource-id "$1" \
-    --query 'StackResourceDetail.PhysicalResourceId' --output text
-}
+export PLATFORM_PROFILE=YOUR_PLATFORM_PROFILE
 ```
+
+The helper reads function IDs from `StackResources[0].PhysicalResourceId` and
+reservations with `lambda get-function-concurrency`. A failed or empty lookup,
+a failed deletion, or a remaining reservation stops the procedure before
+deployment.
 
 ### Upgrade: release admission before allocating the tuned version
 
-1. Discover admission through the stack and verify its old reservation:
+```bash
+make reservation-rollout MODE=upgrade
+```
 
-   ```bash
-   ADMISSION_FUNCTION=$(physical_id PublishEventsAdmissionFunction)
-   aws lambda get-function-configuration \
-     --function-name "$ADMISSION_FUNCTION" \
-     --query 'ReservedConcurrentExecutions' --output text
-   ```
-
-   The previous version normally prints `100`. If it prints `None`, the old
-   reservation is already released; continue without deleting it.
-
-2. Validate the tuned configuration, then release the old reservation and
-   verify its removal **before** building or deploying the tuned version:
-
-   ```bash
-   make validate-config
-   if [ "$(aws lambda get-function-configuration \
-       --function-name "$ADMISSION_FUNCTION" \
-       --query 'ReservedConcurrentExecutions' --output text)" != "None" ]; then
-     aws lambda delete-function-concurrency --function-name "$ADMISSION_FUNCTION"
-   fi
-   aws lambda get-function-configuration \
-     --function-name "$ADMISSION_FUNCTION" \
-     --query 'ReservedConcurrentExecutions' --output text
-   ```
-
-   The final command must print `None`. Do not proceed if deletion or
-   verification fails.
-
-3. Deploy and verify the resulting allocations:
-
-   ```bash
-   make deploy-core
-   for LOGICAL_ID in PublishEventsAdmissionFunction PublishEventsFunction OAuthAuthorizerFunction; do
-     FUNCTION_NAME=$(physical_id "$LOGICAL_ID")
-     printf '%s: ' "$LOGICAL_ID"
-     aws lambda get-function-configuration \
-       --function-name "$FUNCTION_NAME" \
-       --query 'ReservedConcurrentExecutions' --output text
-   done
-   ```
-
-   With default settings, admission prints `None`, delivery prints `50`, and
-   the management OAuth authorizer prints `10`. Confirm all other expected
-   control-plane reservations and the account's remaining unreserved capacity.
+The target validates the tuned configuration, releases admission's old
+reservation, verifies its removal, and deploys the tuned version. It then
+prints admission, delivery, and management OAuth authorizer reservations.
+With default settings these are `None`, `50`, and `10`. Confirm all other
+expected control-plane reservations and the account's remaining unreserved
+capacity.
 
 If deployment fails, inspect `aws cloudformation describe-stack-events
 --stack-name konductor-core` before retrying. Admission may remain uncapped
 and some new reservations may be absent; do not assume CloudFormation restored
-the old allocation. Correct the failure and rerun the verification, or follow
-the rollback procedure below after making the configuration compatible.
+the old allocation. Correct the failure and rerun the target, or follow the
+rollback procedure after making the configuration compatible.
 
 ### Rollback: release tuned reservations before deploying the previous version
 
-1. Save the tuned, gitignored configuration before checking out the previous
-   version:
+1. Save the tuned configuration and the rollout helper before checkout, so the
+   previous version does not remove the procedure:
 
    ```bash
    TUNED_CONFIG_BACKUP=$(mktemp)
+   ROLLOUT_HELPER=$(mktemp)
    cp konductor-platform.toml "$TUNED_CONFIG_BACKUP"
+   cp scripts/reservation-rollout.sh "$ROLLOUT_HELPER"
+   chmod +x "$ROLLOUT_HELPER"
    PREVIOUS_VERSION_REF=YOUR_TAG_OR_COMMIT
    git status --short
    git checkout "$PREVIOUS_VERSION_REF"
    ```
 
-   Start from a clean worktree apart from the ignored configuration. A rollback
-   checkout leaves `konductor-platform.toml` in place because Git ignores it;
-   the previous validator rejects the six new publish settings.
+   Start from a clean worktree apart from the ignored configuration.
 
 2. Restore a saved previous-version-compatible `konductor-platform.toml`. If
    none exists, copy `"$TUNED_CONFIG_BACKUP"` back and remove these six
@@ -398,55 +366,24 @@ the rollback procedure below after making the configuration compatible.
    - `publish_delivery_max_concurrency`
    - `domain_liveness_cache_seconds`
 
-   Run `make validate-config` with the previous checkout and compatible file.
-   It must pass before any capacity is released.
-
-3. Discover every current core-stack Lambda and remove its reservation. This
-   releases the new control-plane and delivery reservations, plus admission if
-   an optional cap was configured, before the previous deployment tries to
-   restore admission's old reservation:
+3. Run the saved helper from the previous checkout:
 
    ```bash
-   CORE_FUNCTIONS=$(aws cloudformation list-stack-resources \
-     --stack-name konductor-core \
-     --query "StackResourceSummaries[?ResourceType=='AWS::Lambda::Function' && ResourceStatus!='DELETE_COMPLETE'].PhysicalResourceId" \
-     --output text)
-   for FUNCTION_NAME in $CORE_FUNCTIONS; do
-     RESERVED=$(aws lambda get-function-configuration \
-       --function-name "$FUNCTION_NAME" \
-       --query 'ReservedConcurrentExecutions' --output text)
-     if [ "$RESERVED" != "None" ]; then
-       aws lambda delete-function-concurrency --function-name "$FUNCTION_NAME"
-     fi
-   done
-   for FUNCTION_NAME in $CORE_FUNCTIONS; do
-     printf '%s: ' "$FUNCTION_NAME"
-     aws lambda get-function-configuration \
-       --function-name "$FUNCTION_NAME" \
-       --query 'ReservedConcurrentExecutions' --output text
-   done
+   AWS_PROFILE="$PLATFORM_PROFILE" AWS_DEFAULT_REGION="$AWS_REGION" \
+     "$ROLLOUT_HELPER" rollback
    ```
 
-   Every function must print `None`. Do not deploy if any reservation remains.
+   The helper validates the previous configuration before releasing every
+   current core-stack Lambda reservation. It verifies every release, deploys
+   the previous version, and prints admission's restored reservation (`100`
+   with the previous default). Verify stack status and publish delivery before
+   reopening normal traffic. Messages whose receive count already exceeds the
+   previous `maxReceiveCount` of 3 move to the DLQ on their next receive;
+   recover them by re-publishing because the publish queue accepts messages
+   only from admission.
 
-4. Deploy the previous version and verify admission's restored reservation:
-
-   ```bash
-   make deploy-core
-   ADMISSION_FUNCTION=$(physical_id PublishEventsAdmissionFunction)
-   aws lambda get-function-configuration \
-     --function-name "$ADMISSION_FUNCTION" \
-     --query 'ReservedConcurrentExecutions' --output text
-   ```
-
-   The previous default prints `100`. Verify stack status and publish delivery
-   before reopening normal traffic. Messages whose receive count already
-   exceeds the previous `maxReceiveCount` of 3 move to the DLQ on their next
-   receive; recover them by re-publishing because the publish queue accepts
-   messages only from admission.
-
-If the previous deployment fails, the functions may still be uncapped. Inspect
-the stack events, keep the controlled window in place, and do not manually add
+If deployment fails, the functions may still be uncapped. Inspect the stack
+events, keep the controlled window in place, and do not manually add
 reservations without first checking the Regional account quota. The tuned
 configuration backup remains at `"$TUNED_CONFIG_BACKUP"` for a later upgrade.
 
