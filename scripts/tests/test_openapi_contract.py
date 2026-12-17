@@ -55,6 +55,39 @@ class OpenApiContractTest(unittest.TestCase):
         self.assertEqual(referenced - set(declared), set())
         self.assertIn("PublishOAuthRequestAuthorizer", referenced)
 
+    def test_publish_scheme_omits_gateway_authorizer_configuration(self):
+        operation = self.document["paths"]["/publish"]["post"]
+        scheme = self.document["components"]["securitySchemes"][
+            "PublishOAuthRequestAuthorizer"
+        ]
+
+        self.assertEqual(
+            operation["security"], [{"PublishOAuthRequestAuthorizer": []}]
+        )
+        self.assertEqual(
+            scheme,
+            {
+                "type": "apiKey",
+                "name": "Authorization",
+                "in": "header",
+                "x-amazon-apigateway-authtype": "custom",
+            },
+        )
+
+    def test_postman_publish_request_inherits_collection_oauth(self):
+        guide = (REPO / "docs" / "guides" / "api-clients.md").read_text()
+        postman = guide.split("## Using Postman", 1)[1]
+
+        for instruction in (
+            "POST /publish",
+            "Authorization",
+            "Inherit auth from parent",
+            "API-key placeholder",
+            "collection's Cognito OAuth access token",
+        ):
+            with self.subTest(instruction=instruction):
+                self.assertIn(instruction, postman)
+
     def test_sam_transform_preserves_publish_and_management_authorizer_separation(self):
         auth = self.template["Resources"]["KonductorOAuthApi"]["Properties"]["Auth"]
         self.assertEqual(auth["DefaultAuthorizer"], "OAuthRequestAuthorizer")

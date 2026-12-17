@@ -2004,8 +2004,6 @@ components:
       name: Authorization
       in: header
       x-amazon-apigateway-authtype: custom
-      x-amazon-apigateway-authorizer:
-        type: request
   schemas:
     BindingPrincipal:
       description: A principal that can hold a role binding. The `type` discriminator selects the shape.
