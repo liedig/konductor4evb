@@ -137,6 +137,12 @@ When EventBridge throttles delivery, the consumer SHALL retry the throttled entr
 - **THEN** delivery SHALL stop preparing new records
 - **AND THEN** already-prepared entries SHALL retain a send round while unprepared records are reported for retry
 
+#### Scenario: Preparation reserves slow zero-window dispatch reads
+
+- **WHEN** a full zero-window batch has successful strongly consistent dispatch reads that take 3.2 seconds
+- **THEN** preparation SHALL retain a four-second dispatch allowance in addition to the two-second response reserve
+- **AND THEN** already-prepared entries SHALL complete their dispatch checks and reach EventBridge
+
 #### Scenario: Other failures keep standard retry timing
 
 - **WHEN** an entry fails for a reason other than throttling, or a message fails before `PutEvents`

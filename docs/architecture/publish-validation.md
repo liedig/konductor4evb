@@ -258,19 +258,22 @@ about the payload, not about the registry's current state.
   chunk's domains immediately before its `PutEvents` request is dispatched,
   because preparing the rest of the batch, checking another domain, or a
   throttle backoff can outlast a confirmation. The re-check and the send
-  share the round's time bound, and with a zero window the first round skips
-  it because preparation has just read the store. Admission likewise re-reads a confirmation that
-  expired during metadata and schema resolution before it enqueues.
+  share the round's time bound. With a zero window, every dispatch,
+  including the first, re-reads the store. Admission likewise re-reads a
+  confirmation that expired during metadata and schema resolution before it
+  enqueues.
 - **Envelope structural validation.** Before `PutEvents`, the constructed
   envelope is checked (positive version, non-empty identity, serializable,
   within the platform's 256 KiB admission entry limit). An invalid *generated* envelope
   means the platform's own code is broken—it is reported for retry, never
   partially delivered.
-- **Preparation time floor.** Each record's parse, liveness read, and
-  envelope build runs only while the response reserve shared with delivery
-  plus a one-second send allowance remains (three seconds in total). A
-  record that misses the floor is reported for retry unprepared, so slow
-  store reads cannot starve the send rounds of the entries already prepared.
+- **Preparation time floor.** The first record gets an initial-send window
+  above the response reserve. Subsequent parse, liveness-read, and
+  envelope-build work runs only while that reserve plus a four-second
+  dispatch allowance remains (six seconds in total), and never with a
+  sub-second preparation budget. A record that misses the floor is reported
+  for retry unprepared, so slow store reads cannot starve the dispatch
+  checks and sends of the entries already prepared.
 - **Batched `PutEvents` with per-entry outcomes.** Delivery groups each batch
   by target bus into shared `PutEvents` requests—at most 10 entries and less
   than 1 MiB in total, with admission's separate 256 KiB cap retained per

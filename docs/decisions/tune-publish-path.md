@@ -109,12 +109,13 @@ Five levers, all operator-tunable through the
 5. **Throttle recovery.** Throttled entries are retried inside the
    invocation with full-jitter backoff (100 ms base, 1 s cap, up to 3
    retries, skipped when under 5 seconds remain before the deadline).
-   Preparation runs under the same governance: a record's parse, liveness
-   read, and envelope build starts only while the response margin delivery
-   shares plus a 1-second send allowance remains (3 seconds in total); a
-   record that misses
-   the floor is reported for retry unprepared so slow store reads cannot
-   starve the send rounds of the entries already prepared. Every
+   Preparation runs under the same governance: after the first record gets
+   an initial-send window above the response margin, subsequent parse,
+   liveness-read, and envelope-build work starts only while the response
+   margin plus a 4-second dispatch allowance remains (6 seconds in total).
+   A record that misses the floor, or has less than one second available for
+   preparation, is reported for retry unprepared so slow store reads cannot
+   starve the dispatch checks and sends of entries already prepared. Every
    send round, retries included, is bounded by the remaining time minus a
    2-second response margin; a round that runs out reports only unresolved
    messages for retry, while preserving every completed chunk's accepted and
