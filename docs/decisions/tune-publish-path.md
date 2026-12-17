@@ -129,13 +129,31 @@ Latency observability comes with the change: the `PublishDelivered` log gains
 `PutEvents` task, so a slow request cannot inflate a fast one's latency —
 surfaced as the `PublishQueueWait` and `PublishEnqueueToDelivery` metrics,
 and new alarms fire on publish DLQ depth, on the oldest queued message
-exceeding 300 seconds, and on delivery reporting messages for retry
-continuously for ten minutes (the `PublishDeliveryRetry` metric, one data
-point per message reported for retry — batch-level diagnostics carry no
-message_id and stay out of the count; SQS stops
-counting repeatedly received messages in the age metric after three
-receives, so the retry alarm covers the window between the age alarm's
-blind spot and the DLQ).
+exceeding 300 seconds, and on at least one delivery retry in each of two consecutive five-minute evaluation periods
+(the `PublishDeliveryRetry`
+metric, one data point per message reported for retry). The retry alarm is not
+evidence of continuous failure throughout ten minutes. Batch-level diagnostics
+carry no message_id and stay out of the count; SQS stops counting repeatedly
+received messages in the age metric after three receives, so the retry alarm
+covers the window between the age alarm's blind spot and the DLQ.
+
+## Operational constraints
+
+AWS's 2,500-rps / 1,250-burst account-level API Gateway defaults in 13 Regions
+cannot satisfy even the minimum supported validation requirement of 4,002 rps
+(two stages at 1 rps plus 4,000 headroom). Lowering only the publish rate does
+not make those defaults fit; request an applied quota that meets the configured
+requirement. The default remains 10,000 rps elsewhere. See
+[the publish throttle budget](../operations/service-quotas.md#the-publish-throttle-budget).
+
+Accounts without temporary Lambda reservation headroom must release admission's
+old reservation before upgrading and release the tuned control-plane and
+delivery reservations before rolling back. A rollback checkout preserves the
+ignored `konductor-platform.toml`, so save the tuned file and restore a
+previous-version-compatible file, or remove the six new publish settings,
+before running the previous validator. The executable commands, verification,
+and failure cautions are in
+[Upgrade and rollback without temporary Lambda reservation headroom](../operations/service-quotas.md#upgrade-and-rollback-without-temporary-lambda-reservation-headroom).
 
 ## Trade-offs
 

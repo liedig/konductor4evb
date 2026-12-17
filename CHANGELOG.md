@@ -35,8 +35,16 @@ Older rationale is available through the [decision index](docs/decisions/README.
   six publish stages aggregate to 6,000 rps, and `make validate-config`
   fails unless that aggregate plus 4,000 rps of control-plane headroom fits
   the observed account quota. An unavailable quota lookup remains non-fatal
-  but warns that the 10,000-rps prerequisite is unverified. It checks the six new settings
-  against the template parameters' own bounds. Admission and delivery share an ACTIVE-only domain liveness cache
+  but warns that the 10,000-rps prerequisite is unverified. AWS's 2,500-rps
+  account-level default in 13 Regions cannot fit even the minimum 4,002-rps
+  configured requirement by lowering publish rate alone; request enough applied
+  quota. Accounts without temporary Lambda reservation headroom must release
+  admission before upgrading and release tuned reservations before rollback;
+  rollback also requires a previous-version-compatible configuration because
+  the ignored file survives checkout. See the
+  [upgrade and rollback procedure](docs/operations/service-quotas.md#upgrade-and-rollback-without-temporary-lambda-reservation-headroom).
+  It checks the six new settings against the template parameters' own bounds.
+  Admission and delivery share an ACTIVE-only domain liveness cache
   (`domain_liveness_cache_seconds`, default 300) backed by strongly
   consistent domain reads, so disabling a domain now stops publishing within
   that window instead of on the next request, and admission pre-warms its
@@ -66,7 +74,9 @@ Older rationale is available through the [decision index](docs/decisions/README.
   (enqueue to the request's own EventBridge acceptance time).
   `konductor-publish-dlq-depth-alarm` / `konductor-publish-queue-age-alarm`
   / `konductor-publish-delivery-retry-alarm` alarms cover the queue and the
-  extended retry window. See the
+  extended retry window. The retry alarm requires at least one retry in each of
+  two consecutive five-minute evaluation periods; it does not show continuous failure throughout ten minutes.
+  See the
   [decision record](docs/decisions/tune-publish-path.md) and
   [service quotas](docs/operations/service-quotas.md).
 - Add `konductor-sdk`, a pre-alpha Python SDK (Python 3.11+) for the
