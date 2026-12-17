@@ -1713,6 +1713,252 @@ mod tests {
             "a liveness read seeds the cache, so it must not trail a disable"
         );
     }
+    #[tokio::test]
+    async fn remediation_zero_window_disable_after_preparation_prevents_first_dispatch() {
+        set_env();
+        let domain = mock!(aws_sdk_dynamodb::Client::get_item)
+            .sequence()
+            .output(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
+                    .item("status", s("ACTIVE"))
+                    .build()
+            })
+            .output(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
+                    .item("status", s("INACTIVE"))
+                    .build()
+            })
+            .build();
+        let put = mock!(aws_sdk_eventbridge::Client::put_events)
+            .then_output(|| put_events_success_output(1));
+        let clients = clients_with_sqs(
+            vec![domain.clone()],
+            vec![put.clone()],
+            vec![],
+        );
+
+        let response = handle(
+            &clients,
+            &validators(),
+            &no_liveness_cache(),
+            &ZeroJitter,
+            sqs_event(vec![legacy_record("msg-1", "key-1", "orders", json!({}))]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(failures(&response), ["msg-1"]);
+        assert_eq!(put.num_calls(), 0);
+        assert_eq!(domain.num_calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn remediation_zero_window_disable_blocks_every_later_dispatch() {
+        set_env();
+        let domain = mock!(aws_sdk_dynamodb::Client::get_item)
+            .sequence()
+            .output(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
+                    .item("status", s("ACTIVE"))
+                    .build()
+            })
+            .output(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
+                    .item("status", s("INACTIVE"))
+                    .build()
+            })
+            .build();
+        let put = mock!(aws_sdk_eventbridge::Client::put_events)
+            .then_output(|| throttled_entry_output(1));
+        let clients = clients_with_sqs(
+            vec![domain.clone()],
+            vec![put.clone()],
+            vec![],
+        );
+
+        let outcomes = send::deliver(
+            &clients,
+            &no_liveness_cache(),
+            &ZeroJitter,
+            vec![prepared_entry_for(
+                "msg-t",
+                "acme-prod-orders-event-bus",
+                1_785_407_400_100,
+                "orders",
+            )],
+            &|| Duration::from_secs(30),
+        )
+        .await;
+
+        assert_eq!(put.num_calls(), 1, "the disabled domain is not resent");
+        assert_eq!(domain.num_calls(), 2, "both dispatches re-read at zero");
+        assert!(matches!(
+            outcomes.as_slice(),
+            [send::DeliveryOutcome::Failed { message_id, error }]
+                if message_id == "msg-t" && error.contains("not ACTIVE")
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remediation_inflight_preparation_timeout_preserves_prepared_send() {
+        set_env();
+        let domain = mock!(aws_sdk_dynamodb::Client::get_item)
+            .sequence()
+            .output(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
+                    .item("status", s("ACTIVE"))
+                    .build()
+            })
+            .output(|| {
+                std::thread::sleep(Duration::from_millis(1_200));
+                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
+                    .item("status", s("ACTIVE"))
+                    .build()
+            })
+            .output(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
+                    .item("status", s("ACTIVE"))
+                    .build()
+            })
+            .build();
+        let put = mock!(aws_sdk_eventbridge::Client::put_events)
+            .then_output(|| put_events_success_output(3));
+        let clients = clients_with_sqs(
+            vec![domain.clone()],
+            vec![put.clone()],
+            vec![],
+        );
+        let records = vec![
+            legacy_record("msg-1", "key-1", "orders", json!({})),
+            legacy_record("msg-2", "key-2", "orders", json!({})),
+            legacy_record("msg-3", "key-3", "orders", json!({})),
+        ];
+
+        let response = handle(
+            &clients,
+            &validators(),
+            &no_liveness_cache(),
+            &ZeroJitter,
+            sqs_event_with_deadline(records, deadline_in_4s()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(failures(&response), ["msg-2", "msg-3"]);
+        assert_eq!(put.num_calls(), 1, "the prepared entry retains its send round");
+        assert_eq!(domain.num_calls(), 2, "preparation stops after the in-flight timeout");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remediation_stalled_first_bus_lookup_does_not_block_healthy_bus() {
+        set_env();
+        let slow_domain = mock!(aws_sdk_dynamodb::Client::get_item)
+            .match_requests(|req| {
+                req.key().and_then(|k| k.get("domainName")) == Some(&s("orders"))
+            })
+            .then_output(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
+                    .item("status", s("ACTIVE"))
+                    .build()
+            });
+        let healthy_domain = mock!(aws_sdk_dynamodb::Client::get_item)
+            .match_requests(|req| {
+                req.key().and_then(|k| k.get("domainName")) == Some(&s("payments"))
+            })
+            .then_output(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
+                    .item("status", s("ACTIVE"))
+                    .build()
+            });
+        let slow_put = mock!(aws_sdk_eventbridge::Client::put_events)
+            .match_requests(|req| req.entries()[0].event_bus_name() == Some("aaa-slow-bus"))
+            .then_output(|| put_events_success_output(1));
+        let healthy_put = mock!(aws_sdk_eventbridge::Client::put_events)
+            .match_requests(|req| req.entries()[0].event_bus_name() == Some("zzz-healthy-bus"))
+            .then_output(|| put_events_success_output(1));
+        let clients = clients_with_sqs(
+            vec![slow_domain, healthy_domain],
+            vec![slow_put.clone(), healthy_put.clone()],
+            vec![],
+        );
+
+        let outcomes = send::deliver(
+            &clients,
+            &DomainLivenessCache::new(Duration::from_secs(300)),
+            &ZeroJitter,
+            vec![
+                prepared_entry_for("msg-slow", "aaa-slow-bus", 1_000, "orders"),
+                prepared_entry_for("msg-fast", "zzz-healthy-bus", 1_000, "payments"),
+            ],
+            &|| Duration::from_millis(150),
+        )
+        .await;
+
+        assert_eq!(healthy_put.num_calls(), 1);
+        assert_eq!(slow_put.num_calls(), 0, "the stalled lookup never reaches dispatch");
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            send::DeliveryOutcome::Delivered { sent_timestamp_ms: 1_000, .. }
+        )));
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            send::DeliveryOutcome::Failed { message_id, .. } if message_id == "msg-slow"
+        )));
+    }
+
+    #[tokio::test]
+    async fn remediation_backoff_crossing_retry_cutoff_uses_visibility_recovery() {
+        set_env();
+        let put = mock!(aws_sdk_eventbridge::Client::put_events)
+            .then_output(|| throttled_entry_output(1));
+        let visibility = mock!(aws_sdk_sqs::Client::change_message_visibility_batch)
+            .then_output(|| visibility_output());
+        let clients = clients_with_sqs(
+            vec![any_domain_rule("ACTIVE")],
+            vec![put.clone()],
+            vec![visibility.clone()],
+        );
+        let mut entry = prepared_entry_for(
+            "msg-t",
+            "acme-prod-orders-event-bus",
+            1_785_407_400_100,
+            "orders",
+        );
+        entry.receipt_handle = Some("receipt-t".to_string());
+        let budgets = std::sync::Mutex::new(std::collections::VecDeque::from([
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+            Duration::from_secs(4),
+            Duration::from_secs(4),
+        ]));
+        let remaining = || {
+            budgets
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Duration::from_secs(4))
+        };
+
+        let outcomes = send::deliver(
+            &clients,
+            &no_liveness_cache(),
+            &ZeroJitter,
+            vec![entry],
+            &remaining,
+        )
+        .await;
+
+        assert_eq!(put.num_calls(), 1, "backoff cannot be followed by another send");
+        assert_eq!(visibility.num_calls(), 1, "visibility recovery still has budget");
+        assert_eq!(
+            outcomes,
+            vec![send::DeliveryOutcome::Throttled {
+                message_id: "msg-t".to_string(),
+            }]
+        );
+    }
+
     struct ZeroJitter;
 
     impl JitterSource for ZeroJitter {

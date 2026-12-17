@@ -2607,6 +2607,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remediation_zero_window_disable_after_preparation_prevents_enqueue() {
+        set_env();
+        let authorizer = InMemoryGrantEngine::new(vec![publisher_binding("team-orders", "orders")]);
+        let domain_output = |status: &'static str| {
+            move || {
+                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
+                    .item("domainName", s("orders"))
+                    .item("status", s(status))
+                    .build()
+            }
+        };
+        let domain = mock!(aws_sdk_dynamodb::Client::get_item)
+            .sequence()
+            .output(domain_output("ACTIVE"))
+            .output(domain_output("INACTIVE"))
+            .build();
+        let send = send_message_rule("key-1", "oauth", "3");
+        let clients = clients(
+            RuleMode::MatchAny,
+            std::slice::from_ref(&domain),
+            &[describe_rule(RELAXED_SCHEMA, "3")],
+            std::slice::from_ref(&send),
+        );
+        let mut body = publish_body(json!({"orderId": 123}));
+        body["idempotencyKey"] = json!("key-1");
+
+        let resp = handle(
+            &clients,
+            &authorizer,
+            &cache(),
+            &validators(),
+            &no_liveness_cache(),
+            &metadata(&[&legacy_pointer_rule()]),
+            &FixedUuidSource,
+            event(oauth_event(body)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status(&resp), 404);
+        assert_eq!(send.num_calls(), 0, "the disabled domain is not enqueued");
+        assert_eq!(
+            domain.num_calls(),
+            2,
+            "zero disables reuse, not the immediate pre-enqueue read"
+        );
+    }
+
+    #[tokio::test]
     async fn a_domain_read_that_outlasts_the_window_is_retryable_and_enqueues_nothing() {
         set_env();
         let authorizer = InMemoryGrantEngine::new(vec![publisher_binding("team-orders", "orders")]);
