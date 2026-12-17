@@ -144,7 +144,7 @@
 - [x] 7.3 Repair validator contracts (T3). Add failing `remediation_` tests first for template-derived defaults, renderer-derived stage counts, and custom unverified-quota diagnostics. Remove the unused method-counting path and its exact-count tests while preserving template parsing and supported validation.
 - [x] 7.4 Isolate Lambda capacity (T4). Add failing `remediation_` template tests first for the separate uncapped publish OAuth authorizer, management-route isolation, and delivery reserved concurrency equal to SQS `MaximumConcurrency`. Then update the OAuth contract and core template.
 - [x] 7.5 Correct operational guidance (T5). Document release-before-allocation upgrade and rollback, previous-version-compatible configuration, the actual two-period retry alarm condition, AWS's 2,500-rps Regional exceptions, and the minimum 4,002-rps supported configuration. Synchronize the decision record and changelog.
-- [ ] 7.6 Run the full local gates and independent verification on the merged remediation. Do not invoke the specialized `rust-reviewer`; the user has a separate fix for it.
+- [x] 7.6 Run the full local gates and independent verification on the merged remediation. Do not invoke the specialized `rust-reviewer`; the user has a separate fix for it.
 
 ## Workflow follow-up
 
