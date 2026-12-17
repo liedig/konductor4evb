@@ -310,6 +310,29 @@ class PublishPathTemplateTest(unittest.TestCase):
         self.assertEqual(props["ComparisonOperator"], "GreaterThanOrEqualToThreshold")
         self.assertEqual(props["TreatMissingData"], "notBreaching")
 
+    def test_sparse_alarm_documentation_allows_an_empty_intermediate_period(self):
+        props = self.resources["PublishDeliveryRetryAlarm"]["Properties"]
+        retry_counts_by_period = [1, 0, 1]
+        breaching_periods = [count for count in retry_counts_by_period if count >= 1]
+        self.assertEqual(len(breaching_periods), props["EvaluationPeriods"])
+
+        documents = {
+            "template alarm description": props["AlarmDescription"],
+            "changelog": (REPO / "CHANGELOG.md").read_text(),
+            "decision record": (REPO / "docs/decisions/tune-publish-path.md").read_text(),
+            "OpenSpec design": (
+                REPO / "openspec/changes/tune-publish-path/design.md"
+            ).read_text(),
+            "OpenSpec event-publishing spec": (
+                REPO
+                / "openspec/changes/tune-publish-path/specs/event-publishing/spec.md"
+            ).read_text(),
+        }
+        for name, text in documents.items():
+            with self.subTest(document=name):
+                self.assertNotIn("consecutive", text.lower())
+                self.assertRegex(text.lower(), r"missing|empty")
+
     def test_publish_queue_age_alarm(self):
         props = self.resources["PublishQueueAgeAlarm"]["Properties"]
         self.assertEqual(props["Namespace"], "AWS/SQS")

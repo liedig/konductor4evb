@@ -140,10 +140,11 @@ Latency observability comes with the change: the `PublishDelivered` log gains
 `PutEvents` task, so a slow request cannot inflate a fast one's latency —
 surfaced as the `PublishQueueWait` and `PublishEnqueueToDelivery` metrics,
 and new alarms fire on publish DLQ depth, on the oldest queued message
-exceeding 300 seconds, and on at least one delivery retry in each of two consecutive five-minute evaluation periods
-(the `PublishDeliveryRetry`
-metric, one data point per message reported for retry). The retry alarm is not
-evidence of continuous failure throughout ten minutes. Batch-level diagnostics
+exceeding 300 seconds, and on at least one delivery retry in each of two
+evaluated five-minute periods (the `PublishDeliveryRetry` metric, one data
+point per message reported for retry). Missing periods may be skipped, so the
+evaluated periods need not be adjacent. The retry alarm is not evidence of
+continuous failure throughout the evaluated periods. Batch-level diagnostics
 carry no message_id and stay out of the count; SQS stops counting repeatedly
 received messages in the age metric after three receives, so the retry alarm
 covers the window between the age alarm's blind spot and the DLQ.
