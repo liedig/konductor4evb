@@ -58,6 +58,7 @@ use konductor_common::schema_validation::ValidatorCache;
 
 use parse::ParsedRecord;
 
+#[derive(Clone)]
 pub struct Clients {
     pub ddb: aws_sdk_dynamodb::Client,
     pub eb: aws_sdk_eventbridge::Client,
@@ -102,7 +103,7 @@ fn delivery_latency(
     )
 }
 
-pub async fn handle<C: Clock>(
+pub async fn handle<C: Clock + Clone + 'static>(
     clients: &Clients,
     validators: &ValidatorCache,
     liveness: &DomainLivenessCache<C>,
@@ -155,7 +156,7 @@ async fn prepare_all<C: Clock>(
 ) -> (Vec<PreparedEntry>, Vec<String>) {
     let mut prepared = Vec::with_capacity(records.len());
     let mut failed: Vec<String> = Vec::new();
-    for record in records {
+    for (index, record) in records.iter().enumerate() {
         let Some(mut message_id) = record
             .get("messageId")
             .and_then(|v| v.as_str())
@@ -164,7 +165,8 @@ async fn prepare_all<C: Clock>(
             tracing::error!("skipping SQS record without messageId");
             continue;
         };
-        if remaining() <= PREP_TIME_FLOOR {
+        let preparation_budget = remaining().saturating_sub(PREP_TIME_FLOOR);
+        if preparation_budget.is_zero() {
             report_prep_failure(
                 "invocation time floor reached during preparation",
                 message_id,
@@ -172,12 +174,37 @@ async fn prepare_all<C: Clock>(
             );
             continue;
         }
-        match prepare(clients, validators, liveness, record, &mut message_id).await {
-            Ok(entry) => prepared.push(entry),
-            Err(error) => report_prep_failure(error, message_id, &mut failed),
+        match tokio::time::timeout(
+            preparation_budget,
+            prepare(clients, validators, liveness, record, &mut message_id),
+        )
+        .await
+        {
+            Ok(Ok(entry)) => prepared.push(entry),
+            Ok(Err(error)) => report_prep_failure(error, message_id, &mut failed),
+            Err(_elapsed) => {
+                report_unprepared(&records[index..], &mut failed);
+                break;
+            }
         }
     }
     (prepared, failed)
+}
+
+fn report_unprepared(records: &[Value], failed: &mut Vec<String>) {
+    for record in records {
+        if let Some(message_id) = record
+            .get("messageId")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+        {
+            report_prep_failure(
+                "invocation time floor crossed during in-flight preparation",
+                message_id,
+                failed,
+            );
+        }
+    }
 }
 
 fn report_prep_failure<E: std::fmt::Display>(
@@ -1674,7 +1701,11 @@ mod tests {
             assert!(failures(&response).is_empty());
         }
 
-        assert_eq!(ddb.num_calls(), 2, "a zero window reads on every batch");
+        assert_eq!(
+            ddb.num_calls(),
+            4,
+            "zero windows read during preparation and immediately before each dispatch"
+        );
     }
 
     #[tokio::test]
@@ -1709,8 +1740,8 @@ mod tests {
         assert!(failures(&response).is_empty());
         assert_eq!(
             *consistent_reads.lock().unwrap(),
-            vec![Some(true)],
-            "a liveness read seeds the cache, so it must not trail a disable"
+            vec![Some(true), Some(true)],
+            "preparation and zero-window dispatch both use strongly consistent reads"
         );
     }
     #[tokio::test]
@@ -1731,11 +1762,7 @@ mod tests {
             .build();
         let put = mock!(aws_sdk_eventbridge::Client::put_events)
             .then_output(|| put_events_success_output(1));
-        let clients = clients_with_sqs(
-            vec![domain.clone()],
-            vec![put.clone()],
-            vec![],
-        );
+        let clients = clients_with_sqs(vec![domain.clone()], vec![put.clone()], vec![]);
 
         let response = handle(
             &clients,
@@ -1770,11 +1797,7 @@ mod tests {
             .build();
         let put = mock!(aws_sdk_eventbridge::Client::put_events)
             .then_output(|| throttled_entry_output(1));
-        let clients = clients_with_sqs(
-            vec![domain.clone()],
-            vec![put.clone()],
-            vec![],
-        );
+        let clients = clients_with_sqs(vec![domain.clone()], vec![put.clone()], vec![]);
 
         let outcomes = send::deliver(
             &clients,
@@ -1802,35 +1825,29 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn remediation_inflight_preparation_timeout_preserves_prepared_send() {
         set_env();
-        let domain = mock!(aws_sdk_dynamodb::Client::get_item)
-            .sequence()
-            .output(|| {
-                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
-                    .item("status", s("ACTIVE"))
-                    .build()
-            })
-            .output(|| {
-                std::thread::sleep(Duration::from_millis(1_200));
-                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
-                    .item("status", s("ACTIVE"))
-                    .build()
-            })
-            .output(|| {
-                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
-                    .item("status", s("ACTIVE"))
-                    .build()
-            })
-            .build();
+        let domain = any_domain_rule("ACTIVE");
         let put = mock!(aws_sdk_eventbridge::Client::put_events)
             .then_output(|| put_events_success_output(3));
-        let clients = clients_with_sqs(
-            vec![domain.clone()],
-            vec![put.clone()],
-            vec![],
-        );
+        let clients = Clients {
+            ddb: mock_client!(
+                aws_sdk_dynamodb,
+                RuleMode::MatchAny,
+                &[domain.clone()],
+                |conf| conf.http_client(DelayedHttpClient::delaying(
+                    "payments",
+                    Duration::from_millis(1_200)
+                ))
+            ),
+            eb: mock_client!(
+                aws_sdk_eventbridge,
+                RuleMode::MatchAny,
+                std::slice::from_ref(&put)
+            ),
+            sqs: mock_client!(aws_sdk_sqs, RuleMode::MatchAny, &[]),
+        };
         let records = vec![
             legacy_record("msg-1", "key-1", "orders", json!({})),
-            legacy_record("msg-2", "key-2", "orders", json!({})),
+            legacy_record("msg-2", "key-2", "payments", json!({})),
             legacy_record("msg-3", "key-3", "orders", json!({})),
         ];
 
@@ -1845,19 +1862,25 @@ mod tests {
         .unwrap();
 
         assert_eq!(failures(&response), ["msg-2", "msg-3"]);
-        assert_eq!(put.num_calls(), 1, "the prepared entry retains its send round");
-        assert_eq!(domain.num_calls(), 2, "preparation stops after the in-flight timeout");
+        assert_eq!(
+            put.num_calls(),
+            1,
+            "the prepared entry retains its send round"
+        );
+        assert_eq!(
+            domain.num_calls(),
+            3,
+            "two preparation reads plus the prepared entry's zero-window dispatch read"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn remediation_stalled_first_bus_lookup_does_not_block_healthy_bus() {
         set_env();
         let slow_domain = mock!(aws_sdk_dynamodb::Client::get_item)
-            .match_requests(|req| {
-                req.key().and_then(|k| k.get("domainName")) == Some(&s("orders"))
-            })
+            .match_requests(|req| req.key().and_then(|k| k.get("domainName")) == Some(&s("orders")))
             .then_output(|| {
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_secs(4));
                 aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
                     .item("status", s("ACTIVE"))
                     .build()
@@ -1882,24 +1905,36 @@ mod tests {
             vec![slow_put.clone(), healthy_put.clone()],
             vec![],
         );
+        let liveness = DomainLivenessCache::new(Duration::from_secs(300));
+        liveness
+            .confirm_active("payments", || async { Ok::<_, anyhow::Error>(true) })
+            .await
+            .unwrap();
 
         let outcomes = send::deliver(
             &clients,
-            &DomainLivenessCache::new(Duration::from_secs(300)),
+            &liveness,
             &ZeroJitter,
             vec![
                 prepared_entry_for("msg-slow", "aaa-slow-bus", 1_000, "orders"),
                 prepared_entry_for("msg-fast", "zzz-healthy-bus", 1_000, "payments"),
             ],
-            &|| Duration::from_millis(150),
+            &|| Duration::from_secs(3),
         )
         .await;
 
-        assert_eq!(healthy_put.num_calls(), 1);
-        assert_eq!(slow_put.num_calls(), 0, "the stalled lookup never reaches dispatch");
+        assert_eq!(healthy_put.num_calls(), 1, "outcomes: {outcomes:?}");
+        assert_eq!(
+            slow_put.num_calls(),
+            0,
+            "the stalled lookup never reaches dispatch"
+        );
         assert!(outcomes.iter().any(|outcome| matches!(
             outcome,
-            send::DeliveryOutcome::Delivered { sent_timestamp_ms: 1_000, .. }
+            send::DeliveryOutcome::Delivered {
+                sent_timestamp_ms: 1_000,
+                ..
+            }
         )));
         assert!(outcomes.iter().any(|outcome| matches!(
             outcome,
@@ -1949,8 +1984,16 @@ mod tests {
         )
         .await;
 
-        assert_eq!(put.num_calls(), 1, "backoff cannot be followed by another send");
-        assert_eq!(visibility.num_calls(), 1, "visibility recovery still has budget");
+        assert_eq!(
+            put.num_calls(),
+            1,
+            "backoff cannot be followed by another send"
+        );
+        assert_eq!(
+            visibility.num_calls(),
+            1,
+            "visibility recovery still has budget"
+        );
         assert_eq!(
             outcomes,
             vec![send::DeliveryOutcome::Throttled {
@@ -2249,7 +2292,11 @@ mod tests {
             .match_requests(|req| req.entries()[0].event_bus_name() == Some("acme-prod-swift-bus"))
             .then_output(|| put_events_success_output(1));
         let clients = Clients {
-            ddb: mock_client!(aws_sdk_dynamodb, RuleMode::MatchAny, &[]),
+            ddb: mock_client!(
+                aws_sdk_dynamodb,
+                RuleMode::MatchAny,
+                &[any_domain_rule("ACTIVE")]
+            ),
             eb: mock_client!(
                 aws_sdk_eventbridge,
                 RuleMode::MatchAny,
@@ -2313,7 +2360,11 @@ mod tests {
             .match_requests(|req| req.entries()[0].event_bus_name() == Some("acme-prod-slow-bus"))
             .then_output(|| put_events_success_output(1));
         let clients = Clients {
-            ddb: mock_client!(aws_sdk_dynamodb, RuleMode::MatchAny, &[]),
+            ddb: mock_client!(
+                aws_sdk_dynamodb,
+                RuleMode::MatchAny,
+                &[any_domain_rule("ACTIVE")]
+            ),
             eb: mock_client!(
                 aws_sdk_eventbridge,
                 RuleMode::MatchAny,
@@ -2371,7 +2422,7 @@ mod tests {
     /// concurrent request.
     #[derive(Debug, Clone)]
     struct DelayedHttpClient {
-        inner: aws_sdk_eventbridge::config::SharedHttpClient,
+        inner: aws_smithy_runtime_api::client::http::SharedHttpClient,
         needle: &'static str,
         delay: Duration,
     }
@@ -2570,7 +2621,11 @@ mod tests {
             .then_output(|| throttled_entry_output(1));
         let visibility = mock!(aws_sdk_sqs::Client::change_message_visibility_batch)
             .then_output(|| visibility_output());
-        let clients = clients_with_sqs(vec![], vec![put.clone()], vec![visibility.clone()]);
+        let clients = clients_with_sqs(
+            vec![any_domain_rule("ACTIVE")],
+            vec![put.clone()],
+            vec![visibility.clone()],
+        );
         let mut entry = prepared_entry_for(
             "msg-t",
             "acme-prod-orders-event-bus",

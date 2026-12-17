@@ -6,7 +6,7 @@
 //! re-enabled or newly provisioned domain works on the very next publish.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Window applied when `DOMAIN_LIVENESS_CACHE_SECONDS` is unset or cannot be
@@ -34,6 +34,7 @@ pub trait Clock: Send + Sync {
 }
 
 /// Wall-clock time source used in Lambda.
+#[derive(Clone)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
@@ -47,7 +48,7 @@ impl Clock for SystemClock {
 /// an older one is re-fetched. A window of zero disables reuse entirely, so
 /// every check reads the store.
 pub struct DomainLivenessCache<C: Clock = SystemClock> {
-    confirmed_active_at: Mutex<HashMap<String, Instant>>,
+    confirmed_active_at: Arc<Mutex<HashMap<String, Instant>>>,
     window: Duration,
     clock: C,
 }
@@ -68,7 +69,7 @@ impl<C: Clock> DomainLivenessCache<C> {
     /// Builds a cache with an explicit time source, for tests.
     pub fn with_clock(window: Duration, clock: C) -> Self {
         Self {
-            confirmed_active_at: Mutex::new(HashMap::new()),
+            confirmed_active_at: Arc::new(Mutex::new(HashMap::new())),
             window,
             clock,
         }
@@ -110,13 +111,23 @@ impl<C: Clock> DomainLivenessCache<C> {
         Ok(Liveness::Active)
     }
 
-    /// Whether confirmations are reused at all. With a zero window every
-    /// check already reads the store, so a caller's extra "has my
-    /// confirmation expired?" check before committing has nothing to add.
+    /// Whether this cache's window permits confirmation reuse.
     pub fn reuses_confirmations(&self) -> bool {
         !self.window.is_zero()
     }
+}
 
+impl<C: Clock + Clone> Clone for DomainLivenessCache<C> {
+    fn clone(&self) -> Self {
+        Self {
+            confirmed_active_at: Arc::clone(&self.confirmed_active_at),
+            window: self.window,
+            clock: self.clock.clone(),
+        }
+    }
+}
+
+impl<C: Clock> DomainLivenessCache<C> {
     fn entries(&self) -> MutexGuard<'_, HashMap<String, Instant>> {
         self.confirmed_active_at
             .lock()

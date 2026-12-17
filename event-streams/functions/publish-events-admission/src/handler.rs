@@ -444,17 +444,13 @@ async fn authorize_publish<A: ResourceAuthorizer, C: Clock>(
 }
 
 /// Metadata and schema resolution can outlast the liveness confirmation
-/// taken at authorization; re-reading an expired one before enqueueing keeps
-/// admission inside the disable bound. A fresh confirmation costs no read,
-/// and a zero window has already read the store for this request.
+/// taken at authorization. Reuse only a fresh confirmation; a zero window
+/// forces another read immediately before the enqueue commit.
 async fn reconfirm_before_enqueue<C: Clock>(
     clients: &Clients,
     liveness: &DomainLivenessCache<C>,
     domain: &str,
 ) -> Result<(), Value> {
-    if !liveness.reuses_confirmations() {
-        return Ok(());
-    }
     domain_liveness_rejection(clients, liveness, domain).await
 }
 
@@ -1526,7 +1522,7 @@ mod tests {
         // relaxed v4 (the append raced the publish) — admission proceeds.
         let clients = clients(
             RuleMode::Sequential,
-            &[active_domain_rule()],
+            &[active_domain_rule(), active_domain_rule()],
             &[
                 describe_rule(STRICT_SCHEMA, "3"),
                 describe_rule(RELAXED_SCHEMA, "4"),
@@ -2834,8 +2830,8 @@ mod tests {
 
         assert_eq!(
             domain.num_calls(),
-            2,
-            "a zero window reads on every publish"
+            4,
+            "zero windows read during authorization and immediately before each enqueue"
         );
     }
 
@@ -2879,8 +2875,8 @@ mod tests {
         assert_eq!(status(&resp), 202);
         assert_eq!(
             *consistent_reads.lock().unwrap(),
-            vec![Some(true)],
-            "a liveness read seeds the cache, so it must not trail a disable"
+            vec![Some(true), Some(true)],
+            "authorization and zero-window pre-enqueue reads are both strongly consistent"
         );
     }
 
