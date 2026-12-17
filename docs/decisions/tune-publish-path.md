@@ -27,7 +27,7 @@ events.
 
 ## Decision and rationale
 
-Five levers, all operator-tunable through the
+Five levers. Publish limits are operator-tunable through the
 [platform configuration](../reference/configuration.md):
 
 1. **Dedicated publish throttle.** Every OAuth and IAM environment stage
@@ -55,10 +55,13 @@ Five levers, all operator-tunable through the
    retry-provisioning. Disable starts no workflow and invokes no other
    Lambda, so its complete call path is OAuth authorizer → domain-state handler.
    IAM callers have no disable route. The default 15 × 10 control-plane
-   reservations total
-   150. Delivery adds 50, so all default reservations total 200, and the
-   minimum Regional account quota is 300, retaining 100 unreserved
-   executions after every reservation in that account/Region.
+   reservations total 150. Delivery adds 50. The entitlement stream consumer,
+   revocation worker, and coverage sweep each reserve one execution so
+   entitlement stream consumption, rule disablement, and coverage
+   reconciliation retain capacity during publish saturation. All default
+   reservations therefore total 203, and the minimum Regional account quota is
+   303, retaining 100 unreserved executions after every reservation in that
+   account/Region.
    Reserving only the HTTP handler would leave OAuth authentication
    unprotected, while reserving admission would recreate the self-imposed
    publish cap this decision rejects.
@@ -159,9 +162,9 @@ requirement. The default remains 10,000 rps elsewhere. See
 [the publish throttle budget](../operations/service-quotas.md#the-publish-throttle-budget).
 
 Accounts without temporary Lambda reservation headroom must release admission's
-old reservation before upgrading and release the tuned control-plane and
-delivery reservations before rolling back. A rollback checkout preserves the
-ignored `konductor-platform.toml`, so save the tuned file and restore a
+old reservation before upgrading and release the tuned control-plane, delivery,
+and entitlement-enforcement reservations before rolling back. A rollback
+checkout preserves the ignored `konductor-platform.toml`, so save the tuned file and restore a
 previous-version-compatible file, or remove the six new publish settings,
 before running the previous validator. The executable commands, verification,
 and failure cautions are in

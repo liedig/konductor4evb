@@ -3422,6 +3422,7 @@ Resources:
       FunctionName: !Sub "konductor-entitlement-stream-consumer"
       CodeUri: ./control-plane/functions/entitlement-stream-consumer
       Handler: bootstrap
+      ReservedConcurrentExecutions: 1
       Environment:
         Variables:
           ENTITLEMENTS_TABLE: !Ref AuthorizationEntitlementsTable
@@ -3476,6 +3477,7 @@ Resources:
       FunctionName: !Sub "konductor-entitlement-revocation-worker"
       CodeUri: ./control-plane/functions/entitlement-revocation-worker
       Handler: bootstrap
+      ReservedConcurrentExecutions: 1
       Timeout: 120
       Environment:
         Variables:
@@ -3535,6 +3537,7 @@ Resources:
       FunctionName: !Sub "konductor-entitlement-coverage-sweep"
       CodeUri: ./control-plane/functions/entitlement-coverage-sweep
       Handler: bootstrap
+      ReservedConcurrentExecutions: 1
       Timeout: 300
       Environment:
         Variables:

@@ -92,6 +92,64 @@ def test_remediation_delivery_reservation_matches_single_mapping_maximum():
     assert delivery["ReservedConcurrentExecutions"] == maximum
 
 
+def test_remediation_entitlement_enforcement_functions_reserve_one_execution():
+    resources = load_template()["Resources"]
+    enforcement_ids = {
+        "EntitlementStreamConsumerFunction",
+        "EntitlementRevocationWorkerFunction",
+        "EntitlementCoverageSweepFunction",
+    }
+
+    assert {
+        logical_id: resources[logical_id]["Properties"]["ReservedConcurrentExecutions"]
+        for logical_id in enforcement_ids
+    } == {logical_id: 1 for logical_id in enforcement_ids}
+    assert (
+        "ReservedConcurrentExecutions"
+        not in resources["PublishOAuthAuthorizerFunction"]["Properties"]
+    )
+
+
+def test_remediation_default_lambda_reservation_budget_is_203():
+    template = load_template()
+    resources = template["Resources"]
+    control_plane_default = template["Parameters"]["ControlPlaneReservedConcurrency"][
+        "Default"
+    ]
+    delivery_default = template["Parameters"]["PublishDeliveryMaxConcurrency"]["Default"]
+    enforcement_reservations = [
+        resources[logical_id]["Properties"]["ReservedConcurrentExecutions"]
+        for logical_id in (
+            "EntitlementStreamConsumerFunction",
+            "EntitlementRevocationWorkerFunction",
+            "EntitlementCoverageSweepFunction",
+        )
+    ]
+
+    assert control_plane_default == 10
+    assert delivery_default == 50
+    assert resources["PublishEventsFunction"]["Properties"][
+        "ReservedConcurrentExecutions"
+    ] == {"Ref": "PublishDeliveryMaxConcurrency"}
+    assert 15 * control_plane_default + delivery_default + sum(
+        enforcement_reservations
+    ) == 203
+    assert 203 + 100 == 303
+
+
+def test_remediation_capacity_runbook_covers_entitlement_enforcement():
+    runbook = (REPO / "docs" / "operations" / "service-quotas.md").read_text()
+
+    assert "15 × 10 + 50 + 3 × 1 = 203" in runbook
+    assert "203 + 100 = 303" in runbook
+    for logical_id in (
+        "EntitlementStreamConsumerFunction",
+        "EntitlementRevocationWorkerFunction",
+        "EntitlementCoverageSweepFunction",
+    ):
+        assert logical_id in runbook
+
+
 def test_remediation_retry_alarm_describes_sparse_evaluation():
     alarm = load_template()["Resources"]["PublishDeliveryRetryAlarm"]["Properties"]
 

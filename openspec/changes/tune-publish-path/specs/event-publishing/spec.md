@@ -29,6 +29,16 @@ Every non-publish control-plane API Lambda and the management OAuth authorizer S
 - **AND THEN** every other non-publish API handler SHALL have the same configured reservation
 - **AND THEN** publish authentication SHALL use a separate uncapped authorizer rather than the management authorizer's reservation
 
+### Requirement: Entitlement enforcement Lambda isolation
+
+The entitlement stream consumer, revocation worker, and coverage sweep SHALL each reserve one concurrent execution. Default reservations SHALL total 203, requiring a Regional quota of at least 303 to retain 100 unreserved executions.
+
+#### Scenario: Entitlement enforcement continues during publish saturation
+
+- **WHEN** publish admission and publish authentication consume available unreserved concurrency
+- **THEN** the entitlement stream consumer, revocation worker, and coverage sweep SHALL each retain one reserved execution
+- **AND THEN** the default reservation budget SHALL be 203 with a minimum Regional quota of 303
+
 ### Requirement: Admission concurrency is uncapped by default
 
 Publish admission SHALL NOT reserve or cap Lambda concurrency unless the operator configures an admission concurrency cap. A configured cap SHALL apply as the admission function's reserved concurrency. A request rejected by Lambda throttling SHALL NOT be queued, and the publisher SHALL own the event.
