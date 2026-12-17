@@ -16,9 +16,8 @@ if [ -z "${AWS_PROFILE:-}" ]; then
   unset AWS_PROFILE
 fi
 
-VALIDATE_COMMAND=${VALIDATE_COMMAND:-make validate-config}
-DEPLOY_COMMAND=${DEPLOY_COMMAND:-make deploy-core}
-STACK_NAME=${STACK_NAME:-konductor-core}
+MAKE=${MAKE:-make}
+STACK_NAME=konductor-core
 
 physical_id() {
   local logical_id=$1
@@ -45,12 +44,30 @@ reserved_concurrency() {
     --output text
 }
 
+configured_admission_cap() {
+  python3 - <<'PY'
+import tomllib
+from pathlib import Path
+
+try:
+    config = tomllib.loads(Path("konductor-platform.toml").read_text())
+except FileNotFoundError:
+    print(0)
+else:
+    print(config.get("publish_admission_concurrency_cap", 0))
+PY
+}
+
 release_reservation() {
   local function_name=$1
+  local configured_cap=${2:-0}
   local reserved
   if ! reserved=$(reserved_concurrency "$function_name"); then
     echo "Failed to read reserved concurrency for $function_name" >&2
     return 1
+  fi
+  if [ "$configured_cap" != "0" ] && [ "$reserved" = "$configured_cap" ]; then
+    return 0
   fi
   if [ "$reserved" != "None" ]; then
     if ! aws lambda delete-function-concurrency --function-name "$function_name"; then
@@ -68,11 +85,15 @@ release_reservation() {
   fi
 }
 
-bash -c "$VALIDATE_COMMAND"
+"$MAKE" validate-config
 
 if [ "$MODE" = "upgrade" ]; then
+  if ! ADMISSION_CAP=$(configured_admission_cap); then
+    echo "Failed to read the configured admission concurrency cap" >&2
+    exit 1
+  fi
   ADMISSION_FUNCTION=$(physical_id PublishEventsAdmissionFunction)
-  release_reservation "$ADMISSION_FUNCTION"
+  release_reservation "$ADMISSION_FUNCTION" "$ADMISSION_CAP"
 else
   if ! CORE_FUNCTIONS=$(aws cloudformation list-stack-resources \
     --stack-name "$STACK_NAME" \
@@ -85,13 +106,13 @@ else
     echo "No Lambda functions found in $STACK_NAME" >&2
     exit 1
   fi
-  read -r -a FUNCTIONS <<< "$CORE_FUNCTIONS"
+  read -r -a FUNCTIONS <<< "${CORE_FUNCTIONS//$'\n'/ }"
   for FUNCTION_NAME in "${FUNCTIONS[@]}"; do
     release_reservation "$FUNCTION_NAME"
   done
 fi
 
-bash -c "$DEPLOY_COMMAND"
+"$MAKE" deploy-core
 
 if [ "$MODE" = "upgrade" ]; then
   for LOGICAL_ID in PublishEventsAdmissionFunction PublishEventsFunction OAuthAuthorizerFunction; do
@@ -99,6 +120,16 @@ if [ "$MODE" = "upgrade" ]; then
     if ! RESERVED=$(reserved_concurrency "$FUNCTION_NAME"); then
       echo "Failed to verify $LOGICAL_ID after deployment" >&2
       exit 1
+    fi
+    if [ "$LOGICAL_ID" = "PublishEventsAdmissionFunction" ]; then
+      EXPECTED_RESERVATION=$ADMISSION_CAP
+      if [ "$EXPECTED_RESERVATION" = "0" ]; then
+        EXPECTED_RESERVATION=None
+      fi
+      if [ "$RESERVED" != "$EXPECTED_RESERVATION" ]; then
+        echo "Expected admission reservation $EXPECTED_RESERVATION after deployment, found $RESERVED" >&2
+        exit 1
+      fi
     fi
     printf '%s: %s\n' "$LOGICAL_ID" "$RESERVED"
   done
