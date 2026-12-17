@@ -140,9 +140,11 @@ pub async fn handle<C: Clock + Clone + 'static>(
 }
 
 /// Remaining invocation time below which preparation stops: the response
-/// reserve delivery shares plus a one-second allowance for the send round
-/// the prepared entries join, so slow reads cannot starve every send.
-const PREP_TIME_FLOOR: Duration = Duration::from_secs(send::RESPONSE_TIME_MARGIN.as_secs() + 1);
+/// reserve plus an allowance for the commit-boundary liveness read and send.
+const PREP_TIME_FLOOR: Duration = Duration::from_millis(
+    send::RESPONSE_TIME_MARGIN.as_millis() as u64 + DISPATCH_TIME_ALLOWANCE.as_millis() as u64,
+);
+const DISPATCH_TIME_ALLOWANCE: Duration = Duration::from_millis(1_500);
 
 /// Parses, re-checks, and prepares every record, collecting per-message
 /// failures for SQS retry alongside the entries ready to send. Records that
@@ -1901,7 +1903,7 @@ mod tests {
                     .build()
             });
         let put = mock!(aws_sdk_eventbridge::Client::put_events)
-            .match_requests(|req| req.entries().len() == 6)
+            .match_requests(|req| req.entries().len() == 8)
             .then_output(|| put_events_success_output(10));
         let clients = Clients {
             ddb: mock_client!(
@@ -1942,7 +1944,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(failures(&response), ["msg-7", "msg-8", "msg-9", "msg-10"]);
+        assert_eq!(failures(&response), ["msg-9", "msg-10"]);
         assert_eq!(
             put.num_calls(),
             1,
@@ -1950,8 +1952,8 @@ mod tests {
         );
         assert_eq!(
             domain.num_calls(),
-            7,
-            "six strongly consistent preparation reads and one dispatch read"
+            10,
+            "eight completed preparation reads, one timed-out read, and one dispatch read"
         );
     }
 
