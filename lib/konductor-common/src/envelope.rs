@@ -4,10 +4,28 @@ use serde_json::{json, Value};
 
 use crate::error::{ControlPlaneError, ValidationExceptionField, ValidationExceptionReason};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 thread_local! {
     static DETAIL_SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ENTRY_MEASUREMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Resets envelope accounting instrumentation for a production-path regression test.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub fn reset_envelope_accounting_for_test() {
+    DETAIL_SERIALIZATIONS.with(|count| count.set(0));
+    ENTRY_MEASUREMENTS.with(|count| count.set(0));
+}
+
+/// Returns detail serialization and entry measurement counts for the current thread.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub fn envelope_accounting_for_test() -> (usize, usize) {
+    (
+        DETAIL_SERIALIZATIONS.with(|count| count.get()),
+        ENTRY_MEASUREMENTS.with(|count| count.get()),
+    )
 }
 
 /// Maximum length EventBridge allows for a rule name.
@@ -246,7 +264,7 @@ impl EventEnvelope {
                 "idempotency key must not be empty".to_string(),
             ));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         DETAIL_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
         let detail = serde_json::to_string(&self.detail).map_err(|e| {
             validation_error("detail", format!("envelope is not serializable: {e}"))
@@ -325,7 +343,7 @@ pub fn put_events_entry_bytes(
     event_bus_name: &str,
     detail: &str,
 ) -> usize {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     ENTRY_MEASUREMENTS.with(|count| count.set(count.get() + 1));
     serde_json::to_vec(&put_events_entry_value(
         source,

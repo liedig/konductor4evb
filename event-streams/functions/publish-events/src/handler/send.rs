@@ -237,7 +237,7 @@ async fn keep_entries_with_live_domains<C: Clock>(
     (live, rejected)
 }
 
-fn chunk_by_bus(entries: Vec<PreparedEntry>) -> Vec<Vec<PreparedEntry>> {
+pub(crate) fn chunk_by_bus(entries: Vec<PreparedEntry>) -> Vec<Vec<PreparedEntry>> {
     // Sorted by bus name, so the order in which requests are spawned — and
     // therefore which one is polled first — is deterministic across runs.
     let mut by_bus: std::collections::BTreeMap<String, Vec<(usize, PreparedEntry)>> =

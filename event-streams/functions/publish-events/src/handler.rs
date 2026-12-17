@@ -2567,6 +2567,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remediation_production_preparation_and_grouping_measure_each_entry_once() {
+        set_env();
+        let data = json!({"orderId": 123});
+        let expected = EventEnvelope::new(
+            "acme-orders".to_string(),
+            "OrderNotification".to_string(),
+            "acme-prod-orders-event-bus".to_string(),
+            4,
+            "key-1".to_string(),
+            konductor_common::envelope::published_at_from_sent_timestamp(SENT_MS).unwrap(),
+            data.clone(),
+        )
+        .unwrap();
+        let (expected_detail, expected_size) = expected.validated_detail();
+        let expected_detail = expected_detail.to_string();
+        konductor_common::envelope::reset_envelope_accounting_for_test();
+        let clients = clients(vec![active_domain_rule()], vec![]);
+        let record = legacy_record("msg-accounting", "key-1", "orders", data);
+        let mut message_id = "msg-accounting".to_string();
+
+        let prepared = prepare(
+            &clients,
+            &validators(),
+            &no_liveness_cache(),
+            &record,
+            &mut message_id,
+        )
+        .await
+        .unwrap();
+        let sent_detail = prepared.request_entry.detail().unwrap().to_string();
+        let cached_size = prepared.size_bytes;
+        let chunks = send::chunk_by_bus(vec![prepared]);
+
+        assert_eq!(sent_detail, expected_detail);
+        assert_eq!(cached_size, expected_size);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len(), 1);
+        assert_eq!(
+            konductor_common::envelope::envelope_accounting_for_test(),
+            (1, 1),
+            "real preparation and grouping must serialize and measure once per entry"
+        );
+    }
+
+    #[tokio::test]
     async fn preparation_stops_at_the_time_floor_and_reports_the_rest_for_retry() {
         set_env();
         let clients = clients(vec![active_domain_rule()], vec![]);
