@@ -477,6 +477,16 @@ whether to split the files by role (most separate cleanly; the
 publish-events admission handler needs boundary design), keep the guideline,
 or change the limit, and align AGENTS.md with the reviewer thresholds.
 
+The droid's separate `main.rs` row (warning 25 / critical 50 production
+lines) was recalibrated on 2026-12-17. Three deliberate wiring-only
+entrypoints exceeded 50 production lines: `metadata-bootstrap` (81),
+`system-schema-bootstrap` (80), and `publish-events-admission` (71). None
+contains business logic to move into a handler. The row no longer sets a line
+limit; the reviewer checks the wiring contract instead (tracing
+initialization, client/config construction, dependency wiring,
+`lambda_runtime::run`; no request/response branching, validation, or business
+AWS calls). The handler and shared-library thresholds above remain open.
+
 ## D23
 
 **Uninstall inventory drifts from the deployed core stack.** A full teardown

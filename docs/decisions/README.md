@@ -60,6 +60,7 @@ before treating an older claim as a current requirement.
 
 ## Contributors and the console
 
+- [Rust reviewer rules stay Konductor-specific](rust-reviewer-droid-rules.md)
 - [Initial test foundation](unit-test-foundation.md)
 - [Merged pull requests resolve referenced issues](resolve-issues-on-merge.md)
 - [CI templates and original Gitflow decision](github-ci-templates.md)

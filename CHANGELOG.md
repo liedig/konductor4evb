@@ -51,6 +51,14 @@ Older rationale is available through the [decision index](docs/decisions/README.
   [transition decision](docs/decisions/revocation-transition-protocol.md) and
   [operations runbook](docs/operations/entitlement-revocation.md) for recovery
   procedures and accepted outage windows.
+- Correct the review rules in the `rust-reviewer` droid, which contradicted the
+  specs in places. The fixes cover event sources per capability, failed-event
+  handling for committed versus retryable writes, lints that are not enabled,
+  task token logging, DynamoDB `SET` and attribute-type semantics, and API
+  examples. Added async cancellation, release-overflow, `unsafe`,
+  derived-`Debug`, side-effects, and Step Functions idempotency checks. The
+  `main.rs` size rule is now a wiring contract rather than a line count.
+  See [the decision](docs/decisions/rust-reviewer-droid-rules.md).
 - Declare Konductor for Amazon EventBridge as beta and not production ready in
   the repository README and on the published documentation landing page. Do
   not use it for production workloads. See the
