@@ -444,17 +444,13 @@ async fn authorize_publish<A: ResourceAuthorizer, C: Clock>(
 }
 
 /// Metadata and schema resolution can outlast the liveness confirmation
-/// taken at authorization; re-reading an expired one before enqueueing keeps
-/// admission inside the disable bound. A fresh confirmation costs no read,
-/// and a zero window has already read the store for this request.
+/// taken at authorization. Reuse only a fresh confirmation; a zero window
+/// forces another read immediately before the enqueue commit.
 async fn reconfirm_before_enqueue<C: Clock>(
     clients: &Clients,
     liveness: &DomainLivenessCache<C>,
     domain: &str,
 ) -> Result<(), Value> {
-    if !liveness.reuses_confirmations() {
-        return Ok(());
-    }
     domain_liveness_rejection(clients, liveness, domain).await
 }
 
@@ -1526,7 +1522,7 @@ mod tests {
         // relaxed v4 (the append raced the publish) — admission proceeds.
         let clients = clients(
             RuleMode::Sequential,
-            &[active_domain_rule()],
+            &[active_domain_rule(), active_domain_rule()],
             &[
                 describe_rule(STRICT_SCHEMA, "3"),
                 describe_rule(RELAXED_SCHEMA, "4"),
@@ -2607,6 +2603,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remediation_zero_window_disable_after_preparation_prevents_enqueue() {
+        set_env();
+        let authorizer = InMemoryGrantEngine::new(vec![publisher_binding("team-orders", "orders")]);
+        let domain_output = |status: &'static str| {
+            move || {
+                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
+                    .item("domainName", s("orders"))
+                    .item("status", s(status))
+                    .build()
+            }
+        };
+        let domain = mock!(aws_sdk_dynamodb::Client::get_item)
+            .sequence()
+            .output(domain_output("ACTIVE"))
+            .output(domain_output("INACTIVE"))
+            .build();
+        let send = send_message_rule("key-1", "oauth", "3");
+        let clients = clients(
+            RuleMode::MatchAny,
+            std::slice::from_ref(&domain),
+            &[describe_rule(RELAXED_SCHEMA, "3")],
+            std::slice::from_ref(&send),
+        );
+        let mut body = publish_body(json!({"orderId": 123}));
+        body["idempotencyKey"] = json!("key-1");
+
+        let resp = handle(
+            &clients,
+            &authorizer,
+            &cache(),
+            &validators(),
+            &no_liveness_cache(),
+            &metadata(&[&legacy_pointer_rule()]),
+            &FixedUuidSource,
+            event(oauth_event(body)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status(&resp), 404);
+        assert_eq!(send.num_calls(), 0, "the disabled domain is not enqueued");
+        assert_eq!(
+            domain.num_calls(),
+            2,
+            "zero disables reuse, not the immediate pre-enqueue read"
+        );
+    }
+
+    #[tokio::test]
     async fn a_domain_read_that_outlasts_the_window_is_retryable_and_enqueues_nothing() {
         set_env();
         let authorizer = InMemoryGrantEngine::new(vec![publisher_binding("team-orders", "orders")]);
@@ -2785,8 +2830,8 @@ mod tests {
 
         assert_eq!(
             domain.num_calls(),
-            2,
-            "a zero window reads on every publish"
+            4,
+            "zero windows read during authorization and immediately before each enqueue"
         );
     }
 
@@ -2830,8 +2875,8 @@ mod tests {
         assert_eq!(status(&resp), 202);
         assert_eq!(
             *consistent_reads.lock().unwrap(),
-            vec![Some(true)],
-            "a liveness read seeds the cache, so it must not trail a disable"
+            vec![Some(true), Some(true)],
+            "authorization and zero-window pre-enqueue reads are both strongly consistent"
         );
     }
 

@@ -82,9 +82,8 @@ pub(crate) enum DeliveryOutcome {
 /// entry-count and size limits, and sends every chunk concurrently. Each
 /// chunk re-checks the liveness of its entries' domains immediately before
 /// the request is dispatched, inside the round's time budget. With a zero
-/// liveness window the first round skips the re-check, because preparation
-/// has just read the store for every record.
-pub(crate) async fn deliver<C: Clock>(
+/// liveness window every dispatch re-reads the store, including the first.
+pub(crate) async fn deliver<C: Clock + Clone + 'static>(
     clients: &Clients,
     liveness: &DomainLivenessCache<C>,
     jitter: &dyn JitterSource,
@@ -115,9 +114,8 @@ pub(crate) async fn deliver<C: Clock>(
             );
             return outcomes;
         }
-        let recheck = retries > 0 || liveness.reuses_confirmations();
         let (chunk_outcomes, lost, timed_out) =
-            send_chunks(clients, liveness, pending, recheck, round_budget).await;
+            send_chunks(clients, liveness, pending, round_budget).await;
         for (message_id, error) in lost {
             outcomes.push(DeliveryOutcome::Failed { message_id, error });
         }
@@ -165,6 +163,17 @@ pub(crate) async fn deliver<C: Clock>(
         }
         retries += 1;
         tokio::time::sleep(retry_delay(jitter, retries)).await;
+        if remaining() < RETRY_TIME_MARGIN {
+            shorten_visibility(clients, jitter, &throttled, remaining).await;
+            outcomes.extend(
+                throttled
+                    .into_iter()
+                    .map(|entry| DeliveryOutcome::Throttled {
+                        message_id: entry.message_id,
+                    }),
+            );
+            return outcomes;
+        }
         pending = throttled;
     }
 }
@@ -253,11 +262,10 @@ fn chunk_by_bus(entries: Vec<PreparedEntry>) -> Vec<Vec<PreparedEntry>> {
 /// itself owns the round deadline: completed outcomes stay collected when
 /// another chunk stalls, and only message ids without an observed outcome
 /// are returned as lost.
-async fn send_chunks<C: Clock>(
+async fn send_chunks<C: Clock + Clone + 'static>(
     clients: &Clients,
     liveness: &DomainLivenessCache<C>,
     prepared: Vec<PreparedEntry>,
-    recheck: bool,
     round_budget: Duration,
 ) -> (Vec<ChunkOutcome>, Vec<(String, String)>, bool) {
     let round_ids = prepared
@@ -271,28 +279,20 @@ async fn send_chunks<C: Clock>(
     let mut lost = Vec::new();
     let collect = async {
         for chunk in chunk_by_bus(prepared) {
-            let chunk = if recheck {
-                let (live, rejected) =
-                    keep_entries_with_live_domains(clients, liveness, chunk).await;
-                completed_ids.extend(
-                    rejected
-                        .iter()
-                        .map(|outcome| outcome.entry.message_id.clone()),
-                );
-                outcomes.extend(rejected);
-                live
-            } else {
-                chunk
-            };
-            if chunk.is_empty() {
-                continue;
-            }
-            let eb = clients.eb.clone();
             let ids = chunk
                 .iter()
                 .map(|entry| entry.message_id.clone())
                 .collect::<Vec<_>>();
-            let task = set.spawn(async move { send_chunk(&eb, chunk).await });
+            let clients = clients.clone();
+            let liveness = liveness.clone();
+            let task = set.spawn(async move {
+                let (live, mut outcomes) =
+                    keep_entries_with_live_domains(&clients, &liveness, chunk).await;
+                if !live.is_empty() {
+                    outcomes.extend(send_chunk(&clients.eb, live).await);
+                }
+                outcomes
+            });
             chunk_ids.insert(task.id(), ids);
         }
         while let Some(joined) = set.join_next_with_id().await {
