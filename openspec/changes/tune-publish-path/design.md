@@ -119,7 +119,7 @@ Alarms:
 
 - `PublishDlqDepthAlarm`: `ApproximateNumberOfMessagesVisible` of 1 or more, in the same shape as `SubscriptionsDlqDepthAlarm`.
 - `PublishQueueAgeAlarm`: `ApproximateAgeOfOldestMessage` with the Maximum statistic above 300 s over a 300 s period.
-- `PublishDeliveryRetryAlarm`: the `PublishDeliveryRetry` log metric (each message delivery reports for retry) with the Sum statistic at 1 or more in each of two consecutive 300 s evaluation periods. This is not proof of continuous failure throughout those periods. SQS stops counting repeatedly received, undeleted messages in the age metric after three receives, so this alarm covers the extended retry window between the age alarm's blind spot and the DLQ alarm.
+- `PublishDeliveryRetryAlarm`: the `PublishDeliveryRetry` log metric (each message delivery reports for retry) with the Sum statistic at 1 or more in each of two evaluated 300 s periods. Missing periods may be skipped, so the evaluated periods need not be adjacent. This is not proof of continuous failure throughout those periods. SQS stops counting repeatedly received, undeleted messages in the age metric after three receives, so this alarm covers the extended retry window between the age alarm's blind spot and the DLQ alarm.
 
 The log lines carry domain and environment for Logs Insights correlation, but no data, principal, or token fields. Metric filters remain dimensionless.
 

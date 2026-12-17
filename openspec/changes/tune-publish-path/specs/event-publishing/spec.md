@@ -197,7 +197,7 @@ Admission and delivery SHALL each reuse a confirmation that a domain is `ACTIVE`
 
 ### Requirement: Publish latency observability
 
-The platform SHALL publish metrics for admission latency, queue wait, and queue-to-EventBridge latency. Delivery logs SHALL include domain and environment for Logs Insights without adding metric dimensions. Alarms SHALL cover DLQ depth, queue age, and retries in consecutive evaluation periods. Metrics and logs SHALL NOT carry payload data, principals, or tokens.
+The platform SHALL publish metrics for admission latency, queue wait, and queue-to-EventBridge latency. Delivery logs SHALL include domain and environment for Logs Insights without adding metric dimensions. Alarms SHALL cover DLQ depth, queue age, and retries in two evaluated periods. Missing periods may be skipped, so evaluated periods need not be adjacent. Metrics and logs SHALL NOT carry payload data, principals, or tokens.
 
 #### Scenario: Latency metrics are emitted
 
@@ -219,8 +219,8 @@ The platform SHALL publish metrics for admission latency, queue wait, and queue-
 - **WHEN** the oldest message in the publish queue exceeds the age threshold
 - **THEN** the publish queue age alarm SHALL enter the alarm state
 
-#### Scenario: Consecutive delivery retry periods raise an alarm
+#### Scenario: Sparse delivery retry periods raise an alarm
 
-- **WHEN** delivery reports at least one publish message for retry in each of two consecutive five-minute evaluation periods, while the queue age metric cannot see repeatedly received messages on a standard queue
-- **THEN** the publish delivery retry alarm SHALL enter the alarm state
+- **WHEN** delivery reports at least one publish message for retry in the first and third five-minute periods while the second period has no retry data, and the queue age metric cannot see repeatedly received messages on a standard queue
+- **THEN** the publish delivery retry alarm SHALL enter the alarm state after evaluating the two periods containing retries
 - **AND THEN** the alarm SHALL NOT be described as proof of continuous failure throughout those periods

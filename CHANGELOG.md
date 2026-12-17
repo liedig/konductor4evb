@@ -29,64 +29,20 @@ Older rationale is available through the [decision index](docs/decisions/README.
   count, so reference issue numbers deliberately. See
   [the decision](docs/decisions/resolve-issues-on-merge.md).
 - Tune the publish path end to end (`tune-publish-path`). `POST /publish`
-  gains a dedicated method-level API Gateway throttle on every stage
-  (`publish_throttle_rate_limit` 1,000 rps and `publish_throttle_burst_limit`
-  500 by default; every other route keeps 50 rps / 100 burst). The default
-  six publish stages aggregate to 6,000 rps, and `make validate-config`
-  fails unless that aggregate plus 4,000 rps of control-plane headroom fits
-  the observed account quota. An unavailable quota lookup remains non-fatal
-  but warns that the configured prerequisite is unverified and reports its value
-  (10,000 rps by default). AWS's 2,500-rps
-  account-level default in 13 Regions cannot fit even the minimum 4,002-rps
-  configured requirement by lowering publish rate alone; request enough applied
-  quota. Accounts without temporary Lambda reservation headroom must release
-  admission before upgrading and release tuned reservations before rollback;
-  rollback also requires a previous-version-compatible configuration because
-  the ignored file survives checkout. See the
-  [upgrade and rollback procedure](docs/operations/service-quotas.md#upgrade-and-rollback-without-temporary-lambda-reservation-headroom).
-  It checks the six new settings against the template parameters' own bounds.
-  Admission and delivery share an ACTIVE-only domain liveness cache
-  (`domain_liveness_cache_seconds`, default 300) backed by strongly
-  consistent domain reads, so disabling a domain now stops publishing within
-  that window instead of on the next request, and admission pre-warms its
-  DynamoDB and SQS connections during init. Delivery batches same-bus events
-  into shared `PutEvents` requests with per-entry failure mapping, retries
-  throttled entries inside the invocation (re-checking expired domain
-  liveness before every send, as admission does before enqueueing, and never
-  trusting a domain read slower than the window); a zero window disables reuse,
-  not those
-  commit-boundary checks. Delivery then re-shows them with an exponential
-  visibility
-  backoff, bounds every send round and visibility change by the remaining
-  invocation time so a slow request cannot cost the batch its
-  acknowledgements, and stops preparing records once less than the response
-  margin plus a one-second send floor remains, reporting the rest for retry
-  so prepared entries still send; its event source mapping maximum and Lambda
-  `ReservedConcurrentExecutions` both use `publish_delivery_max_concurrency`
-  (default 50), giving matched Lambda reserved concurrency. Admission's reserved
-  concurrency is now optional (`publish_admission_concurrency_cap`, default
-  0 for uncapped). Every non-publish control-plane API Lambda and the management
-  OAuth
-  authorizer reserves `control_plane_reserved_concurrency` executions
-  (default 10 each, 150 total), protecting domain disable end to end.
-  `POST /publish` uses a separate uncapped OAuth authorizer. Delivery adds 50,
-  making 200 total reservations and a minimum Regional quota of 300 to retain
-  100 unreserved executions. The publish queue's `maxReceiveCount` rises from 3
-  to
-  26, giving fresh messages at least about ten minutes of minimum-backoff
-  recovery during sustained EventBridge throttling before the DLQ. Longer
-  outages can still exhaust the receive budget and require DLQ recovery.
-  New metrics cover each leg of the path:
-  `PublishAdmissionLatency` (admission request time), `PublishQueueWait`
-  (enqueue to delivery invocation start), and `PublishEnqueueToDelivery`
-  (enqueue to the request's own EventBridge acceptance time).
-  `konductor-publish-dlq-depth-alarm` / `konductor-publish-queue-age-alarm`
-  / `konductor-publish-delivery-retry-alarm` alarms cover the queue and the
-  extended retry window. The retry alarm requires at least one retry in each of
-  two consecutive five-minute evaluation periods; it does not show continuous failure throughout ten minutes.
-  See the
-  [decision record](docs/decisions/tune-publish-path.md) and
-  [service quotas](docs/operations/service-quotas.md).
+  gains dedicated configurable throttling and deploy-time quota validation;
+  control-plane and delivery reservations protect critical capacity, while
+  admission remains uncapped unless configured otherwise. Delivery batches
+  same-bus events, maps failures per entry, and adds bounded retries with
+  visibility backoff and a larger receive budget. Admission and delivery share
+  an ACTIVE-only domain liveness cache, so disabling a domain stops publishing
+  within the configured window rather than immediately. New latency metrics and
+  DLQ, queue-age, and delivery-retry alarms cover the tuned path. The retry
+  alarm requires retries in two evaluated periods; missing periods may be
+  skipped, so those periods need not be adjacent. Upgrades may require Lambda
+  reservation headroom, and rollbacks require previous-version-compatible
+  configuration. See [service quotas](docs/operations/service-quotas.md) for
+  quota sizing and upgrade procedures, and the
+  [decision record](docs/decisions/tune-publish-path.md) for rationale and limits.
 - Add `konductor-sdk`, a pre-alpha Python SDK (Python 3.11+) for the
   application APIs: synchronous `publish`, `subscribe`, `unsubscribe`, and
   `describe_subscription` against the OAuth API with a Cognito access token
