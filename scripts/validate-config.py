@@ -48,12 +48,6 @@ DEFAULTS = {
     "system_event_emission_enabled": False,
     "oauth_callback_urls": ["http://localhost:3000/callback"],
     "oauth_logout_urls": ["http://localhost:3000/logout"],
-    "publish_throttle_rate_limit": 1000,
-    "publish_throttle_burst_limit": 500,
-    "publish_admission_concurrency_cap": 0,
-    "control_plane_reserved_concurrency": 10,
-    "publish_delivery_max_concurrency": 50,
-    "domain_liveness_cache_seconds": 300,
 }
 
 # snake_case config key -> (template parameter name, lifecycle class)
@@ -261,6 +255,7 @@ PUBLISH_PATH_SETTINGS = (
 TOP_LEVEL_KEY_RE = re.compile(r"^([^\s#][^:]*):")
 TEMPLATE_PARAMETER_RE = re.compile(r"^  (\w+):\s*$")
 TEMPLATE_BOUND_RE = re.compile(r"^    (MinValue|MaxValue): (-?\d+)\s*$")
+TEMPLATE_DEFAULT_RE = re.compile(r"^    Default: (-?\d+)\s*$")
 
 
 def top_level_section(text, name):
@@ -291,6 +286,38 @@ def template_parameter_bounds(template_text):
         if bound and parameter is not None:
             parameter[bound.group(1)] = int(bound.group(2))
     return bounds
+
+
+def template_parameter_defaults(template_text):
+    defaults = {}
+    parameter = None
+    for line in top_level_section(template_text, "Parameters"):
+        name = TEMPLATE_PARAMETER_RE.match(line)
+        if name:
+            parameter = name.group(1)
+            continue
+        default = TEMPLATE_DEFAULT_RE.match(line)
+        if default and parameter is not None:
+            defaults[parameter] = int(default.group(1))
+    return defaults
+
+
+def publish_path_defaults(template_text=None):
+    if template_text is None:
+        template_text = TEMPLATE_PATH.read_text()
+    declared = template_parameter_defaults(template_text)
+    defaults = {}
+    for key in PUBLISH_PATH_SETTINGS:
+        parameter = SETTINGS[key][0]
+        if parameter not in declared:
+            raise ValueError(
+                f"{TEMPLATE_PATH.name} parameter {parameter} declares no numeric Default"
+            )
+        defaults[key] = declared[parameter]
+    return defaults
+
+
+DEFAULTS.update(publish_path_defaults())
 
 
 def publish_path_bounds(template_text=None):
@@ -454,41 +481,6 @@ SERVICE_QUOTA_TIMEOUT_SECONDS = 5
 CONTROL_PLANE_RATE = 50
 CONTROL_PLANE_BURST = 100
 
-# API Gateway applies the stage-wide `/*` throttle independently to every
-# method, so a stage's control-plane ceiling is its method count times the
-# per-method limit, not one shared 50-rps bucket. The method count is read
-# from the OpenAPI contracts that define each stage's methods, minus
-# POST /publish, which carries the dedicated method-level throttle.
-CONTROL_PLANE_CONTRACTS = (
-    REPO_ROOT / "api" / "openapi-oauth.yaml",
-    REPO_ROOT / "api" / "openapi-iam.yaml",
-)
-OPENAPI_PATH_RE = re.compile(r"^  (/\S*):\s*$")
-OPENAPI_OPERATION_RE = re.compile(r"^    (get|put|post|delete|patch|head|options):\s*$")
-
-
-def control_plane_method_count(contract_text):
-    """Operations under the contract's paths section, excluding POST /publish."""
-    count = 0
-    path = None
-    for line in top_level_section(contract_text, "paths"):
-        path_match = OPENAPI_PATH_RE.match(line)
-        if path_match:
-            path = path_match.group(1)
-            continue
-        operation = OPENAPI_OPERATION_RE.match(line)
-        if operation and not (path == "/publish" and operation.group(1) == "post"):
-            count += 1
-    return count
-
-
-def control_plane_methods():
-    return sum(
-        control_plane_method_count(contract.read_text())
-        for contract in CONTROL_PLANE_CONTRACTS
-    )
-
-
 def service_quota_value(subcommand, region, profile):
     cmd = [
         "aws", "service-quotas", subcommand,
@@ -517,11 +509,18 @@ def service_quota_value(subcommand, region, profile):
         return None
 
 
-def account_throttle_quota(region, profile, quota_fixture, skip_aws):
+def required_account_quota(cfg):
+    stages = len(STAGE_APIS) * len(cfg["environments"])
+    return stages * cfg["publish_throttle_rate_limit"] + 4000
+
+
+def account_throttle_quota(
+    region, profile, quota_fixture, skip_aws, required=APIGW_THROTTLE_QUOTA_DEFAULT
+):
     """(observed rate quota rps, warning explaining an unverified prerequisite)."""
     unverified = (
         "the aggregate publish rate plus 4,000 rps headroom requires an observed "
-        f"account quota of at least {APIGW_THROTTLE_QUOTA_DEFAULT:,} rps; prerequisite unverified"
+        f"account quota of at least {required:,} rps; prerequisite unverified"
     )
     if quota_fixture is not None:
         return quota_fixture, None
@@ -559,10 +558,10 @@ def throttle_budget(cfg, quota):
             f"account burst of {burst_quota:,}. Lower the publish throttle burst or "
             "request a quota increase."
         )
-    stages = 2 * len(cfg["environments"])
+    stages = len(STAGE_APIS) * len(cfg["environments"])
     rate = cfg["publish_throttle_rate_limit"]
     aggregate = stages * rate
-    required = aggregate + 4000
+    required = required_account_quota(cfg)
     note(
         f"throttle budget: {stages} publish stages x {rate:,} rps = {aggregate:,} rps "
         f"aggregate + 4,000 rps control-plane headroom requires {required:,} rps "
@@ -845,7 +844,11 @@ def main():
         sys.exit(1)
 
     quota, quota_note = account_throttle_quota(
-        region, args.profile, args.quota_fixture, args.skip_aws_checks
+        region,
+        args.profile,
+        args.quota_fixture,
+        args.skip_aws_checks,
+        required_account_quota(cfg),
     )
     if quota_note:
         warn(quota_note)

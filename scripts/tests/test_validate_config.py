@@ -421,52 +421,83 @@ class ThrottleBudgetTest(unittest.TestCase):
         self.assertIn("10,000", quota_note)
 
 
-class ControlPlaneMethodCountTest(unittest.TestCase):
-    """The budget counts API Gateway method buckets, and the wildcard stage
-    throttle applies to every method independently. The counts must track the
-    OpenAPI contracts, which define each stage's methods."""
-
-    def test_method_counts_match_the_contracts_read_as_yaml(self):
+class RemediationTemplateDefaultsTest(unittest.TestCase):
+    def test_remediation_defaults_match_mapped_template_parameters(self):
         import yaml
 
-        methods = ("get", "post", "put", "patch", "delete", "head", "options")
-        for contract in vc.CONTROL_PLANE_CONTRACTS:
-            with self.subTest(contract=contract.name):
-                text = contract.read_text()
-                doc = yaml.safe_load(text)
-                operations = [
-                    method
-                    for path, item in doc["paths"].items()
-                    for method in item
-                    if method in methods and not (path == "/publish" and method == "post")
-                ]
-                self.assertEqual(vc.control_plane_method_count(text), len(operations))
+        class CfnLoader(yaml.SafeLoader):
+            pass
 
-    def test_the_count_tracks_contract_changes(self):
-        contract = (
-            "openapi: \"3.0.1\"\n"
-            "paths:\n"
-            "  /domains:\n"
-            "    parameters:\n"
-            "      - name: x\n"
-            "    get:\n"
-            "      summary: list\n"
-            "    post:\n"
-            "      summary: register\n"
-            "  /publish:\n"
-            "    post:\n"
-            "      summary: publish\n"
-            "    options:\n"
-            "      summary: cors\n"
-            "components:\n"
-            "  schemas:\n"
-            "    get:\n"
-            "      type: object\n"
+        CfnLoader.add_multi_constructor("!", lambda loader, suffix, node: None)
+        parameters = yaml.load(vc.TEMPLATE_PATH.read_text(), Loader=CfnLoader)["Parameters"]
+        defaults = vc.publish_path_defaults()
+        self.assertEqual(set(defaults), set(vc.PUBLISH_PATH_SETTINGS))
+        for key in vc.PUBLISH_PATH_SETTINGS:
+            with self.subTest(setting=key):
+                parameter = vc.SETTINGS[key][0]
+                self.assertEqual(defaults[key], parameters[parameter]["Default"])
+                self.assertEqual(vc.DEFAULTS[key], parameters[parameter]["Default"])
+
+    def test_remediation_explicit_values_override_template_defaults(self):
+        path = write_toml(
+            "publish_throttle_rate_limit = 1500\n"
+            "publish_delivery_max_concurrency = 75\n"
         )
-        self.assertEqual(vc.control_plane_method_count(contract), 3)
+        cfg = vc.load_config(path)
+        template_defaults = vc.publish_path_defaults()
+        self.assertEqual(cfg["publish_throttle_rate_limit"], 1500)
+        self.assertEqual(cfg["publish_delivery_max_concurrency"], 75)
+        for key in vc.PUBLISH_PATH_SETTINGS:
+            if key not in ("publish_throttle_rate_limit", "publish_delivery_max_concurrency"):
+                self.assertEqual(cfg[key], template_defaults[key])
 
-    def test_the_budget_counts_every_contract_method(self):
-        self.assertEqual(vc.control_plane_methods(), 35 + 18)
+
+class RemediationStageInventoryTest(ThrottleBudgetTest):
+    def test_remediation_quota_uses_the_renderer_stage_inventory(self):
+        from unittest import mock
+
+        third_surface = [("ThirdApi", "ThirdApiAccessLogGroup")]
+        cfg = self.cfg(environments=["dev", "qa"], publish_throttle_rate_limit=750)
+        with mock.patch.object(vc, "STAGE_APIS", vc.STAGE_APIS + third_surface):
+            errors, output = self.run_budget(cfg, 8499)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("4,500", errors[0])
+        self.assertIn("8,500", errors[0])
+        self.assertIn("6 stages", errors[0])
+
+
+class RemediationUnobservedQuotaTest(unittest.TestCase):
+    def run_validator(self, extra_lines):
+        import subprocess
+
+        return subprocess.run(
+            [
+                sys.executable,
+                str(MODULE),
+                write_toml(extra_lines),
+                "--region",
+                "us-east-1",
+                "--skip-aws-checks",
+                "--render",
+            ],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_remediation_six_fast_stages_warn_with_configured_requirement(self):
+        result = self.run_validator("publish_throttle_rate_limit = 1500\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("13,000", result.stderr)
+        self.assertIn("unverified", result.stderr)
+
+    def test_remediation_two_environments_warn_with_configured_requirement(self):
+        result = self.run_validator(
+            'environments = ["dev", "qa"]\npublish_throttle_rate_limit = 750\n'
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("7,000", result.stderr)
+        self.assertIn("unverified", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
