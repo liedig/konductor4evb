@@ -296,6 +296,70 @@ def test_make_dry_run_never_executes_rollout_helper(tmp_path):
     assert not sentinel.exists(), "make -n executed the destructive rollout helper"
 
 
+def test_rollout_forwards_non_default_make_executable(tmp_path):
+    make = shutil.which("make")
+    if shutil.which("xcrun"):
+        make = subprocess.run(
+            ["xcrun", "-f", "make"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+    custom_make = tmp_path / "custom-toolchain" / "gnu-make-custom"
+    custom_make.parent.mkdir()
+    custom_make.symlink_to(make)
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy2(HELPER, scripts / HELPER.name)
+    (tmp_path / "Makefile").write_text(
+        f"include {REPO / 'Makefile'}\n"
+        "render-stages lambda-binaries build:\n\t@:\n"
+        "validate-config:\n"
+        "\t@printf '%s\\n' validate-config >> \"$$MOCK_MAKE_TARGET_LOG\"\n"
+        "deploy-core:\n"
+        "\t@printf '%s\\n' deploy-core >> \"$$MOCK_MAKE_TARGET_LOG\"\n"
+    )
+
+    bin_dir = tmp_path / "isolated-bin"
+    bin_dir.mkdir()
+    for name in ("bash", "python3"):
+        (bin_dir / name).symlink_to(shutil.which(name))
+    aws = bin_dir / "aws"
+    aws.write_text(AWS_MOCK)
+    aws.chmod(0o755)
+    log = tmp_path / "calls.jsonl"
+    log.touch()
+    scenario = tmp_path / "scenario.json"
+    scenario.write_text(json.dumps({
+        "stateful": True,
+        "discovery": {"PublishEventsAdmissionFunction": "admission"},
+        "functions": ["admission"],
+        "concurrency": {"admission": [None]},
+    }))
+    target_log = tmp_path / "make-targets.log"
+
+    result = subprocess.run(
+        [
+            str(custom_make),
+            "--no-print-directory",
+            "reservation-rollout",
+            "MODE=rollback",
+        ],
+        cwd=tmp_path,
+        env={
+            "PATH": str(bin_dir),
+            "AWS_REGION": "ap-southeast-2",
+            "MOCK_LOG": str(log),
+            "MOCK_SCENARIO": str(scenario),
+            "MOCK_STATE": str(tmp_path / "state.json"),
+            "MOCK_MAKE_TARGET_LOG": str(target_log),
+        },
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "PublishEventsAdmissionFunction: None" in result.stdout
+    assert target_log.read_text().splitlines() == ["validate-config", "deploy-core"]
+
 def test_repeated_upgrade_preserves_tuned_admission_cap_with_empty_change_set(rollout):
     configure, run, calls = rollout
     configure(
