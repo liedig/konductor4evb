@@ -140,9 +140,12 @@ pub async fn handle<C: Clock + Clone + 'static>(
 }
 
 /// Remaining invocation time below which preparation stops: the response
-/// reserve delivery shares plus a one-second allowance for the send round
-/// the prepared entries join, so slow reads cannot starve every send.
-const PREP_TIME_FLOOR: Duration = Duration::from_secs(send::RESPONSE_TIME_MARGIN.as_secs() + 1);
+/// reserve plus an allowance for the commit-boundary liveness read and send.
+const PREP_TIME_FLOOR: Duration = Duration::from_millis(
+    send::RESPONSE_TIME_MARGIN.as_millis() as u64 + DISPATCH_TIME_ALLOWANCE.as_millis() as u64,
+);
+const DISPATCH_TIME_ALLOWANCE: Duration = Duration::from_secs(4);
+const MIN_PREPARATION_BUDGET: Duration = Duration::from_secs(1);
 
 /// Parses, re-checks, and prepares every record, collecting per-message
 /// failures for SQS retry alongside the entries ready to send. Records that
@@ -166,8 +169,13 @@ async fn prepare_all<C: Clock>(
             tracing::error!("skipping SQS record without messageId");
             continue;
         };
-        let preparation_budget = remaining().saturating_sub(PREP_TIME_FLOOR);
-        if preparation_budget.is_zero() {
+        let remaining = remaining();
+        let mut preparation_budget = remaining.saturating_sub(PREP_TIME_FLOOR);
+        if prepared.is_empty() {
+            preparation_budget =
+                preparation_budget.max(remaining.saturating_sub(send::RESPONSE_TIME_MARGIN));
+        }
+        if preparation_budget < MIN_PREPARATION_BUDGET {
             report_prep_failure(
                 "invocation time floor reached during preparation",
                 message_id,
@@ -1885,8 +1893,141 @@ mod tests {
         );
         assert_eq!(
             domain.num_calls(),
-            3,
-            "two preparation reads plus the prepared entry's zero-window dispatch read"
+            2,
+            "the first preparation read plus the prepared entry's zero-window dispatch read"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remediation_full_batch_zero_window_reserves_dispatch_read_and_send() {
+        set_env();
+        let domain = mock!(aws_sdk_dynamodb::Client::get_item)
+            .match_requests(|req| req.consistent_read() == Some(true))
+            .then_output(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
+                    .item("status", s("ACTIVE"))
+                    .build()
+            });
+        let put = mock!(aws_sdk_eventbridge::Client::put_events)
+            .match_requests(|req| req.entries().len() == 6)
+            .then_output(|| put_events_success_output(10));
+        let clients = Clients {
+            ddb: mock_client!(
+                aws_sdk_dynamodb,
+                RuleMode::MatchAny,
+                std::slice::from_ref(&domain),
+                |conf| conf.http_client(DelayedHttpClient::delaying(
+                    "orders",
+                    Duration::from_millis(1_200)
+                ))
+            ),
+            eb: mock_client!(
+                aws_sdk_eventbridge,
+                RuleMode::MatchAny,
+                std::slice::from_ref(&put)
+            ),
+            sqs: mock_client!(aws_sdk_sqs, RuleMode::MatchAny, &[]),
+        };
+        let records = (1..=10)
+            .map(|index| {
+                legacy_record(
+                    &format!("msg-{index}"),
+                    &format!("key-{index}"),
+                    "orders",
+                    json!({}),
+                )
+            })
+            .collect();
+        let deadline_ms = (chrono::Utc::now().timestamp_millis() + 14_000) as u64;
+
+        let response = handle(
+            &clients,
+            &validators(),
+            &no_liveness_cache(),
+            &ZeroJitter,
+            sqs_event_with_deadline(records, deadline_ms),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(failures(&response), ["msg-7", "msg-8", "msg-9", "msg-10"]);
+        assert_eq!(
+            put.num_calls(),
+            1,
+            "every prepared entry must survive its slow dispatch check and reach EventBridge"
+        );
+        assert_eq!(
+            domain.num_calls(),
+            7,
+            "six strongly consistent preparation reads and one dispatch read"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remediation_full_batch_zero_window_reserves_three_second_dispatch_read() {
+        set_env();
+        let domain = mock!(aws_sdk_dynamodb::Client::get_item)
+            .match_requests(|req| req.consistent_read() == Some(true))
+            .then_output(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder()
+                    .item("status", s("ACTIVE"))
+                    .build()
+            });
+        let put = mock!(aws_sdk_eventbridge::Client::put_events)
+            .match_requests(|req| req.entries().len() == 2)
+            .then_output(|| put_events_success_output(10));
+        let clients = Clients {
+            ddb: mock_client!(
+                aws_sdk_dynamodb,
+                RuleMode::MatchAny,
+                std::slice::from_ref(&domain),
+                |conf| conf.http_client(DelayedHttpClient::delaying(
+                    "orders",
+                    Duration::from_millis(3_200)
+                ))
+            ),
+            eb: mock_client!(
+                aws_sdk_eventbridge,
+                RuleMode::MatchAny,
+                std::slice::from_ref(&put)
+            ),
+            sqs: mock_client!(aws_sdk_sqs, RuleMode::MatchAny, &[]),
+        };
+        let records = (1..=10)
+            .map(|index| {
+                legacy_record(
+                    &format!("msg-{index}"),
+                    &format!("key-{index}"),
+                    "orders",
+                    json!({}),
+                )
+            })
+            .collect();
+        let deadline_ms = (chrono::Utc::now().timestamp_millis() + 14_000) as u64;
+
+        let response = handle(
+            &clients,
+            &validators(),
+            &no_liveness_cache(),
+            &ZeroJitter,
+            sqs_event_with_deadline(records, deadline_ms),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            failures(&response),
+            ["msg-3", "msg-4", "msg-5", "msg-6", "msg-7", "msg-8", "msg-9", "msg-10"]
+        );
+        assert_eq!(
+            put.num_calls(),
+            1,
+            "both prepared entries must survive the 3.2-second dispatch check"
+        );
+        assert_eq!(
+            domain.num_calls(),
+            4,
+            "two completed preparation reads, one timed-out read, and one dispatch read"
         );
     }
 
@@ -2015,6 +2156,98 @@ mod tests {
             vec![send::DeliveryOutcome::Throttled {
                 message_id: "msg-t".to_string(),
             }]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remediation_liveness_crossing_retry_cutoff_recovers_without_resend() {
+        set_env();
+        let first_round = mock!(aws_sdk_eventbridge::Client::put_events).then_output(|| {
+            aws_sdk_eventbridge::operation::put_events::PutEventsOutput::builder()
+                .failed_entry_count(1)
+                .entries(ok_entry("evt-accepted"))
+                .entries(
+                    aws_sdk_eventbridge::types::PutEventsResultEntry::builder()
+                        .error_code("ThrottlingException")
+                        .error_message("rate exceeded")
+                        .build(),
+                )
+                .build()
+        });
+        let resend = mock!(aws_sdk_eventbridge::Client::put_events)
+            .then_output(|| put_events_success_output(1));
+        let visibility = mock!(aws_sdk_sqs::Client::change_message_visibility_batch)
+            .match_requests(|req| req.entries().len() == 1 && req.entries()[0].id() == "msg-t")
+            .then_output(|| visibility_output());
+        let clients = Clients {
+            ddb: mock_client!(
+                aws_sdk_dynamodb,
+                RuleMode::MatchAny,
+                &[any_domain_rule("ACTIVE")],
+                |conf| conf.http_client(DelayedHttpClient::delaying(
+                    "orders",
+                    Duration::from_millis(1_500)
+                ))
+            ),
+            eb: mock_client!(
+                aws_sdk_eventbridge,
+                RuleMode::Sequential,
+                &[first_round, resend.clone()]
+            ),
+            sqs: mock_client!(
+                aws_sdk_sqs,
+                RuleMode::MatchAny,
+                std::slice::from_ref(&visibility)
+            ),
+        };
+        let mut throttled = prepared_entry_for(
+            "msg-t",
+            "acme-prod-orders-event-bus",
+            1_785_407_400_200,
+            "orders",
+        );
+        throttled.receipt_handle = Some("receipt-t".to_string());
+        let deadline = std::time::Instant::now() + Duration::from_secs(7);
+
+        let outcomes = send::deliver(
+            &clients,
+            &no_liveness_cache(),
+            &ZeroJitter,
+            vec![
+                prepared_entry_for(
+                    "msg-accepted",
+                    "acme-prod-orders-event-bus",
+                    1_785_407_400_100,
+                    "orders",
+                ),
+                throttled,
+            ],
+            &move || deadline.saturating_duration_since(std::time::Instant::now()),
+        )
+        .await;
+
+        assert_eq!(
+            resend.num_calls(),
+            0,
+            "a liveness read that crosses the retry cutoff must block the resend"
+        );
+        assert_eq!(
+            visibility.num_calls(),
+            1,
+            "visibility recovery still has budget"
+        );
+        assert!(matches!(
+            outcomes.first(),
+            Some(send::DeliveryOutcome::Delivered {
+                sent_timestamp_ms: 1_785_407_400_100,
+                ..
+            })
+        ));
+        assert_eq!(
+            outcomes.last(),
+            Some(&send::DeliveryOutcome::Throttled {
+                message_id: "msg-t".to_string(),
+            })
         );
     }
 
@@ -2622,7 +2855,7 @@ mod tests {
         ];
         let budgets = std::sync::Mutex::new(std::collections::VecDeque::from([
             Duration::from_secs(10),
-            Duration::from_secs(6),
+            Duration::from_secs(8),
             Duration::from_secs(2),
         ]));
         let remaining = || {

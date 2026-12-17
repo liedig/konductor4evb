@@ -20,7 +20,7 @@
 //! accepted entries.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aws_sdk_eventbridge::config::retry::RetryConfig;
 use aws_sdk_eventbridge::error::ProvideErrorMetadata;
@@ -116,8 +116,11 @@ pub(crate) async fn deliver<C: Clock + Clone + 'static>(
             );
             return outcomes;
         }
+        let retry_cutoff = (retries > 0).then(|| {
+            Instant::now() + round_budget.saturating_sub(RETRY_TIME_MARGIN - RESPONSE_TIME_MARGIN)
+        });
         let (chunk_outcomes, lost, timed_out) =
-            send_chunks(clients, liveness, pending, round_budget).await;
+            send_chunks(clients, liveness, pending, round_budget, retry_cutoff).await;
         for (message_id, error) in lost {
             outcomes.push(DeliveryOutcome::Failed { message_id, error });
         }
@@ -155,27 +158,13 @@ pub(crate) async fn deliver<C: Clock + Clone + 'static>(
             return outcomes;
         }
         if retries >= MAX_IN_INVOCATION_RETRIES || remaining() < RETRY_TIME_MARGIN {
-            shorten_visibility(clients, jitter, &throttled, remaining).await;
-            outcomes.extend(
-                throttled
-                    .into_iter()
-                    .map(|entry| DeliveryOutcome::Throttled {
-                        message_id: entry.message_id,
-                    }),
-            );
+            outcomes.extend(recover_throttled(clients, jitter, throttled, remaining).await);
             return outcomes;
         }
         retries += 1;
         tokio::time::sleep(retry_delay(jitter, retries)).await;
         if remaining() < RETRY_TIME_MARGIN {
-            shorten_visibility(clients, jitter, &throttled, remaining).await;
-            outcomes.extend(
-                throttled
-                    .into_iter()
-                    .map(|entry| DeliveryOutcome::Throttled {
-                        message_id: entry.message_id,
-                    }),
-            );
+            outcomes.extend(recover_throttled(clients, jitter, throttled, remaining).await);
             return outcomes;
         }
         pending = throttled;
@@ -271,6 +260,7 @@ async fn send_chunks<C: Clock + Clone + 'static>(
     liveness: &DomainLivenessCache<C>,
     prepared: Vec<PreparedEntry>,
     round_budget: Duration,
+    retry_cutoff: Option<Instant>,
 ) -> (Vec<ChunkOutcome>, Vec<(String, String)>, bool) {
     let round_ids = prepared
         .iter()
@@ -291,7 +281,13 @@ async fn send_chunks<C: Clock + Clone + 'static>(
             let task = set.spawn(async move {
                 let (live, mut outcomes) =
                     keep_entries_with_live_domains(&clients, &liveness, chunk).await;
-                if !live.is_empty() {
+                if retry_cutoff.is_some_and(|cutoff| Instant::now() >= cutoff) {
+                    outcomes.extend(live.into_iter().map(|entry| ChunkOutcome {
+                        entry,
+                        result: EntrySendResult::Throttled,
+                        accepted_ms: chrono::Utc::now().timestamp_millis(),
+                    }));
+                } else if !live.is_empty() {
                     outcomes.extend(send_chunk(&clients.eb, live).await);
                 }
                 outcomes
@@ -422,6 +418,21 @@ async fn send_chunk(
                 .collect()
         }
     }
+}
+
+async fn recover_throttled(
+    clients: &Clients,
+    jitter: &dyn JitterSource,
+    throttled: Vec<PreparedEntry>,
+    remaining: &dyn Fn() -> Duration,
+) -> Vec<DeliveryOutcome> {
+    shorten_visibility(clients, jitter, &throttled, remaining).await;
+    throttled
+        .into_iter()
+        .map(|entry| DeliveryOutcome::Throttled {
+            message_id: entry.message_id,
+        })
+        .collect()
 }
 
 /// Builds one visibility-change entry, dropping entries whose receipt handle
