@@ -208,6 +208,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn newest_first_completion_retains_the_newer_confirmation() {
+        let clock = ManualClock::new();
+        let cache = DomainLivenessCache::with_clock(Duration::from_secs(10), clock.clone());
+        let older_cache = cache.clone();
+        let newer_cache = cache.clone();
+        let finish_older = Arc::new(tokio::sync::Notify::new());
+        let older_finish = Arc::clone(&finish_older);
+        let newer_clock = clock.clone();
+
+        let older = older_cache.confirm_active("orders", || async move {
+            older_finish.notified().await;
+            Ok::<_, String>(true)
+        });
+        let newer = newer_cache.confirm_active("orders", || async move {
+            newer_clock.advance(Duration::from_secs(1));
+            Ok::<_, String>(true)
+        });
+        let (older_result, newer_result) = tokio::join!(older, async {
+            let result = newer.await;
+            finish_older.notify_one();
+            result
+        });
+        assert_eq!(older_result.unwrap(), Liveness::Active);
+        assert_eq!(newer_result.unwrap(), Liveness::Active);
+
+        clock.advance(Duration::from_secs(9));
+        let calls = AtomicUsize::new(0);
+        assert_eq!(
+            cache
+                .confirm_active("orders", counting_fetch(&calls, true))
+                .await
+                .unwrap(),
+            Liveness::Active
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the newer confirmation remains fresh after only the older one expires"
+        );
+    }
+
+    #[tokio::test]
     async fn an_expired_confirmation_fetches_again() {
         let clock = ManualClock::new();
         let cache = DomainLivenessCache::with_clock(Duration::from_secs(300), clock.clone());
