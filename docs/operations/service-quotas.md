@@ -215,6 +215,33 @@ produce six stages and a 6,000-rps aggregate, requiring a 10,000-rps observed
 quota. Validation fails at 9,999 rps or below and reports the configured
 aggregate, required quota, and observed quota. Other APIs in the account are
 not counted; raise the quota or lower R when they need additional capacity.
+The configured requirement is always S × R + 4,000, not necessarily 10,000.
+
+AWS documents a lower account-level default of **2,500 rps / 1,250 burst** in
+these 13 Regions ([API Gateway quotas](https://docs.aws.amazon.com/apigateway/latest/developerguide/limits.html)):
+
+| Region | Region code |
+|---|---|
+| Africa (Cape Town) | `af-south-1` |
+| Asia Pacific (Hyderabad) | `ap-south-2` |
+| Asia Pacific (Jakarta) | `ap-southeast-3` |
+| Asia Pacific (Malaysia) | `ap-southeast-5` |
+| Asia Pacific (Melbourne) | `ap-southeast-4` |
+| Asia Pacific (Thailand) | `ap-southeast-7` |
+| Canada West (Calgary) | `ca-west-1` |
+| Europe (Milan) | `eu-south-1` |
+| Europe (Spain) | `eu-south-2` |
+| Europe (Zurich) | `eu-central-2` |
+| Israel (Tel Aviv) | `il-central-1` |
+| Mexico (Central) | `mx-central-1` |
+| Middle East (UAE) | `me-central-1` |
+
+Even the minimum supported configuration needs **4,002 rps**: one environment
+has two publish stages, each at the minimum 1 rps, plus the required 4,000-rps
+headroom. Lowering the publish rate alone therefore cannot fit an observed
+2,500-rps account quota. Request an applied quota of at least the configured
+requirement before deploying; the 10,000-rps figure remains the default in
+other Regions, not a substitute for observing the applied quota.
 
 Independently of this aggregate-rate enforcement, validation compares the
 configured per-stage burst with an estimated account burst of half the
@@ -248,16 +275,180 @@ The publish path's remaining limits, in the order traffic meets them:
 Three alarms watch the queue and the delivery path:
 `konductor-publish-dlq-depth-alarm` (any message in the publish DLQ),
 `konductor-publish-queue-age-alarm` (the oldest queued message over 300 s),
-and `konductor-publish-delivery-retry-alarm` (delivery reporting messages
-for retry continuously for ten minutes — sustained EventBridge throttling,
-an inactive domain, or poison messages). SQS stops counting repeatedly
-received, undeleted messages in `ApproximateAgeOfOldestMessage` after three
-receives, so a small batch stuck in retry loops can outlive the age alarm
-without tripping it; the retry alarm counts the `PublishDeliveryRetry` log
-metric over that extended window until the DLQ alarm takes over. The
+and `konductor-publish-delivery-retry-alarm`. The retry alarm fires when
+at least one retry occurs in each of two consecutive five-minute evaluation periods.
+It is not evidence of continuous failure throughout ten minutes; a
+single retry in each period is sufficient, with possible causes including
+EventBridge throttling, an inactive domain, or poison messages. SQS stops
+counting repeatedly received, undeleted messages in
+`ApproximateAgeOfOldestMessage` after three receives, so a small batch stuck
+in retry loops can outlive the age alarm without tripping it; the retry alarm
+counts the `PublishDeliveryRetry` log metric over that extended window until
+the DLQ alarm takes over. The
 `PublishQueueWait` and `PublishEnqueueToDelivery` metrics (namespace
 `Konductor/EventStreams`) break publish latency into queue wait and
 end-to-end enqueue-to-delivery time, each captured per `PutEvents` request.
+
+## Upgrade and rollback without temporary Lambda reservation headroom
+
+The tuned version removes admission's old reserved concurrency and adds
+control-plane and delivery reservations. An account whose Regional Lambda
+quota cannot hold the old and new allocations at once must release capacity
+**before** each deployment. Do not use these procedures to bypass the final
+capacity prerequisite: after all reservations, the account still needs at
+least 100 unreserved executions. Run them in a controlled deployment window;
+while a reservation is absent, that function draws from the shared pool and
+loses its isolation.
+
+Set one Region and, when needed, one profile for every command. The AWS CLI
+and `make` then use the same credentials and Region:
+
+```bash
+export AWS_REGION=ap-southeast-2
+export AWS_PROFILE=YOUR_PLATFORM_PROFILE  # omit when using ambient credentials
+
+physical_id() {
+  aws cloudformation describe-stack-resources \
+    --stack-name konductor-core --logical-resource-id "$1" \
+    --query 'StackResourceDetail.PhysicalResourceId' --output text
+}
+```
+
+### Upgrade: release admission before allocating the tuned version
+
+1. Discover admission through the stack and verify its old reservation:
+
+   ```bash
+   ADMISSION_FUNCTION=$(physical_id PublishEventsAdmissionFunction)
+   aws lambda get-function-configuration \
+     --function-name "$ADMISSION_FUNCTION" \
+     --query 'ReservedConcurrentExecutions' --output text
+   ```
+
+   The previous version normally prints `100`. If it prints `None`, the old
+   reservation is already released; continue without deleting it.
+
+2. Validate the tuned configuration, then release the old reservation and
+   verify its removal **before** building or deploying the tuned version:
+
+   ```bash
+   make validate-config
+   if [ "$(aws lambda get-function-configuration \
+       --function-name "$ADMISSION_FUNCTION" \
+       --query 'ReservedConcurrentExecutions' --output text)" != "None" ]; then
+     aws lambda delete-function-concurrency --function-name "$ADMISSION_FUNCTION"
+   fi
+   aws lambda get-function-configuration \
+     --function-name "$ADMISSION_FUNCTION" \
+     --query 'ReservedConcurrentExecutions' --output text
+   ```
+
+   The final command must print `None`. Do not proceed if deletion or
+   verification fails.
+
+3. Deploy and verify the resulting allocations:
+
+   ```bash
+   make deploy-core
+   for LOGICAL_ID in PublishEventsAdmissionFunction PublishEventsFunction OAuthAuthorizerFunction; do
+     FUNCTION_NAME=$(physical_id "$LOGICAL_ID")
+     printf '%s: ' "$LOGICAL_ID"
+     aws lambda get-function-configuration \
+       --function-name "$FUNCTION_NAME" \
+       --query 'ReservedConcurrentExecutions' --output text
+   done
+   ```
+
+   With default settings, admission prints `None`, delivery prints `50`, and
+   the management OAuth authorizer prints `10`. Confirm all other expected
+   control-plane reservations and the account's remaining unreserved capacity.
+
+If deployment fails, inspect `aws cloudformation describe-stack-events
+--stack-name konductor-core` before retrying. Admission may remain uncapped
+and some new reservations may be absent; do not assume CloudFormation restored
+the old allocation. Correct the failure and rerun the verification, or follow
+the rollback procedure below after making the configuration compatible.
+
+### Rollback: release tuned reservations before deploying the previous version
+
+1. Save the tuned, gitignored configuration before checking out the previous
+   version:
+
+   ```bash
+   TUNED_CONFIG_BACKUP=$(mktemp)
+   cp konductor-platform.toml "$TUNED_CONFIG_BACKUP"
+   PREVIOUS_VERSION_REF=YOUR_TAG_OR_COMMIT
+   git status --short
+   git checkout "$PREVIOUS_VERSION_REF"
+   ```
+
+   Start from a clean worktree apart from the ignored configuration. A rollback
+   checkout leaves `konductor-platform.toml` in place because Git ignores it;
+   the previous validator rejects the six new publish settings.
+
+2. Restore a saved previous-version-compatible `konductor-platform.toml`. If
+   none exists, copy `"$TUNED_CONFIG_BACKUP"` back and remove these six
+   settings, preserving the previous version's other values:
+
+   - `publish_throttle_rate_limit`
+   - `publish_throttle_burst_limit`
+   - `control_plane_reserved_concurrency`
+   - `publish_admission_concurrency_cap`
+   - `publish_delivery_max_concurrency`
+   - `domain_liveness_cache_seconds`
+
+   Run `make validate-config` with the previous checkout and compatible file.
+   It must pass before any capacity is released.
+
+3. Discover every current core-stack Lambda and remove its reservation. This
+   releases the new control-plane and delivery reservations, plus admission if
+   an optional cap was configured, before the previous deployment tries to
+   restore admission's old reservation:
+
+   ```bash
+   CORE_FUNCTIONS=$(aws cloudformation list-stack-resources \
+     --stack-name konductor-core \
+     --query "StackResourceSummaries[?ResourceType=='AWS::Lambda::Function' && ResourceStatus!='DELETE_COMPLETE'].PhysicalResourceId" \
+     --output text)
+   for FUNCTION_NAME in $CORE_FUNCTIONS; do
+     RESERVED=$(aws lambda get-function-configuration \
+       --function-name "$FUNCTION_NAME" \
+       --query 'ReservedConcurrentExecutions' --output text)
+     if [ "$RESERVED" != "None" ]; then
+       aws lambda delete-function-concurrency --function-name "$FUNCTION_NAME"
+     fi
+   done
+   for FUNCTION_NAME in $CORE_FUNCTIONS; do
+     printf '%s: ' "$FUNCTION_NAME"
+     aws lambda get-function-configuration \
+       --function-name "$FUNCTION_NAME" \
+       --query 'ReservedConcurrentExecutions' --output text
+   done
+   ```
+
+   Every function must print `None`. Do not deploy if any reservation remains.
+
+4. Deploy the previous version and verify admission's restored reservation:
+
+   ```bash
+   make deploy-core
+   ADMISSION_FUNCTION=$(physical_id PublishEventsAdmissionFunction)
+   aws lambda get-function-configuration \
+     --function-name "$ADMISSION_FUNCTION" \
+     --query 'ReservedConcurrentExecutions' --output text
+   ```
+
+   The previous default prints `100`. Verify stack status and publish delivery
+   before reopening normal traffic. Messages whose receive count already
+   exceeds the previous `maxReceiveCount` of 3 move to the DLQ on their next
+   receive; recover them by re-publishing because the publish queue accepts
+   messages only from admission.
+
+If the previous deployment fails, the functions may still be uncapped. Inspect
+the stack events, keep the controlled window in place, and do not manually add
+reservations without first checking the Regional account quota. The tuned
+configuration backup remains at `"$TUNED_CONFIG_BACKUP"` for a later upgrade.
+
 ## Other platform-account limits (fine by default, listed for completeness)
 
 The following limits usually require no adjustment for initial deployments.
@@ -266,7 +457,7 @@ The following limits usually require no adjustment for initial deployments.
 |---|---|---|---|
 | Lambda | Account concurrent executions | 1,000 (new accounts sometimes start lower—verify) | 13 functions share the pool; SQS-triggered handlers scale with command volume |
 | Step Functions | Open standard executions | 1,000,000 | One execution per registration/approval/provisioning/subscription operation |
-| API Gateway | Account throttle | 10,000 RPS per Region, requestable (`apigateway` / `L-8A5B8E43`) | Shared by every API and stage in the account. `/publish` has a dedicated method throttle (1,000 rps / 500 burst per stage by default); other routes self-throttle to 50 rps / 100 burst — see [The publish throttle budget](#the-publish-throttle-budget) |
+| API Gateway | Account throttle | 10,000 rps / 5,000 burst per Region by default; 2,500 / 1,250 in the 13 exception Regions, requestable (`apigateway` / `L-8A5B8E43`) | Shared by every API and stage in the account. `/publish` has a dedicated method throttle (1,000 rps / 500 burst per stage by default); other routes self-throttle to 50 rps / 100 burst — see [The publish throttle budget](#the-publish-throttle-budget) |
 | DynamoDB | Tables | 2,500 | 2 tables, on-demand |
 | IAM | Roles | 1,000 | ~8 platform roles, fixed |
 | CloudFormation | Resources per stack | 500 | Core stack ≈ 70 |
