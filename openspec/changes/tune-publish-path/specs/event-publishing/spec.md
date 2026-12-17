@@ -20,7 +20,7 @@ Every OAuth and IAM environment stage SHALL give POST /publish a method-level th
 
 ### Requirement: Critical control-plane Lambda isolation
 
-Every non-publish control-plane API Lambda and the management OAuth authorizer SHALL reserve the configured control-plane concurrency, defaulting to 10. POST /publish SHALL use a separate uncapped OAuth authorizer. Domain disable SHALL retain capacity through its management authorizer and domain-state handler. The entitlement stream consumer, revocation worker, and coverage sweep SHALL each reserve one concurrent execution. Publish admission SHALL remain uncapped by default. Default reservations SHALL total 203, and Regional quota planning SHALL retain at least 100 unreserved executions after all reservations, requiring a quota of at least 303 with default settings.
+Every non-publish control-plane API Lambda and the management OAuth authorizer SHALL reserve the configured control-plane concurrency, defaulting to 10. POST /publish SHALL use a separate uncapped OAuth authorizer. Domain disable SHALL retain capacity through its management authorizer and domain-state handler. Publish admission SHALL remain uncapped by default. Regional quota planning SHALL retain at least 100 unreserved executions after all reservations.
 
 #### Scenario: Operator disables a domain during publish saturation
 
@@ -28,6 +28,10 @@ Every non-publish control-plane API Lambda and the management OAuth authorizer S
 - **THEN** the management OAuth authorizer and domain-state handler SHALL each retain 10 reserved executions by default
 - **AND THEN** every other non-publish API handler SHALL have the same configured reservation
 - **AND THEN** publish authentication SHALL use a separate uncapped authorizer rather than the management authorizer's reservation
+
+### Requirement: Entitlement enforcement Lambda isolation
+
+The entitlement stream consumer, revocation worker, and coverage sweep SHALL each reserve one concurrent execution. Default reservations SHALL total 203, requiring a Regional quota of at least 303 to retain 100 unreserved executions.
 
 #### Scenario: Entitlement enforcement continues during publish saturation
 
