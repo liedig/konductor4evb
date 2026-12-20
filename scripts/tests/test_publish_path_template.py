@@ -325,6 +325,17 @@ class PublishPathTemplateTest(unittest.TestCase):
         self.assertNotIn("consecutive", passage)
         self.assertRegex(passage, r"missing|empty|no retry data")
 
+    def assert_sparse_alarm_openspec_scenario(self, scenario):
+        self.assert_sparse_alarm_wording(
+            scenario,
+            "- **when** delivery reports at least one publish message for retry",
+        )
+        self.assertIn(
+            " **THEN** the publish delivery retry alarm SHALL enter the alarm state "
+            "after evaluating the two periods containing retries",
+            scenario,
+        )
+
     def test_sparse_alarm_documentation_allows_an_empty_intermediate_period(self):
         props = self.resources["PublishDeliveryRetryAlarm"]["Properties"]
         retry_counts_by_period = [1, 0, 1]
@@ -361,7 +372,10 @@ class PublishPathTemplateTest(unittest.TestCase):
         }
         for name, (text, anchor) in documents.items():
             with self.subTest(document=name):
-                self.assert_sparse_alarm_wording(text, anchor)
+                if name == "OpenSpec event-publishing spec":
+                    self.assert_sparse_alarm_openspec_scenario(text)
+                else:
+                    self.assert_sparse_alarm_wording(text, anchor)
 
     def test_sparse_alarm_wording_ignores_unrelated_consecutive_wording(self):
         document = (
@@ -387,10 +401,7 @@ class PublishPathTemplateTest(unittest.TestCase):
         )
         self.assertNotEqual(contradictory, scenario)
         with self.assertRaises(AssertionError):
-            self.assert_sparse_alarm_wording(
-                contradictory,
-                "- **when** delivery reports at least one publish message for retry",
-            )
+            self.assert_sparse_alarm_openspec_scenario(contradictory)
 
     def test_sparse_alarm_openspec_scenario_rejects_deleted_outcome(self):
         scenario = openspec_scenario(
@@ -407,10 +418,7 @@ class PublishPathTemplateTest(unittest.TestCase):
         )
         self.assertNotEqual(deleted_outcome, scenario)
         with self.assertRaises(AssertionError):
-            self.assert_sparse_alarm_wording(
-                deleted_outcome,
-                "- **when** delivery reports at least one publish message for retry",
-            )
+            self.assert_sparse_alarm_openspec_scenario(deleted_outcome)
 
     def test_sparse_alarm_openspec_scenario_rejects_wrong_outcome(self):
         scenario = openspec_scenario(
@@ -426,10 +434,7 @@ class PublishPathTemplateTest(unittest.TestCase):
         )
         self.assertNotEqual(wrong_outcome, scenario)
         with self.assertRaises(AssertionError):
-            self.assert_sparse_alarm_wording(
-                wrong_outcome,
-                "- **when** delivery reports at least one publish message for retry",
-            )
+            self.assert_sparse_alarm_openspec_scenario(wrong_outcome)
 
     def test_sparse_alarm_openspec_scenario_excludes_neighboring_outcomes(self):
         document = (
