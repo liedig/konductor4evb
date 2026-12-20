@@ -1114,8 +1114,23 @@ def test_runbook_distinguishes_automatic_and_operator_reservation_verification()
     ) in rollout
 
 
-def test_design_links_canonical_rollout_runbook_without_duplicate_procedure():
-    migration = DESIGN.read_text().split("## Migration Plan", 1)[1]
+def read_rollout_design(changes_dir=None):
+    changes_dir = changes_dir or REPO / "openspec/changes"
+    candidates = [
+        changes_dir / "tune-publish-path/design.md",
+        *sorted(
+            (changes_dir / "archive").glob("*-tune-publish-path/design.md"),
+            reverse=True,
+        ),
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate.read_text()
+    raise AssertionError("tune-publish-path design is neither active nor archived")
+
+
+def assert_design_links_canonical_rollout_runbook(design):
+    migration = design.split("## Migration Plan", 1)[1]
     migration = migration.split("## Open Questions", 1)[0]
     runbook_link = (
         "../../../docs/operations/service-quotas.md"
@@ -1127,18 +1142,42 @@ def test_design_links_canonical_rollout_runbook_without_duplicate_procedure():
     assert "release the new control-plane" not in migration
 
 
-def test_capacity_docs_use_coordinated_revocation_reservation():
+def assert_capacity_documents_use_coordinated_revocation_reservation(design, runbook):
     wording = (
         "`EntitlementStreamConsumerFunction` and `EntitlementCoverageSweepFunction` "
         "reserve `1` each, while `EntitlementRevocationWorkerFunction` reserves `2`"
     )
-    for document in (DESIGN, RUNBOOK):
-        text = document.read_text()
+    for text in (design, runbook):
         assert wording in text
         assert "204" in text
         assert "304" in text
         assert "203" not in text
         assert "303" not in text
+
+
+def test_design_links_canonical_rollout_runbook_without_duplicate_procedure():
+    assert_design_links_canonical_rollout_runbook(read_rollout_design())
+
+
+def test_capacity_docs_use_coordinated_revocation_reservation():
+    assert_capacity_documents_use_coordinated_revocation_reservation(
+        read_rollout_design(), RUNBOOK.read_text()
+    )
+
+
+def test_archived_design_preserves_rollout_and_capacity_assertions(tmp_path):
+    changes_dir = tmp_path / "changes"
+    archived = changes_dir / "archive/2026-12-20-tune-publish-path"
+    archived.mkdir(parents=True)
+    (archived / "design.md").write_text(read_rollout_design())
+
+    design = read_rollout_design(changes_dir)
+
+    assert not (changes_dir / "tune-publish-path/design.md").exists()
+    assert_design_links_canonical_rollout_runbook(design)
+    assert_capacity_documents_use_coordinated_revocation_reservation(
+        design, RUNBOOK.read_text()
+    )
 
 
 def test_runbook_uses_helper_and_documents_sparse_retry_periods():
