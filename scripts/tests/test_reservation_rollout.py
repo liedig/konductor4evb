@@ -44,6 +44,8 @@ operation = " ".join(args[:2])
 key = None
 if operation == "cloudformation describe-stack-resources":
     key = "discover:" + args[args.index("--logical-resource-id") + 1]
+elif operation == "cloudformation describe-stacks":
+    key = "stacks"
 elif operation == "cloudformation list-stack-resources":
     key = "list"
 elif operation == "lambda get-function-concurrency":
@@ -64,6 +66,8 @@ if key.startswith("discover:"):
     logical_id = key.split(":", 1)[1]
     assert args[args.index("--query") + 1] == "StackResources[0].PhysicalResourceId"
     value = scenario.get("discovery", {}).get(logical_id)
+elif key == "stacks":
+    value = json.dumps({"Stacks": []})
 elif key == "list":
     separator = "\n" if scenario.get("multiline") else "\t"
     value = separator.join(scenario.get("functions", []))

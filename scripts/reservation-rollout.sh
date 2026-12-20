@@ -45,6 +45,42 @@ reserved_concurrency() {
     --output text
 }
 
+template_admission_cap() {
+  # Previous validators predate the override; their fixed template value is authoritative.
+  awk '
+    /^  PublishEventsAdmissionFunction:$/ {
+      in_admission = 1
+      found_admission = 1
+      next
+    }
+    in_admission && /^  [^ ]/ {
+      in_admission = 0
+    }
+    in_admission && /^      ReservedConcurrentExecutions:/ {
+      if ($2 ~ /^[0-9]+$/) {
+        print $2
+        resolved = 1
+      } else {
+        dynamic = 1
+      }
+      exit
+    }
+    END {
+      if (resolved) exit 0
+      if (dynamic) {
+        print "Deployment template admission reservation is not a fixed number" > "/dev/stderr"
+        exit 1
+      }
+      if (found_admission) {
+        print "0"
+        exit 0
+      }
+      print "Deployment template does not declare PublishEventsAdmissionFunction" > "/dev/stderr"
+      exit 1
+    }
+  ' konductor-core-stack.yaml
+}
+
 configured_admission_cap() {
   local rendered
   local override
@@ -64,8 +100,7 @@ configured_admission_cap() {
         ;;
     esac
   done
-  echo "Deployment configuration did not render PublishAdmissionConcurrencyCap" >&2
-  return 1
+  template_admission_cap
 }
 
 release_reservation() {
