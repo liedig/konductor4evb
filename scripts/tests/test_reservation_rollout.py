@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -13,7 +14,6 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent.parent
 RUNBOOK = REPO / "docs/operations/service-quotas.md"
-DESIGN = REPO / "openspec/changes/tune-publish-path/design.md"
 HELPER = REPO / "scripts/reservation-rollout.sh"
 PREVIOUS_VERSION_REF = "474091cc274f38c92db957f55b594b9514d9e2d7"
 
@@ -198,6 +198,10 @@ def rollout(tmp_path):
     direct_make = direct_bin_dir / "make"
     direct_make.write_text(DEPLOY_MOCK)
     direct_make.chmod(direct_make.stat().st_mode | stat.S_IEXEC)
+    make_checkout = tmp_path / "make-checkout"
+    (make_checkout / "scripts").mkdir(parents=True)
+    shutil.copy2(REPO / "Makefile", make_checkout / "Makefile")
+    shutil.copy2(HELPER, make_checkout / "scripts" / HELPER.name)
     log = tmp_path / "calls.jsonl"
     log.touch()
     scenario = tmp_path / "scenario.json"
@@ -229,8 +233,8 @@ def rollout(tmp_path):
         working_directory=None,
         use_python_mock=True,
     ):
-        config_directory = working_directory or tmp_path
-        if config is not None:
+        if direct and config is not None:
+            config_directory = working_directory or tmp_path
             (config_directory / "konductor-platform.toml").write_text(config)
         run_env = env.copy()
         if use_python_mock:
@@ -269,7 +273,8 @@ def rollout(tmp_path):
                 f"MODE={mode}",
                 f"MAKE={bin_dir / 'mock-make'}",
             ]
-            cwd = REPO
+            cwd = make_checkout
+            (cwd / "konductor-platform.toml").write_text(config or "")
         return subprocess.run(
             command, cwd=cwd, env=run_env, capture_output=True, text=True
         )
@@ -680,6 +685,35 @@ def test_upgrade_releases_existing_reservation_then_deploys(rollout):
     )
 
 
+def test_make_rollout_ignores_maintainer_positive_admission_cap(
+    rollout, tmp_path, monkeypatch
+):
+    configure, run, calls = rollout
+    maintainer = tmp_path / "maintainer-checkout"
+    (maintainer / "scripts").mkdir(parents=True)
+    shutil.copy2(REPO / "Makefile", maintainer / "Makefile")
+    shutil.copy2(HELPER, maintainer / "scripts" / HELPER.name)
+    (maintainer / "konductor-platform.toml").write_text(
+        "publish_admission_concurrency_cap = 73\n"
+    )
+    monkeypatch.setattr(sys.modules[__name__], "REPO", maintainer)
+    configure(
+        discovery={
+            "PublishEventsAdmissionFunction": "admission",
+            "PublishEventsFunction": "delivery",
+            "OAuthAuthorizerFunction": "authorizer",
+        },
+        concurrency={"admission": [100, None, None], "delivery": [50], "authorizer": [10]},
+    )
+
+    result = run()
+
+    assert result.returncode == 0, result.stderr
+    assert "PublishEventsAdmissionFunction: None" in result.stdout
+    assert len(aws_calls(calls(), "lambda get-function-concurrency")) == 5
+    assert not aws_calls(calls(), "lambda put-function-concurrency")
+
+
 def test_upgrade_skips_delete_when_already_unreserved(rollout):
     configure, run, calls = rollout
     configure(
@@ -1080,8 +1114,23 @@ def test_runbook_distinguishes_automatic_and_operator_reservation_verification()
     ) in rollout
 
 
-def test_design_links_canonical_rollout_runbook_without_duplicate_procedure():
-    migration = DESIGN.read_text().split("## Migration Plan", 1)[1]
+def read_rollout_design(changes_dir=None):
+    changes_dir = changes_dir or REPO / "openspec/changes"
+    candidates = [
+        changes_dir / "tune-publish-path/design.md",
+        *sorted(
+            (changes_dir / "archive").glob("*-tune-publish-path/design.md"),
+            reverse=True,
+        ),
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate.read_text()
+    raise AssertionError("tune-publish-path design is neither active nor archived")
+
+
+def assert_design_links_canonical_rollout_runbook(design):
+    migration = design.split("## Migration Plan", 1)[1]
     migration = migration.split("## Open Questions", 1)[0]
     runbook_link = (
         "../../../docs/operations/service-quotas.md"
@@ -1093,18 +1142,115 @@ def test_design_links_canonical_rollout_runbook_without_duplicate_procedure():
     assert "release the new control-plane" not in migration
 
 
-def test_capacity_docs_use_coordinated_revocation_reservation():
+def assert_capacity_values(text, pattern, **expected):
+    match = re.search(pattern, " ".join(text.split()))
+    assert match is not None, f"missing capacity statement: {pattern}"
+    for group, expected_value in expected.items():
+        assert match.group(group) == expected_value
+
+
+def assert_design_capacity(design):
+    assert_capacity_values(
+        design,
+        r"Control-plane reservations total 150, delivery reserves 50, and entitlement "
+        r"enforcement reserves 4 by default, for (?P<budget>\d+) total; the Regional "
+        r"account quota must be at least (?P<quota>\d+) to retain Lambda's required "
+        r"100 unreserved executions",
+        budget="204",
+        quota="304",
+    )
+
+
+def assert_runbook_capacity(runbook):
+    assert_capacity_values(
+        runbook,
+        r"The default reserved-concurrency budget is "
+        r"\*\*15 × 10 \+ 50 \+ 1 \+ 2 \+ 1 = (?P<budget>\d+)\*\*",
+        budget="204",
+    )
+    assert_capacity_values(
+        runbook,
+        r"The minimum Regional quota is "
+        r"\*\*(?P<budget>\d+) \+ 100 = (?P<quota>\d+)\*\*",
+        budget="204",
+        quota="304",
+    )
+
+
+def assert_capacity_documents_use_coordinated_revocation_reservation(design, runbook):
     wording = (
         "`EntitlementStreamConsumerFunction` and `EntitlementCoverageSweepFunction` "
         "reserve `1` each, while `EntitlementRevocationWorkerFunction` reserves `2`"
     )
-    for document in (DESIGN, RUNBOOK):
-        text = document.read_text()
+    for text in (design, runbook):
         assert wording in text
-        assert "204" in text
-        assert "304" in text
-        assert "203" not in text
-        assert "303" not in text
+    assert_design_capacity(design)
+    assert_runbook_capacity(runbook)
+
+
+def capacity_document(document_name):
+    if document_name == "design":
+        return read_rollout_design(), assert_design_capacity
+    return RUNBOOK.read_text(), assert_runbook_capacity
+
+
+CAPACITY_MUTATIONS = {
+    "design": {
+        "budget": ("for 204 total", "for 205 total"),
+        "quota": ("at least 304", "at least 305"),
+    },
+    "runbook": {
+        "budget": (
+            "15 × 10 + 50 + 1 + 2 + 1 = 204",
+            "15 × 10 + 50 + 1 + 2 + 1 = 205",
+        ),
+        "quota": ("204 + 100 = 304", "204 + 100 = 305"),
+    },
+}
+
+
+def test_design_links_canonical_rollout_runbook_without_duplicate_procedure():
+    assert_design_links_canonical_rollout_runbook(read_rollout_design())
+
+
+def test_capacity_docs_use_coordinated_revocation_reservation():
+    assert_capacity_documents_use_coordinated_revocation_reservation(
+        read_rollout_design(), RUNBOOK.read_text()
+    )
+
+
+def test_archived_design_preserves_rollout_and_capacity_assertions(tmp_path):
+    changes_dir = tmp_path / "changes"
+    archived = changes_dir / "archive/2026-12-20-tune-publish-path"
+    archived.mkdir(parents=True)
+    (archived / "design.md").write_text(read_rollout_design())
+
+    design = read_rollout_design(changes_dir)
+
+    assert not (changes_dir / "tune-publish-path/design.md").exists()
+    assert_design_links_canonical_rollout_runbook(design)
+    assert_capacity_documents_use_coordinated_revocation_reservation(
+        design, RUNBOOK.read_text()
+    )
+
+
+@pytest.mark.parametrize("document_name", ["design", "runbook"])
+def test_capacity_checks_ignore_unrelated_dates_and_numbers(document_name):
+    text, assert_capacity = capacity_document(document_name)
+
+    assert_capacity(text + "\n\nHistorical 2038 review mentions 303 unrelated hosts.")
+
+
+@pytest.mark.parametrize("document_name", ["design", "runbook"])
+@pytest.mark.parametrize("statement", ["budget", "quota"])
+def test_capacity_checks_reject_incorrect_explicit_values(document_name, statement):
+    text, assert_capacity = capacity_document(document_name)
+    original, replacement = CAPACITY_MUTATIONS[document_name][statement]
+    mutated = text.replace(original, replacement, 1)
+
+    assert mutated != text
+    with pytest.raises(AssertionError):
+        assert_capacity(mutated)
 
 
 def test_runbook_uses_helper_and_documents_sparse_retry_periods():
