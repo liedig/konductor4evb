@@ -18,6 +18,7 @@ fi
 
 MAKE=${MAKE:-make}
 STACK_NAME=konductor-core
+ROLLBACK_RESERVATIONS=()
 
 physical_id() {
   local logical_id=$1
@@ -45,17 +46,26 @@ reserved_concurrency() {
 }
 
 configured_admission_cap() {
-  python3 - <<'PY'
-import tomllib
-from pathlib import Path
-
-try:
-    config = tomllib.loads(Path("konductor-platform.toml").read_text())
-except FileNotFoundError:
-    print(0)
-else:
-    print(config.get("publish_admission_concurrency_cap", 0))
-PY
+  local rendered
+  local override
+  local -a overrides
+  if ! rendered=$(python3 scripts/validate-config.py \
+    --region "$AWS_REGION" \
+    --skip-aws-checks \
+    --render); then
+    return 1
+  fi
+  read -r -a overrides <<< "$rendered"
+  for override in "${overrides[@]}"; do
+    case "$override" in
+      PublishAdmissionConcurrencyCap=*)
+        printf '%s\n' "${override#*=}"
+        return 0
+        ;;
+    esac
+  done
+  echo "Deployment configuration did not render PublishAdmissionConcurrencyCap" >&2
+  return 1
 }
 
 release_reservation() {
@@ -66,6 +76,7 @@ release_reservation() {
     echo "Failed to read reserved concurrency for $function_name" >&2
     return 1
   fi
+  RELEASED_RESERVATION=$reserved
   if [ "$configured_cap" != "0" ] && [ "$reserved" = "$configured_cap" ]; then
     return 0
   fi
@@ -85,13 +96,42 @@ release_reservation() {
   fi
 }
 
+restore_reservation() {
+  local function_name=$1
+  local expected=$2
+  local label=$3
+  local reserved
+  if ! reserved=$(reserved_concurrency "$function_name"); then
+    echo "Failed to verify $label after deployment" >&2
+    return 1
+  fi
+  if [ "$reserved" != "$expected" ]; then
+    if ! aws lambda put-function-concurrency \
+      --function-name "$function_name" \
+      --reserved-concurrent-executions "$expected"; then
+      echo "Failed to restore $label reservation $expected after deployment" >&2
+      return 1
+    fi
+    if ! reserved=$(reserved_concurrency "$function_name"); then
+      echo "Failed to verify restored $label reservation after deployment" >&2
+      return 1
+    fi
+  fi
+  if [ "$reserved" != "$expected" ]; then
+    echo "Expected $label reservation $expected after deployment, found $reserved" >&2
+    return 1
+  fi
+  printf '%s: %s\n' "$label" "$reserved"
+}
+
 "$MAKE" validate-config
 
+if ! ADMISSION_CAP=$(configured_admission_cap); then
+  echo "Failed to read the configured admission concurrency cap" >&2
+  exit 1
+fi
+
 if [ "$MODE" = "upgrade" ]; then
-  if ! ADMISSION_CAP=$(configured_admission_cap); then
-    echo "Failed to read the configured admission concurrency cap" >&2
-    exit 1
-  fi
   ADMISSION_FUNCTION=$(physical_id PublishEventsAdmissionFunction)
   release_reservation "$ADMISSION_FUNCTION" "$ADMISSION_CAP"
 else
@@ -109,6 +149,7 @@ else
   read -r -a FUNCTIONS <<< "${CORE_FUNCTIONS//$'\n'/ }"
   for FUNCTION_NAME in "${FUNCTIONS[@]}"; do
     release_reservation "$FUNCTION_NAME"
+    ROLLBACK_RESERVATIONS+=("$RELEASED_RESERVATION")
   done
 fi
 
@@ -151,5 +192,31 @@ else
     echo "Failed to verify admission reservation after rollback" >&2
     exit 1
   fi
+  if [ "$RESERVED" != "$ADMISSION_CAP" ] && [ "$ADMISSION_CAP" != "0" ]; then
+    if ! aws lambda put-function-concurrency \
+      --function-name "$ADMISSION_FUNCTION" \
+      --reserved-concurrent-executions "$ADMISSION_CAP"; then
+      echo "Failed to restore admission reservation $ADMISSION_CAP after rollback" >&2
+      exit 1
+    fi
+    if ! RESERVED=$(reserved_concurrency "$ADMISSION_FUNCTION"); then
+      echo "Failed to verify restored admission reservation after rollback" >&2
+      exit 1
+    fi
+  fi
+  if [ "$ADMISSION_CAP" != "0" ] && [ "$RESERVED" != "$ADMISSION_CAP" ]; then
+    echo "Expected admission reservation $ADMISSION_CAP after rollback, found $RESERVED" >&2
+    exit 1
+  fi
   printf 'PublishEventsAdmissionFunction: %s\n' "$RESERVED"
+  for INDEX in "${!FUNCTIONS[@]}"; do
+    FUNCTION_NAME=${FUNCTIONS[$INDEX]}
+    if [ "$FUNCTION_NAME" = "$ADMISSION_FUNCTION" ]; then
+      continue
+    fi
+    EXPECTED_RESERVATION=${ROLLBACK_RESERVATIONS[$INDEX]}
+    if [ "$EXPECTED_RESERVATION" != "None" ]; then
+      restore_reservation "$FUNCTION_NAME" "$EXPECTED_RESERVATION" "$FUNCTION_NAME"
+    fi
+  done
 fi

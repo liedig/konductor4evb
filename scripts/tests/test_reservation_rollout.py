@@ -81,10 +81,10 @@ elif key.startswith("concurrency:"):
         state[function_name] = values
     state_path.write_text(json.dumps(state))
 elif key.startswith("put:"):
-    if scenario.get("stateful"):
-        function_name = key.split(":", 1)[1]
-        state[function_name] = args[args.index("--reserved-concurrent-executions") + 1]
-        state_path.write_text(json.dumps(state))
+    function_name = key.split(":", 1)[1]
+    reservation = args[args.index("--reserved-concurrent-executions") + 1]
+    state[function_name] = reservation if scenario.get("stateful") else [reservation]
+    state_path.write_text(json.dumps(state))
     value = ""
 else:
     if scenario.get("stateful"):
@@ -224,18 +224,18 @@ def rollout(tmp_path):
         if config is not None:
             (tmp_path / "konductor-platform.toml").write_text(config)
         run_env = env.copy()
+        python_mock = bin_dir / "python3"
+        python_mock.write_text(
+            PYTHON_MOCK.replace(
+                "#!/usr/bin/env python3", f"#!{sys.executable}", 1
+            )
+        )
+        python_mock.chmod(python_mock.stat().st_mode | stat.S_IEXEC)
+        run_env["REAL_PYTHON"] = sys.executable
         if stack_name is not None:
             run_env["STACK_NAME"] = stack_name
         if direct:
             run_env["PATH"] = f"{direct_bin_dir}:{run_env['PATH']}"
-            python_mock = bin_dir / "python3"
-            python_mock.write_text(
-                PYTHON_MOCK.replace(
-                    "#!/usr/bin/env python3", f"#!{sys.executable}", 1
-                )
-            )
-            python_mock.chmod(python_mock.stat().st_mode | stat.S_IEXEC)
-            run_env["REAL_PYTHON"] = sys.executable
             if real_deploy:
                 direct_make.write_text(REAL_DEPLOY_MAKE)
                 sam_mock = bin_dir / "sam"
