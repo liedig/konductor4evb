@@ -41,6 +41,14 @@ def load_template():
     return yaml.load(TEMPLATE.read_text(), Loader=CfnLoader)
 
 
+def openspec_scenario(document, title):
+    scenario = document.split(f"#### Scenario: {title}", 1)[1]
+    scenario = scenario.split("\n#### Scenario:", 1)[0].split("\n### Requirement:", 1)[0]
+    return scenario.replace("\n- **THEN**", " **THEN**").replace(
+        "\n- **AND THEN**", " **AND THEN**"
+    )
+
+
 def getatt(logical_id, attribute):
     return {"Fn::GetAtt": [logical_id, attribute]}
 
@@ -341,10 +349,13 @@ class PublishPathTemplateTest(unittest.TestCase):
                 "`publishdeliveryretryalarm`",
             ),
             "OpenSpec event-publishing spec": (
-                (
-                    REPO
-                    / "openspec/changes/tune-publish-path/specs/event-publishing/spec.md"
-                ).read_text(),
+                openspec_scenario(
+                    (
+                        REPO
+                        / "openspec/changes/tune-publish-path/specs/event-publishing/spec.md"
+                    ).read_text(),
+                    "Sparse delivery retry periods raise an alarm",
+                ),
                 "- **when** delivery reports at least one publish message for retry",
             ),
         }
@@ -361,6 +372,38 @@ class PublishPathTemplateTest(unittest.TestCase):
         self.assert_sparse_alarm_wording(
             document, "the retry alarm requires retries"
         )
+
+    def test_sparse_alarm_openspec_scenario_rejects_consecutive_periods(self):
+        scenario = openspec_scenario(
+            (
+                REPO
+                / "openspec/changes/tune-publish-path/specs/event-publishing/spec.md"
+            ).read_text(),
+            "Sparse delivery retry periods raise an alarm",
+        )
+        contradictory = scenario.replace(
+            "after evaluating the two periods containing retries",
+            "after evaluating two consecutive periods containing retries",
+        )
+        self.assertNotEqual(contradictory, scenario)
+        with self.assertRaises(AssertionError):
+            self.assert_sparse_alarm_wording(
+                contradictory,
+                "- **when** delivery reports at least one publish message for retry",
+            )
+
+    def test_sparse_alarm_openspec_scenario_excludes_neighboring_outcomes(self):
+        document = (
+            "#### Scenario: Sparse delivery retry periods raise an alarm\n"
+            "- **WHEN** the second period has no retry data\n"
+            "- **THEN** missing periods may be skipped\n\n"
+            "#### Scenario: Neighboring outcome\n"
+            "- **THEN** two consecutive periods are required"
+        )
+        scenario = openspec_scenario(
+            document, "Sparse delivery retry periods raise an alarm"
+        )
+        self.assert_sparse_alarm_wording(scenario, "- **when** the second period")
 
     def test_sparse_alarm_wording_requires_an_explanation_in_the_alarm_passage(self):
         document = (
