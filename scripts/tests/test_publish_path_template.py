@@ -392,6 +392,45 @@ class PublishPathTemplateTest(unittest.TestCase):
                 "- **when** delivery reports at least one publish message for retry",
             )
 
+    def test_sparse_alarm_openspec_scenario_rejects_deleted_outcome(self):
+        scenario = openspec_scenario(
+            (
+                REPO
+                / "openspec/changes/tune-publish-path/specs/event-publishing/spec.md"
+            ).read_text(),
+            "Sparse delivery retry periods raise an alarm",
+        )
+        deleted_outcome = scenario.replace(
+            " **THEN** the publish delivery retry alarm SHALL enter the alarm state "
+            "after evaluating the two periods containing retries",
+            "",
+        )
+        self.assertNotEqual(deleted_outcome, scenario)
+        with self.assertRaises(AssertionError):
+            self.assert_sparse_alarm_wording(
+                deleted_outcome,
+                "- **when** delivery reports at least one publish message for retry",
+            )
+
+    def test_sparse_alarm_openspec_scenario_rejects_wrong_outcome(self):
+        scenario = openspec_scenario(
+            (
+                REPO
+                / "openspec/changes/tune-publish-path/specs/event-publishing/spec.md"
+            ).read_text(),
+            "Sparse delivery retry periods raise an alarm",
+        )
+        wrong_outcome = scenario.replace(
+            "the publish delivery retry alarm SHALL enter the alarm state",
+            "the publish delivery retry alarm SHALL remain in the OK state",
+        )
+        self.assertNotEqual(wrong_outcome, scenario)
+        with self.assertRaises(AssertionError):
+            self.assert_sparse_alarm_wording(
+                wrong_outcome,
+                "- **when** delivery reports at least one publish message for retry",
+            )
+
     def test_sparse_alarm_openspec_scenario_excludes_neighboring_outcomes(self):
         document = (
             "#### Scenario: Sparse delivery retry periods raise an alarm\n"
