@@ -198,6 +198,10 @@ def rollout(tmp_path):
     direct_make = direct_bin_dir / "make"
     direct_make.write_text(DEPLOY_MOCK)
     direct_make.chmod(direct_make.stat().st_mode | stat.S_IEXEC)
+    make_checkout = tmp_path / "make-checkout"
+    (make_checkout / "scripts").mkdir(parents=True)
+    shutil.copy2(REPO / "Makefile", make_checkout / "Makefile")
+    shutil.copy2(HELPER, make_checkout / "scripts" / HELPER.name)
     log = tmp_path / "calls.jsonl"
     log.touch()
     scenario = tmp_path / "scenario.json"
@@ -229,8 +233,8 @@ def rollout(tmp_path):
         working_directory=None,
         use_python_mock=True,
     ):
-        config_directory = working_directory or tmp_path
-        if config is not None:
+        if direct and config is not None:
+            config_directory = working_directory or tmp_path
             (config_directory / "konductor-platform.toml").write_text(config)
         run_env = env.copy()
         if use_python_mock:
@@ -269,7 +273,8 @@ def rollout(tmp_path):
                 f"MODE={mode}",
                 f"MAKE={bin_dir / 'mock-make'}",
             ]
-            cwd = REPO
+            cwd = make_checkout
+            (cwd / "konductor-platform.toml").write_text(config or "")
         return subprocess.run(
             command, cwd=cwd, env=run_env, capture_output=True, text=True
         )
@@ -678,6 +683,35 @@ def test_upgrade_releases_existing_reservation_then_deploys(rollout):
         and call["default_region"] == "ap-southeast-2"
         for call in calls()
     )
+
+
+def test_make_rollout_ignores_maintainer_positive_admission_cap(
+    rollout, tmp_path, monkeypatch
+):
+    configure, run, calls = rollout
+    maintainer = tmp_path / "maintainer-checkout"
+    (maintainer / "scripts").mkdir(parents=True)
+    shutil.copy2(REPO / "Makefile", maintainer / "Makefile")
+    shutil.copy2(HELPER, maintainer / "scripts" / HELPER.name)
+    (maintainer / "konductor-platform.toml").write_text(
+        "publish_admission_concurrency_cap = 73\n"
+    )
+    monkeypatch.setattr(sys.modules[__name__], "REPO", maintainer)
+    configure(
+        discovery={
+            "PublishEventsAdmissionFunction": "admission",
+            "PublishEventsFunction": "delivery",
+            "OAuthAuthorizerFunction": "authorizer",
+        },
+        concurrency={"admission": [100, None, None], "delivery": [50], "authorizer": [10]},
+    )
+
+    result = run()
+
+    assert result.returncode == 0, result.stderr
+    assert "PublishEventsAdmissionFunction: None" in result.stdout
+    assert len(aws_calls(calls(), "lambda get-function-concurrency")) == 5
+    assert not aws_calls(calls(), "lambda put-function-concurrency")
 
 
 def test_upgrade_skips_delete_when_already_unreserved(rollout):
