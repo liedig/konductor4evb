@@ -74,19 +74,40 @@ class OpenApiContractTest(unittest.TestCase):
             },
         )
 
-    def test_postman_publish_request_inherits_collection_oauth(self):
-        guide = (REPO / "docs" / "guides" / "api-clients.md").read_text()
+    def assert_postman_publish_request_inherits_collection_oauth(self, guide):
         postman = guide.split("## Using Postman", 1)[1]
 
         for instruction in (
             "POST /publish",
             "Authorization",
-            "Inherit auth from parent",
+            "Change **Auth Type** from **API Key** to **Inherit auth from parent**.",
             "API-key placeholder",
             "collection's Cognito OAuth access token",
         ):
-            with self.subTest(instruction=instruction):
-                self.assertIn(instruction, postman)
+            self.assertIn(instruction, postman)
+
+    def test_postman_publish_request_inherits_collection_oauth(self):
+        guide = (REPO / "docs" / "guides" / "api-clients.md").read_text()
+        self.assert_postman_publish_request_inherits_collection_oauth(guide)
+
+    def test_postman_publish_auth_instruction_rejects_deletion_and_reversal(self):
+        guide = (REPO / "docs" / "guides" / "api-clients.md").read_text()
+        instruction = (
+            "Change **Auth Type** from **API Key** to **Inherit auth from parent**."
+        )
+        reversed_instruction = (
+            "Change **Auth Type** from **Inherit auth from parent** to **API Key**."
+        )
+        mutations = {
+            "deleted": guide.replace(instruction, ""),
+            "reversed": guide.replace(instruction, reversed_instruction),
+        }
+        for name, mutated_guide in mutations.items():
+            with self.subTest(mutation=name):
+                with self.assertRaises(AssertionError):
+                    self.assert_postman_publish_request_inherits_collection_oauth(
+                        mutated_guide
+                    )
 
     def test_sam_transform_preserves_publish_and_management_authorizer_separation(self):
         auth = self.template["Resources"]["KonductorOAuthApi"]["Properties"]["Auth"]
