@@ -1064,6 +1064,22 @@ def test_changelog_notes_noop_deployment_and_admission_recovery():
     assert "missing positive admission reservation" in entry
     assert "[service quotas](docs/operations/service-quotas.md)" in entry
 
+def test_runbook_distinguishes_automatic_and_operator_reservation_verification():
+    rollout = RUNBOOK.read_text().split(
+        "## Upgrade and rollback without temporary Lambda reservation headroom", 1
+    )[1]
+    rollout = " ".join(rollout.split("## Other platform-account limits", 1)[0].split())
+
+    assert (
+        "automatically verifies admission's configured reservation and prints the "
+        "delivery and management OAuth authorizer reservations"
+    ) in rollout
+    assert (
+        "Confirm the latter two match the configured values "
+        "(`50` and `10` by default)"
+    ) in rollout
+
+
 def test_design_links_canonical_rollout_runbook_without_duplicate_procedure():
     migration = DESIGN.read_text().split("## Migration Plan", 1)[1]
     migration = migration.split("## Open Questions", 1)[0]

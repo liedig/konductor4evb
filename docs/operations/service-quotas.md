@@ -338,9 +338,10 @@ make reservation-rollout MODE=upgrade
 
 The target validates the tuned configuration, releases admission's old
 reservation unless it already matches a nonzero configured cap, verifies any
-required removal, and deploys the tuned version. It then verifies and prints
-admission's configured reservation plus the delivery and management OAuth
-authorizer reservations. With default settings these are `None`, `50`, and
+required removal, and deploys the tuned version. It then automatically verifies
+admission's configured reservation and prints the delivery and management OAuth
+authorizer reservations. Confirm the latter two match the configured values
+(`50` and `10` by default). With default settings these are `None`, `50`, and
 `10`. After a successful deployment, including an empty change set, the helper
 explicitly restores a missing or different positive admission reservation and
 reads it back before reporting success. A reconciliation failure stops the
