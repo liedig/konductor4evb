@@ -15,6 +15,7 @@ REPO = Path(__file__).resolve().parent.parent.parent
 RUNBOOK = REPO / "docs/operations/service-quotas.md"
 DESIGN = REPO / "openspec/changes/tune-publish-path/design.md"
 HELPER = REPO / "scripts/reservation-rollout.sh"
+PREVIOUS_VERSION_REF = "474091cc274f38c92db957f55b594b9514d9e2d7"
 
 AWS_MOCK = r'''#!/usr/bin/env python3
 import json
@@ -43,6 +44,8 @@ operation = " ".join(args[:2])
 key = None
 if operation == "cloudformation describe-stack-resources":
     key = "discover:" + args[args.index("--logical-resource-id") + 1]
+elif operation == "cloudformation describe-stacks":
+    key = "stacks"
 elif operation == "cloudformation list-stack-resources":
     key = "list"
 elif operation == "lambda get-function-concurrency":
@@ -63,6 +66,8 @@ if key.startswith("discover:"):
     logical_id = key.split(":", 1)[1]
     assert args[args.index("--query") + 1] == "StackResources[0].PhysicalResourceId"
     value = scenario.get("discovery", {}).get(logical_id)
+elif key == "stacks":
+    value = json.dumps({"Stacks": []})
 elif key == "list":
     separator = "\n" if scenario.get("multiline") else "\t"
     value = separator.join(scenario.get("functions", []))
@@ -81,10 +86,10 @@ elif key.startswith("concurrency:"):
         state[function_name] = values
     state_path.write_text(json.dumps(state))
 elif key.startswith("put:"):
-    if scenario.get("stateful"):
-        function_name = key.split(":", 1)[1]
-        state[function_name] = args[args.index("--reserved-concurrent-executions") + 1]
-        state_path.write_text(json.dumps(state))
+    function_name = key.split(":", 1)[1]
+    reservation = args[args.index("--reserved-concurrent-executions") + 1]
+    state[function_name] = reservation if scenario.get("stateful") else [reservation]
+    state_path.write_text(json.dumps(state))
     value = ""
 else:
     if scenario.get("stateful"):
@@ -139,11 +144,24 @@ if sys.argv[1:] == ["deploy-core"]:
 '''
 
 PYTHON_MOCK = r'''#!/usr/bin/env python3
+import json
 import os
 import sys
+import tomllib
+from pathlib import Path
 
 if len(sys.argv) > 1 and sys.argv[1].endswith("scripts/validate-config.py"):
-    print("PublishAdmissionConcurrencyCap=50")
+    scenario = json.loads(Path(os.environ["MOCK_SCENARIO"]).read_text())
+    if "rendered_admission_cap" in scenario:
+        cap = scenario["rendered_admission_cap"]
+    else:
+        try:
+            config = tomllib.loads(Path("konductor-platform.toml").read_text())
+        except FileNotFoundError:
+            cap = 0
+        else:
+            cap = config.get("publish_admission_concurrency_cap", 0)
+    print(f"PublishAdmissionConcurrencyCap={cap}")
     sys.exit(0)
 python = os.environ["REAL_PYTHON"]
 os.execv(python, [python, *sys.argv[1:]])
@@ -207,34 +225,42 @@ def rollout(tmp_path):
         config=None,
         stack_name=None,
         real_deploy=False,
+        repository=REPO,
+        working_directory=None,
+        use_python_mock=True,
     ):
+        config_directory = working_directory or tmp_path
         if config is not None:
-            (tmp_path / "konductor-platform.toml").write_text(config)
+            (config_directory / "konductor-platform.toml").write_text(config)
         run_env = env.copy()
+        if use_python_mock:
+            python_mock = bin_dir / "python3"
+            python_mock.write_text(
+                PYTHON_MOCK.replace(
+                    "#!/usr/bin/env python3", f"#!{sys.executable}", 1
+                )
+            )
+            python_mock.chmod(python_mock.stat().st_mode | stat.S_IEXEC)
+        run_env["REAL_PYTHON"] = sys.executable
         if stack_name is not None:
             run_env["STACK_NAME"] = stack_name
         if direct:
             run_env["PATH"] = f"{direct_bin_dir}:{run_env['PATH']}"
             if real_deploy:
                 direct_make.write_text(REAL_DEPLOY_MAKE)
-                for name, body in (("python3", PYTHON_MOCK), ("sam", SAM_MOCK)):
-                    executable = bin_dir / name
-                    if name == "python3":
-                        body = body.replace(
-                            "#!/usr/bin/env python3", f"#!{sys.executable}", 1
-                        )
-                    executable.write_text(body)
-                    executable.chmod(executable.stat().st_mode | stat.S_IEXEC)
+                sam_mock = bin_dir / "sam"
+                sam_mock.write_text(SAM_MOCK)
+                sam_mock.chmod(sam_mock.stat().st_mode | stat.S_IEXEC)
                 build_stub = tmp_path / "build-stub.mk"
                 build_stub.write_text("render-stages lambda-binaries build:\n\t@:\n")
                 run_env.update(
                     REAL_MAKE=shutil.which("make"),
                     REAL_PYTHON=sys.executable,
-                    ROLLOUT_REPOSITORY=str(REPO),
+                    ROLLOUT_REPOSITORY=str(repository),
                     MOCK_BUILD_STUB=str(build_stub),
                 )
             command = [str(helper), mode]
-            cwd = tmp_path
+            cwd = working_directory or tmp_path
         else:
             command = [
                 "make",
@@ -265,6 +291,35 @@ def aws_calls(calls, operation=None):
 
 def deployed(calls):
     return any(call["kind"] == "make" and call["args"] == ["deploy-core"] for call in calls)
+
+
+def write_previous_checkout(path, reserve_admission):
+    for relative_path in (
+        "Makefile",
+        "konductor-core-stack.yaml",
+        "samconfig-core.toml",
+        "scripts/validate-config.py",
+    ):
+        content = subprocess.check_output(
+            ["git", "show", f"{PREVIOUS_VERSION_REF}:{relative_path}"],
+            cwd=REPO,
+            text=True,
+        )
+        if relative_path == "konductor-core-stack.yaml" and not reserve_admission:
+            lines = content.splitlines(keepends=True)
+            admission = lines.index("  PublishEventsAdmissionFunction:\n")
+            reservation = lines.index(
+                "      ReservedConcurrentExecutions: 100\n", admission
+            )
+            del lines[reservation]
+            content = "".join(lines)
+        target = path / relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+    (path / "konductor-platform.toml").write_text(
+        'organization = "acme"\n'
+        'aws_organization_arn = "arn:aws:organizations::123456789012:organization/o-abc123def4"\n'
+    )
 
 
 def test_make_dry_run_never_executes_rollout_helper(tmp_path):
@@ -320,8 +375,12 @@ def test_rollout_forwards_non_default_make_executable(tmp_path):
 
     bin_dir = tmp_path / "isolated-bin"
     bin_dir.mkdir()
-    for name in ("bash", "python3"):
-        (bin_dir / name).symlink_to(shutil.which(name))
+    (bin_dir / "bash").symlink_to(shutil.which("bash"))
+    python_mock = bin_dir / "python3"
+    python_mock.write_text(
+        PYTHON_MOCK.replace("#!/usr/bin/env python3", f"#!{sys.executable}", 1)
+    )
+    python_mock.chmod(0o755)
     aws = bin_dir / "aws"
     aws.write_text(AWS_MOCK)
     aws.chmod(0o755)
@@ -351,6 +410,7 @@ def test_rollout_forwards_non_default_make_executable(tmp_path):
             "MOCK_SCENARIO": str(scenario),
             "MOCK_STATE": str(tmp_path / "state.json"),
             "MOCK_MAKE_TARGET_LOG": str(target_log),
+            "REAL_PYTHON": sys.executable,
         },
         capture_output=True,
         text=True,
@@ -764,6 +824,245 @@ def test_saved_helper_supports_rollback_after_checkout(rollout, tmp_path):
     assert "ROLLOUT_HELPER" not in makefile
     assert "./scripts/reservation-rollout.sh" in target
 
+
+def test_noop_rollback_restores_all_released_reservations_through_deploy_core(rollout, tmp_path):
+    configure, run, calls = rollout
+    configure(
+        stateful=True,
+        empty_change_set=True,
+        rendered_admission_cap=50,
+        discovery={"PublishEventsAdmissionFunction": "admission"},
+        functions=["admission", "delivery", "authorizer"],
+        concurrency={"admission": [50], "delivery": [50], "authorizer": [10]},
+    )
+
+    result = run("rollback", direct=True, real_deploy=True, config="")
+
+    assert result.returncode == 0, result.stderr
+    restores = aws_calls(calls(), "lambda put-function-concurrency")
+    restored = {
+        call["args"][call["args"].index("--function-name") + 1]:
+        call["args"][call["args"].index("--reserved-concurrent-executions") + 1]
+        for call in restores
+    }
+    assert restored == {"admission": "50", "delivery": "50", "authorizer": "10"}
+    final_reads = {
+        name: [
+            call for call in aws_calls(calls(), "lambda get-function-concurrency")
+            if call["args"][call["args"].index("--function-name") + 1] == name
+        ][-1]
+        for name in restored
+    }
+    for name, final_read in final_reads.items():
+        restore = next(
+            call for call in restores
+            if call["args"][call["args"].index("--function-name") + 1] == name
+        )
+        assert calls().index(restore) < calls().index(final_read)
+    assert json.loads((tmp_path / "state.json").read_text()) == restored
+    assert "PublishEventsAdmissionFunction: 50" in result.stdout
+
+
+def test_noop_upgrade_uses_configuration_authority_for_positive_admission(rollout):
+    configure, run, calls = rollout
+    configure(
+        stateful=True,
+        empty_change_set=True,
+        rendered_admission_cap=73,
+        discovery={
+            "PublishEventsAdmissionFunction": "admission",
+            "PublishEventsFunction": "delivery",
+            "OAuthAuthorizerFunction": "authorizer",
+        },
+        concurrency={"admission": [None], "delivery": [50], "authorizer": [10]},
+    )
+
+    result = run(direct=True, real_deploy=True, config="")
+
+    assert result.returncode == 0, result.stderr
+    restores = aws_calls(calls(), "lambda put-function-concurrency")
+    assert len(restores) == 1
+    assert restores[0]["args"][
+        restores[0]["args"].index("--reserved-concurrent-executions") + 1
+    ] == "73"
+    assert "PublishEventsAdmissionFunction: 73" in result.stdout
+
+
+def test_saved_helper_rollback_uses_configuration_authority(rollout, tmp_path):
+    configure, run, calls = rollout
+    saved_helper = tmp_path / "previous-rollout-helper"
+    saved_helper.write_text(HELPER.read_text())
+    saved_helper.chmod(0o755)
+    configure(
+        stateful=True,
+        empty_change_set=True,
+        rendered_admission_cap=50,
+        discovery={"PublishEventsAdmissionFunction": "admission"},
+        functions=["admission"],
+        concurrency={"admission": [None]},
+    )
+
+    result = run(
+        "rollback", helper=saved_helper, direct=True, real_deploy=True, config=""
+    )
+
+    assert result.returncode == 0, result.stderr
+    restores = aws_calls(calls(), "lambda put-function-concurrency")
+    assert len(restores) == 1
+    assert restores[0]["args"][
+        restores[0]["args"].index("--reserved-concurrent-executions") + 1
+    ] == "50"
+    assert "PublishEventsAdmissionFunction: 50" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("reserve_admission", "expected_reservation"),
+    [(True, "100"), (False, "None")],
+)
+def test_saved_helper_rollback_uses_real_previous_template(
+    rollout, tmp_path, reserve_admission, expected_reservation
+):
+    configure, run, calls = rollout
+    previous = tmp_path / "previous"
+    write_previous_checkout(previous, reserve_admission)
+    saved_helper = tmp_path / "previous-rollout-helper"
+    saved_helper.write_text(HELPER.read_text())
+    saved_helper.chmod(0o755)
+    rendered = subprocess.run(
+        [
+            sys.executable,
+            "scripts/validate-config.py",
+            "--region",
+            "ap-southeast-2",
+            "--skip-aws-checks",
+            "--render",
+        ],
+        cwd=previous,
+        capture_output=True,
+        text=True,
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    assert "PublishAdmissionConcurrencyCap=" not in rendered.stdout
+    configure(
+        stateful=True,
+        discovery={"PublishEventsAdmissionFunction": "admission"},
+        functions=["admission"],
+        concurrency={"admission": [None]},
+    )
+
+    result = run(
+        "rollback",
+        helper=saved_helper,
+        direct=True,
+        real_deploy=True,
+        repository=previous,
+        working_directory=previous,
+        use_python_mock=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert deployed(calls())
+    restores = aws_calls(calls(), "lambda put-function-concurrency")
+    restored_values = [
+        call["args"][
+            call["args"].index("--reserved-concurrent-executions") + 1
+        ]
+        for call in restores
+    ]
+    assert restored_values == (
+        [expected_reservation] if reserve_admission else []
+    )
+    assert f"PublishEventsAdmissionFunction: {expected_reservation}" in result.stdout
+    expected_state = expected_reservation if reserve_admission else None
+    assert json.loads((tmp_path / "state.json").read_text())["admission"] == expected_state
+    if reserve_admission:
+        admission_reads = aws_calls(calls(), "lambda get-function-concurrency")
+        assert calls().index(restores[0]) < calls().index(admission_reads[-1])
+
+
+def test_rollout_forwards_make_path_with_apostrophe_and_spaces(tmp_path):
+    make = shutil.which("make")
+    if shutil.which("xcrun"):
+        make = subprocess.run(
+            ["xcrun", "-f", "make"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+    custom_make = tmp_path / "custom toolchain's" / "gnu make"
+    custom_make.parent.mkdir()
+    custom_make.symlink_to(make)
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy2(HELPER, scripts / HELPER.name)
+    (tmp_path / "Makefile").write_text(
+        f"include {REPO / 'Makefile'}\n"
+        "render-stages lambda-binaries build:\n\t@:\n"
+        "validate-config:\n"
+        "\t@printf '%s\\n' validate-config >> \"$$MOCK_MAKE_TARGET_LOG\"\n"
+        "deploy-core:\n"
+        "\t@printf '%s\\n' deploy-core >> \"$$MOCK_MAKE_TARGET_LOG\"\n"
+    )
+    bin_dir = tmp_path / "isolated-bin"
+    bin_dir.mkdir()
+    (bin_dir / "bash").symlink_to(shutil.which("bash"))
+    python_mock = bin_dir / "python3"
+    python_mock.write_text(
+        PYTHON_MOCK.replace("#!/usr/bin/env python3", f"#!{sys.executable}", 1)
+    )
+    python_mock.chmod(0o755)
+    aws = bin_dir / "aws"
+    aws.write_text(AWS_MOCK)
+    aws.chmod(0o755)
+    log = tmp_path / "calls.jsonl"
+    log.touch()
+    scenario = tmp_path / "scenario.json"
+    scenario.write_text(json.dumps({
+        "stateful": True,
+        "discovery": {"PublishEventsAdmissionFunction": "admission"},
+        "functions": ["admission"],
+        "concurrency": {"admission": [None]},
+    }))
+    target_log = tmp_path / "make-targets.log"
+    env = {
+        "PATH": str(bin_dir),
+        "AWS_REGION": "ap-southeast-2",
+        "MOCK_LOG": str(log),
+        "MOCK_SCENARIO": str(scenario),
+        "MOCK_STATE": str(tmp_path / "state.json"),
+        "MOCK_MAKE_TARGET_LOG": str(target_log),
+        "REAL_PYTHON": sys.executable,
+    }
+
+    dry_run = subprocess.run(
+        [str(custom_make), "--no-print-directory", "-n", "reservation-rollout"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert dry_run.returncode == 0, dry_run.stderr
+    assert not target_log.exists()
+
+    result = subprocess.run(
+        [str(custom_make), "--no-print-directory", "reservation-rollout", "MODE=rollback"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert target_log.read_text().splitlines() == ["validate-config", "deploy-core"]
+
+
+def test_changelog_notes_noop_deployment_and_admission_recovery():
+    changelog = (REPO / "CHANGELOG.md").read_text()
+    entry = changelog.split("- Tune the publish path end to end", 1)[1]
+    entry = entry.split("\n- Add `konductor-sdk`", 1)[0]
+
+    assert "empty change set" in entry
+    assert "missing positive admission reservation" in entry
+    assert "[service quotas](docs/operations/service-quotas.md)" in entry
 
 def test_design_links_canonical_rollout_runbook_without_duplicate_procedure():
     migration = DESIGN.read_text().split("## Migration Plan", 1)[1]

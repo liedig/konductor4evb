@@ -329,10 +329,11 @@ validate-config: ## Validate konductor-platform.toml against the configuration c
 
 MODE ?= upgrade
 ROLLOUT_MAKE := $(MAKE)
+ROLLOUT_MAKE_SHELL := $(subst ','\'',$(ROLLOUT_MAKE))
 reservation-rollout: ## Release reservations, verify, then deploy with one profile and Region (MODE=upgrade|rollback)
 	@AWS_REGION="$(AWS_REGION)" AWS_DEFAULT_REGION="$(AWS_REGION)" \
 	AWS_PROFILE="$(PLATFORM_PROFILE)" \
-	MAKE='$(ROLLOUT_MAKE)' \
+	MAKE='$(ROLLOUT_MAKE_SHELL)' \
 	./scripts/reservation-rollout.sh "$(MODE)"
 
 deploy-core: build ## Deploy the Konductor core stack (validates konductor-platform.toml, builds, deploys)

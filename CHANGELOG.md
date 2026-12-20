@@ -45,7 +45,9 @@ Older rationale is available through the [decision index](docs/decisions/README.
   alarm requires retries in two evaluated periods; missing periods may be
   skipped, so those periods need not be adjacent. Upgrades may require Lambda
   reservation headroom, and rollbacks require previous-version-compatible
-  configuration. See [service quotas](docs/operations/service-quotas.md) for
+  configuration. A successful deployment with an empty change set still verifies
+  reservations, and the rollout restores a missing positive admission reservation
+  before reporting success. See [service quotas](docs/operations/service-quotas.md) for
   quota sizing and upgrade procedures, and the
   [decision record](docs/decisions/tune-publish-path.md) for rationale and limits.
 - Add `konductor-sdk`, a pre-alpha Python SDK (Python 3.11+) for the
