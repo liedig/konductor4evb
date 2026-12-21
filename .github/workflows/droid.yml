@@ -40,6 +40,6 @@ jobs:
         with:
           fetch-depth: 1
       - name: Run Droid Exec
-        uses: Factory-AI/droid-action@035954f0d86a72304d87a75a8625aa34699e1274 # v14
+        uses: Factory-AI/droid-action@57bb2e3bbbd607ce18816537b8c00f40ed024b4e # v15.0.1
         with:
           factory_api_key: ${{ secrets.FACTORY_API_KEY }}
