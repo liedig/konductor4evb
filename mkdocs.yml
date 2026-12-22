@@ -118,6 +118,7 @@ nav:
       - Cross-account trust: architecture/cross-account-trust.md
       - Identity and authorization: architecture/authorization.md
       - Entitlements: architecture/entitlements.md
+      - Subscription transition protocol: architecture/revocation-transition-protocol/design.md
       - Publish validation: architecture/publish-validation.md
       - Schemas: architecture/schemas.md
       - Platform metadata: architecture/metadata.md
