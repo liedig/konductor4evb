@@ -1222,6 +1222,60 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn describe_rule_repair_without_intent_disable_emits_no_drift_line() {
+        set_env();
+        let stored = stream(StreamStatus::Active, StreamStatus::Active, false);
+        let scan = scan_rule(vec![stored.clone()]);
+        let first_get = get_rule(&stored);
+        let first_coverage = coverage_rule("checkout", "orders", true);
+        let second_get = get_rule(&stored);
+        let second_coverage = coverage_rule("checkout", "orders", true);
+        let describe = describe_rule(RuleState::Enabled);
+        let disable = disable_rule();
+        let c = clients(
+            &[
+                &scan,
+                &first_get,
+                &first_coverage,
+                &second_get,
+                &second_coverage,
+            ],
+            &[&describe, &disable],
+        );
+        let logs = LogBuffer::default();
+        let _lock = LOG_LOCK.lock().await;
+        let _guard = tracing::subscriber::set_default(log_subscriber(&logs));
+
+        run(&c).await.unwrap();
+
+        assert_eq!(disable.num_calls(), 1);
+        assert_eq!(
+            log_entries(&logs)
+                .into_iter()
+                .filter(|entry| {
+                    entry["fields"]["message"]
+                        == "sweep disabled uncovered subscription environments"
+                })
+                .count(),
+            0,
+            "a rule repair without a disabled-intent commit is not drift"
+        );
+        assert_summary(
+            &logs,
+            "completed",
+            "ok",
+            true,
+            [
+                ("scanned", 1),
+                ("checked", 1),
+                ("intentDisabled", 0),
+                ("ruleRepairs", 1),
+                ("ruleMissing", 0),
+                ("failed", 0),
+            ],
+        );
+    }
+    #[tokio::test(flavor = "current_thread")]
     async fn describe_rule_missing_disabled_rule_counts_rule_missing() {
         set_env();
         let stored = stream(StreamStatus::Active, StreamStatus::Active, false);
