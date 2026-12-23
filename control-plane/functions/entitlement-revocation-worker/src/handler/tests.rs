@@ -7,15 +7,18 @@ use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
 use aws_sdk_dynamodb::operation::query::QueryOutput;
 use aws_sdk_dynamodb::operation::update_item::UpdateItemOutput;
 use aws_sdk_dynamodb::types::AttributeValue;
+use aws_sdk_eventbridge::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_eventbridge::operation::disable_rule::DisableRuleOutput;
 use aws_sdk_eventbridge::operation::enable_rule::EnableRuleOutput;
 use aws_smithy_mocks::{mock, mock_client, Rule, RuleMode};
 use chrono::Utc;
 use lambda_runtime::{Context as LambdaContext, LambdaEvent};
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
 
-use super::{handle, process_batch, Clients, InvocationDeadline};
+use super::{handle, process_batch, Clients, InvocationDeadline, WorkerContext};
 use crate::revoke::{
     is_revocation_target, process_revocation, RevocationContext, RevocationMessage,
 };
@@ -456,6 +459,76 @@ fn lambda_context(remaining: Duration) -> LambdaContext {
     context
 }
 
+fn producer_stream(producer: &str) -> EventStream {
+    let mut stream = active_stream(&[("prod", true)]);
+    stream.producer_domain = producer.to_string();
+    stream.source = format!("acme-{producer}");
+    stream.schema_name = format!("acme-{producer}@OrderNotification");
+    stream
+}
+
+async fn start_eventbridge_server() -> (String, Arc<Notify>, Arc<Semaphore>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let orders_started = Arc::new(Notify::new());
+    let release_orders = Arc::new(Semaphore::new(0));
+    let server_orders_started = orders_started.clone();
+    let server_release_orders = release_orders.clone();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let orders_started = server_orders_started.clone();
+            let release_orders = server_release_orders.clone();
+            tokio::spawn(async move {
+                serve_eventbridge_request(socket, orders_started, release_orders).await;
+            });
+        }
+    });
+    (format!("http://{address}"), orders_started, release_orders)
+}
+
+async fn serve_eventbridge_request(
+    mut socket: TcpStream,
+    orders_started: Arc<Notify>,
+    release_orders: Arc<Semaphore>,
+) {
+    let request = read_json_request(&mut socket).await;
+    if request["EventBusName"] == "acme-prod-orders-event-bus" {
+        orders_started.notify_one();
+        release_orders.acquire().await.unwrap().forget();
+    }
+    let response = b"HTTP/1.1 200 OK\r\ncontent-type: application/x-amz-json-1.1\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+    socket.write_all(response).await.unwrap();
+}
+
+async fn read_json_request(socket: &mut TcpStream) -> Value {
+    let mut bytes = Vec::new();
+    let header_end = loop {
+        let mut chunk = [0; 1024];
+        let read = socket.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "connection closed before HTTP headers arrived");
+        bytes.extend_from_slice(&chunk[..read]);
+        if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+    };
+    let headers = std::str::from_utf8(&bytes[..header_end]).unwrap();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap();
+    while bytes.len() < header_end + content_length {
+        let mut chunk = [0; 1024];
+        let read = socket.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "connection closed before HTTP body arrived");
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    serde_json::from_slice(&bytes[header_end..header_end + content_length]).unwrap()
+}
 fn failed(result: &Value) -> bool {
     result["batchItemFailures"] == json!([{ "itemIdentifier": "m-1" }])
 }
@@ -735,6 +808,40 @@ async fn multiple_candidate_environments_share_one_initial_coverage_read() {
 }
 
 #[tokio::test]
+async fn store_failure_reports_the_message_for_redrive() {
+    set_env();
+    let failing_query = mock!(aws_sdk_dynamodb::Client::query).then_error(|| {
+        aws_sdk_dynamodb::operation::query::QueryError::generic(
+            aws_sdk_dynamodb::error::ErrorMetadata::builder()
+                .message("simulated outage")
+                .build(),
+        )
+    });
+    let clients = Clients {
+        ddb: mock_client!(aws_sdk_dynamodb, RuleMode::MatchAny, &[&failing_query]),
+        eb: mock_client!(aws_sdk_eventbridge, &[]),
+    };
+
+    let result = handle(
+        &clients,
+        LambdaEvent::new(
+            json!({ "Records": [sqs_record("m-1", message("orders"))] }),
+            lambda_context(Duration::from_secs(120)),
+        ),
+    )
+    .await
+    .unwrap();
+
+    assert!(failed(&result));
+}
+
+#[test]
+fn revocation_message_deserializes() {
+    let parsed: RevocationMessage = serde_json::from_value(message("orders")).unwrap();
+    assert_eq!(parsed.consumer_domain, "checkout");
+    assert_eq!(parsed.scope_pattern, "OrderNotification");
+}
+#[tokio::test]
 async fn domain_wide_revocation_queries_the_whole_producer_partition() {
     set_env();
     let query = mock!(aws_sdk_dynamodb::Client::query)
@@ -807,6 +914,9 @@ fn target_filter_accepts_every_non_removed_cross_domain_stream() {
         &stream(StreamStatus::Removed, &[]),
         &message
     ));
+    let mut other_consumer = stream(StreamStatus::Active, &[]);
+    other_consumer.consumer_domain = "billing".to_string();
+    assert!(!is_revocation_target(&other_consumer, &message));
     let mut self_subscription = stream(StreamStatus::Active, &[]);
     self_subscription.consumer_domain = "orders".to_string();
     assert!(!is_revocation_target(&self_subscription, &message));
@@ -886,22 +996,23 @@ async fn more_than_four_records_wait_for_a_slot() {
 }
 
 #[tokio::test]
-async fn unrelated_producers_progress_while_one_record_is_held() {
+async fn waiting_record_fails_when_slot_window_expires() {
     let controls = Arc::new(TaskControls::default());
     let gate = Arc::new(Semaphore::new(0));
     let processor_controls = controls.clone();
     let processor_gate = gate.clone();
+
     let run = tokio::spawn(async move {
         process_batch(
-            controlled_records(2),
-            InvocationDeadline::after(Duration::from_secs(120)),
+            controlled_records(5),
+            InvocationDeadline::after(Duration::from_millis(16_100)),
             Arc::new(Semaphore::new(4)),
             move |_record, id, _deadline| {
                 let controls = processor_controls.clone();
                 let gate = processor_gate.clone();
                 async move {
                     controls.enter();
-                    if id == "m-0" {
+                    if id != "m-4" {
                         gate.acquire().await.unwrap().forget();
                     }
                     controls.leave();
@@ -911,14 +1022,104 @@ async fn unrelated_producers_progress_while_one_record_is_held() {
         )
         .await
     });
-    controls.wait_for(&controls.completed, 1).await;
 
-    assert_eq!(controls.completed.load(Ordering::SeqCst), 1);
+    controls.wait_for(&controls.started, 4).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    gate.add_permits(4);
+
+    assert_eq!(run.await.unwrap(), vec!["m-4"]);
+}
+#[tokio::test]
+async fn unrelated_producers_progress_while_one_record_is_held() {
+    let orders = producer_stream("orders");
+    let billing = producer_stream("billing");
+    let stored_orders = StoredStream::new(&orders, None);
+    let stored_billing = StoredStream::new(&billing, None);
+    let orders_items = vec![stream_to_item(&orders)];
+    let billing_items = vec![stream_to_item(&billing)];
+    let orders_query = mock!(aws_sdk_dynamodb::Client::query)
+        .match_requests(|req| {
+            req.expression_attribute_values()
+                .and_then(|values| values.get(":producer"))
+                .and_then(|value| value.as_s().ok())
+                .is_some_and(|value| value == "orders")
+        })
+        .then_output(move || {
+            QueryOutput::builder()
+                .set_items(Some(orders_items.clone()))
+                .build()
+        });
+    let billing_query = mock!(aws_sdk_dynamodb::Client::query)
+        .match_requests(|req| {
+            req.expression_attribute_values()
+                .and_then(|values| values.get(":producer"))
+                .and_then(|value| value.as_s().ok())
+                .is_some_and(|value| value == "billing")
+        })
+        .then_output(move || {
+            QueryOutput::builder()
+                .set_items(Some(billing_items.clone()))
+                .build()
+        });
+    let coverage = CoverageSequence::new();
+    let mut ddb_rules = vec![orders_query, billing_query];
+    ddb_rules.extend(stored_orders.rules(&orders));
+    ddb_rules.extend(stored_billing.rules(&billing));
+    ddb_rules.extend(coverage.rules(vec![CoverageReply::Uncovered]));
+    let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::MatchAny, &ddb_rules);
+    let (endpoint, orders_started, release_orders) = start_eventbridge_server().await;
+    let eventbridge_config = aws_sdk_eventbridge::config::Builder::new()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::new("us-east-1"))
+        .credentials_provider(Credentials::new("test", "test", None, None, "test"))
+        .endpoint_url(endpoint)
+        .retry_config(aws_sdk_eventbridge::config::retry::RetryConfig::disabled())
+        .build();
+    let worker = WorkerContext {
+        clients: Clients {
+            ddb,
+            eb: aws_sdk_eventbridge::Client::from_conf(eventbridge_config),
+        },
+        streams_table: "streams".into(),
+        entitlements_table: "entitlements".into(),
+        organization: "acme".into(),
+    };
+    let billing_done = Arc::new(Notify::new());
+    let done = billing_done.clone();
+    let run = tokio::spawn(async move {
+        process_batch(
+            vec![
+                sqs_record("m-orders", message("orders")),
+                sqs_record("m-billing", message("billing")),
+            ],
+            InvocationDeadline::after(Duration::from_secs(120)),
+            Arc::new(Semaphore::new(4)),
+            move |record, id, deadline| {
+                let worker = worker.clone();
+                let done = done.clone();
+                async move {
+                    let result = worker.process(record, &id, deadline).await;
+                    if id == "m-billing" {
+                        done.notify_one();
+                    }
+                    result
+                }
+            },
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(1), orders_started.notified())
+        .await
+        .expect("orders DisableRule must reach the EventBridge connector");
+    tokio::time::timeout(Duration::from_secs(1), billing_done.notified())
+        .await
+        .expect("billing revocation must finish while orders is held");
     assert!(!run.is_finished());
-    gate.add_permits(1);
+
+    release_orders.add_permits(1);
     assert!(run.await.unwrap().is_empty());
 }
-
 #[tokio::test]
 async fn task_running_at_the_cutoff_is_aborted_and_reported() {
     let gate = Arc::new(Semaphore::new(0));
