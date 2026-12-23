@@ -348,6 +348,182 @@ fn function_policy_shape(doc: &Value, logical_id: &str) -> (Vec<String>, Vec<Str
     (actions, managed)
 }
 
+type PolicyGrant = (Vec<String>, Vec<String>);
+
+fn grant(actions: &[&str], resources: &[&str]) -> PolicyGrant {
+    let mut actions: Vec<String> = actions.iter().map(|action| action.to_string()).collect();
+    let mut resources: Vec<String> = resources
+        .iter()
+        .map(|resource| resource.to_string())
+        .collect();
+    actions.sort();
+    resources.sort();
+    (actions, resources)
+}
+
+fn function_policy_grants(doc: &Value, logical_id: &str) -> Vec<PolicyGrant> {
+    let function = resource(doc, logical_id);
+    let mut grants: Vec<PolicyGrant> = seq(at(props(function), "Policies"))
+        .iter()
+        .filter_map(|policy| policy.get("Statement"))
+        .flat_map(seq)
+        .map(|statement| {
+            let actions: Vec<&str> = seq(at(statement, "Action")).iter().map(text).collect();
+            let resource = at(statement, "Resource");
+            let resources: Vec<&str> = match untag(resource) {
+                Value::Sequence(_) => seq(resource).iter().map(text).collect(),
+                _ => vec![text(resource)],
+            };
+            grant(&actions, &resources)
+        })
+        .collect();
+    grants.sort();
+    grants
+}
+
+fn assert_function_policy(
+    doc: &Value,
+    logical_id: &str,
+    expected_managed: &[&str],
+    mut expected_grants: Vec<PolicyGrant>,
+) {
+    let (_, managed) = function_policy_shape(doc, logical_id);
+    let expected_managed: Vec<String> = expected_managed
+        .iter()
+        .map(|policy| policy.to_string())
+        .collect();
+    assert_eq!(managed, expected_managed, "{logical_id} managed policies");
+    expected_grants.sort();
+    assert_eq!(
+        function_policy_grants(doc, logical_id),
+        expected_grants,
+        "{logical_id} inline actions and resources"
+    );
+}
+
+#[test]
+fn subscriptions_function_policy_covers_every_transition_protocol_call() {
+    let doc = core_template();
+    assert_function_policy(
+        &doc,
+        "SubscriptionsFunction",
+        &["BindingsTableReadPolicy", "EntitlementsTableReadPolicy"],
+        vec![
+            grant(&["dynamodb:GetItem"], &["DomainsTable.Arn"]),
+            grant(
+                &[
+                    "dynamodb:GetItem",
+                    "dynamodb:PutItem",
+                    "dynamodb:UpdateItem",
+                    "dynamodb:Query",
+                ],
+                &["EventStreamsTable.Arn", "${EventStreamsTable.Arn}/index/*"],
+            ),
+            grant(&["events:PutEvents"], &["KonductorEventBus.Arn"]),
+            grant(
+                &["events:EnableRule", "events:DisableRule"],
+                &["arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/${Organization}-*"],
+            ),
+            grant(
+                &["lambda:InvokeFunction"],
+                &["MaterializeSubscriptionEnvFunction.Arn"],
+            ),
+            grant(
+                &["states:StartExecution"],
+                &["ActivateSubscriptionWorkflow", "RemoveSubscriptionWorkflow"],
+            ),
+            grant(
+                &[
+                    "sqs:ReceiveMessage",
+                    "sqs:DeleteMessage",
+                    "sqs:GetQueueAttributes",
+                ],
+                &["SubscriptionsQueue.Arn"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn revocation_worker_policy_covers_every_transition_protocol_call() {
+    let doc = core_template();
+    assert_function_policy(
+        &doc,
+        "EntitlementRevocationWorkerFunction",
+        &["EntitlementsTableReadPolicy"],
+        vec![
+            grant(
+                &["dynamodb:GetItem", "dynamodb:Query", "dynamodb:UpdateItem"],
+                &["EventStreamsTable.Arn", "${EventStreamsTable.Arn}/index/*"],
+            ),
+            grant(
+                &["events:EnableRule", "events:DisableRule"],
+                &["arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/${Organization}-*"],
+            ),
+            grant(
+                &[
+                    "sqs:ReceiveMessage",
+                    "sqs:DeleteMessage",
+                    "sqs:GetQueueAttributes",
+                ],
+                &["EntitlementRevocationQueue.Arn"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn coverage_sweep_policy_covers_every_transition_protocol_call() {
+    let doc = core_template();
+    assert_function_policy(
+        &doc,
+        "EntitlementCoverageSweepFunction",
+        &["EntitlementsTableReadPolicy"],
+        vec![
+            grant(
+                &["dynamodb:GetItem", "dynamodb:Scan", "dynamodb:UpdateItem"],
+                &["EventStreamsTable.Arn"],
+            ),
+            grant(
+                &[
+                    "events:EnableRule",
+                    "events:DisableRule",
+                    "events:DescribeRule",
+                ],
+                &["arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/${Organization}-*"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn materialize_function_policy_covers_every_transition_protocol_call() {
+    let doc = core_template();
+    assert_function_policy(
+        &doc,
+        "MaterializeSubscriptionEnvFunction",
+        &["EntitlementsTableReadPolicy"],
+        vec![
+            grant(&["dynamodb:UpdateItem"], &["EventStreamsTable.Arn"]),
+            grant(
+                &["schemas:DescribeSchema"],
+                &[
+                    "arn:aws:schemas:${AWS::Region}:${AWS::AccountId}:registry/${Organization}-*",
+                    "arn:aws:schemas:${AWS::Region}:${AWS::AccountId}:schema/${Organization}-*",
+                ],
+            ),
+            grant(
+                &["events:DescribeRule", "events:PutRule", "events:PutTargets"],
+                &["arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/${Organization}-*"],
+            ),
+            grant(&["iam:PassRole"], &["SubscriptionDeliveryRole.Arn"]),
+            grant(
+                &["cloudwatch:PutMetricAlarm"],
+                &["arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${Organization}-*"],
+            ),
+        ],
+    );
+}
 #[test]
 fn publish_consumer_has_least_privilege_permissions() {
     let doc = core_template();
@@ -1539,7 +1715,33 @@ fn subscription_command_queue_retains_standard_queues_with_bounded_redelivery() 
 }
 
 #[test]
-fn subscription_command_queues_deny_every_sender_except_the_api_role() {
+fn subscriptions_receive_limit_shares_queue_redrive_value() {
+    let doc = core_template();
+    let queue = props(resource(&doc, "SubscriptionsQueue"));
+    let function = props(resource(&doc, "SubscriptionsFunction"));
+    let variables = at(at(function, "Environment"), "Variables");
+    assert_eq!(int(at(at(queue, "RedrivePolicy"), "maxReceiveCount")), 3);
+    assert_eq!(int(at(variables, "SUBSCRIPTIONS_MAX_RECEIVE_COUNT")), 3);
+
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../konductor-core-stack.yaml");
+    let source = std::fs::read_to_string(path).expect("read core template source");
+    assert_eq!(
+        source
+            .matches("maxReceiveCount: &SubscriptionsMaxReceiveCount 3")
+            .count(),
+        1
+    );
+    assert_eq!(
+        source
+            .matches("SUBSCRIPTIONS_MAX_RECEIVE_COUNT: *SubscriptionsMaxReceiveCount")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn subscription_command_queue_policy_denies_every_sender_except_the_api_role() {
     let doc = core_template();
     let policy = resource(&doc, "SubscriptionsQueueAdmissionOnlyPolicy");
     assert_eq!(text(at(policy, "Type")), "AWS::SQS::QueuePolicy");
@@ -1558,14 +1760,19 @@ fn subscription_command_queues_deny_every_sender_except_the_api_role() {
         ["SubscriptionsQueue.Arn", "SubscriptionsDlq.Arn"]
     );
 
-    let exempt = seq(at(
+    let exempt: Vec<&str> = seq(at(
         at(at(deny, "Condition"), "ArnNotLike"),
         "aws:PrincipalArn",
-    ));
-    assert_eq!(text(&exempt[0]), "KonductorApiSqsRole.Arn");
+    ))
+    .iter()
+    .map(text)
+    .collect();
     assert_eq!(
-        text(&exempt[1]),
-        "arn:aws:sts::${AWS::AccountId}:assumed-role/konductor-apigw-sqs-role/*"
+        exempt,
+        [
+            "KonductorApiSqsRole.Arn",
+            "arn:aws:sts::${AWS::AccountId}:assumed-role/konductor-apigw-sqs-role/*"
+        ]
     );
 }
 
