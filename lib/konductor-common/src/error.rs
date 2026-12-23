@@ -99,4 +99,7 @@ pub enum ControlPlaneError {
 
     #[error("SQS error: {0}")]
     Sqs(String),
+
+    #[error("invalid subscription command time: {reason}")]
+    InvalidCommandTime { reason: String },
 }

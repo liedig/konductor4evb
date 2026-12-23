@@ -1,3 +1,87 @@
+use serde_json::Value;
+
+use crate::error::ControlPlaneError;
+
+/// Epoch milliseconds at which API Gateway accepted a state command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StateCommandTime(i64);
+
+impl StateCommandTime {
+    /// Returns the epoch-millisecond representation persisted in the fence.
+    pub fn epoch_ms(self) -> i64 {
+        self.0
+    }
+}
+
+/// The trusted acceptance time of an update command, or a pre-fence message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandTime {
+    /// A command accepted by API Gateway at the contained time.
+    Accepted(StateCommandTime),
+    /// A message without `RequestTimeEpoch`, ordered before every fence.
+    Legacy,
+}
+
+impl CommandTime {
+    /// Returns the accepted time, if this is not a legacy command.
+    pub fn accepted(self) -> Option<StateCommandTime> {
+        match self {
+            Self::Accepted(time) => Some(time),
+            Self::Legacy => None,
+        }
+    }
+
+    /// Returns the wire source used in transition log records.
+    pub fn source(self) -> &'static str {
+        match self {
+            Self::Accepted(_) => "request",
+            Self::Legacy => "legacy",
+        }
+    }
+}
+
+fn invalid(reason: impl Into<String>) -> ControlPlaneError {
+    ControlPlaneError::InvalidCommandTime {
+        reason: reason.into(),
+    }
+}
+
+fn epoch_attribute<'a>(record: &'a Value, container: &str, name: &str) -> Option<&'a str> {
+    let value = record.get(container)?.get(name)?;
+    if container == "messageAttributes" {
+        value.get("stringValue")?.as_str()
+    } else {
+        value.as_str()
+    }
+}
+
+/// Reads `RequestTimeEpoch` and `SentTimestamp` from a raw SQS record.
+///
+/// An absent `RequestTimeEpoch` denotes a legacy command. A missing or
+/// malformed `SentTimestamp`, malformed request time, overflowing upper-bound
+/// calculation, or request time more than five seconds after sending is
+/// rejected rather than converted into an ordering fence.
+pub fn command_time(record: &Value) -> Result<CommandTime, ControlPlaneError> {
+    let sent = epoch_attribute(record, "attributes", "SentTimestamp")
+        .ok_or_else(|| invalid("SentTimestamp is missing or is not a string"))?
+        .parse::<i64>()
+        .map_err(|_| invalid("SentTimestamp is not epoch milliseconds"))?;
+    let latest = sent
+        .checked_add(5_000)
+        .ok_or_else(|| invalid("SentTimestamp upper bound overflows epoch milliseconds"))?;
+    let Some(request) = epoch_attribute(record, "messageAttributes", "RequestTimeEpoch") else {
+        return Ok(CommandTime::Legacy);
+    };
+    let request = request
+        .parse::<i64>()
+        .map_err(|_| invalid("RequestTimeEpoch is not epoch milliseconds"))?;
+    if request > latest {
+        return Err(invalid(
+            "RequestTimeEpoch is more than five seconds after SentTimestamp",
+        ));
+    }
+    Ok(CommandTime::Accepted(StateCommandTime(request)))
+}
 #[cfg(test)]
 mod tests {
     use serde_json::json;
