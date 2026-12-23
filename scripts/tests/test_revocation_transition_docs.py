@@ -301,3 +301,51 @@ def test_changelog_summarizes_transition_protocol_and_contract_changes():
         assert expected in entry
     assert "docs/operations/entitlement-revocation.md" in entry
     assert "docs/decisions/revocation-transition-protocol.md" in entry
+
+
+def flat(text):
+    return " ".join(text.split())
+
+
+def test_api_role_trust_documents_no_source_condition_keys():
+    decision = flat(read("docs/decisions/revocation-transition-protocol.md"))
+    design = flat(read("docs/architecture/revocation-transition-protocol/design.md"))
+    admission = flat(
+        section(
+            read("openspec/changes/tune-publish-path/specs/async-command-processing/spec.md"),
+            "Requirement: Subscription command queue admission policy",
+        )
+    )
+
+    for text in (decision, design, admission):
+        assert "gains `aws:SourceAccount`" not in text
+        assert "only with `aws:SourceAccount`" not in text
+    assert "no `aws:SourceAccount` or `aws:SourceArn` condition" in decision
+    assert "API Gateway does not send these keys when it assumes integration credentials" in decision
+    assert "no `aws:SourceAccount` or `aws:SourceArn` condition" in design
+    assert "no `aws:SourceAccount` or `aws:SourceArn` condition" in admission
+
+
+def test_openspec_worker_retry_reapplies_disable_and_never_enables_failed_environments():
+    spec = read("openspec/changes/tune-publish-path/specs/subscriber-entitlements/spec.md")
+    retry = flat(section(spec, "Scenario: Retry reapplies the disable when intent is already stored"))
+    failed = flat(section(spec, "Scenario: Revocation reaches rules on failed streams"))
+
+    assert "disabled desired state was committed but its rule call failed" in retry
+    assert "call `DisableRule` again even though disabled intent is already stored" in retry
+    assert "SHALL NOT enable the rule of a FAILED environment" in failed
+
+
+def test_runbook_keeps_escalation_replay_denial_audit_fields_and_both_drains():
+    access = flat(runbook_section("Access, ownership, and escalation"))
+    replay = flat(runbook_section("Replay a failed subscription command"))
+    repair = flat(runbook_section("Clear a bad command-fence entry"))
+    deploy = flat(runbook_section("Deploy, rollback, and roll-forward"))
+
+    assert "Konductor maintainers" in access
+    assert "security incident owner" in access
+    assert "Console and CLI redrive are denied." in replay
+    for field in ("old fence value", "evidence that it is bad", "the principal requesting removal", "approval"):
+        assert field in repair
+    assert "Before the first protocol deployment, drain `SubscriptionsQueue`" in deploy
+    assert "Before a roll-forward after a rollback, drain `SubscriptionsQueue`" in deploy
