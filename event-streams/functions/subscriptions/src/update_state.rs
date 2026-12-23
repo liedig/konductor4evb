@@ -14,6 +14,9 @@ use konductor_common::streams::{EventStream, StreamStatus, SubscriptionId};
 use konductor_common::streams_db;
 use konductor_common::subscription_resource::SubscriptionResource;
 
+pub mod command;
+mod report;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStateMessage {
