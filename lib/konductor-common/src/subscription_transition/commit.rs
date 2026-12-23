@@ -10,7 +10,7 @@ use crate::streams::{EventStream, StreamStatus};
 use crate::streams_db::{item_to_stream, PK, SK};
 
 use super::command_time::CommandTime;
-use super::converge::UpdateIntent;
+use super::converge::{log_source_error, Producer, UpdateIntent};
 use super::coverage::Coverage;
 use super::TransitionContext;
 
@@ -39,6 +39,9 @@ pub(super) fn stream_read_failed(ctx: &TransitionContext<'_>) -> ControlPlaneErr
 
 pub(super) async fn read_snapshot(
     ctx: &TransitionContext<'_>,
+    producer: Producer,
+    update: Option<UpdateIntent>,
+    attempt: u32,
     decode_fence: bool,
 ) -> Result<Snapshot, ControlPlaneError> {
     let output = ctx
@@ -56,7 +59,10 @@ pub(super) async fn read_snapshot(
         .consistent_read(true)
         .send()
         .await
-        .map_err(|_| stream_read_failed(ctx))?;
+        .map_err(|error| {
+            log_source_error(ctx, producer, attempt, "stream_read_failed", update, &error);
+            stream_read_failed(ctx)
+        })?;
     let item = output.item.ok_or_else(|| stream_read_failed(ctx))?;
     let stored_updated_at = item
         .get("updatedAt")

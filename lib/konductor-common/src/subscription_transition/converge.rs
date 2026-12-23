@@ -75,6 +75,35 @@ fn log_outcome(
     );
 }
 
+pub(super) fn log_source_error(
+    ctx: &TransitionContext<'_>,
+    producer: Producer,
+    attempt: u32,
+    outcome: &'static str,
+    update: Option<UpdateIntent>,
+    error: &dyn std::fmt::Display,
+) {
+    let command = command_time(update);
+    tracing::warn!(
+        producer_role = producer.as_str(),
+        consumer = %ctx.stream.consumer_domain,
+        producer = %ctx.stream.producer_domain,
+        schema = %ctx.stream.schema_name,
+        environment = ctx.environment,
+        attempt,
+        outcome,
+        trigger = ctx.trigger_id,
+        revocation_id = ctx.revocation_id,
+        entitlement_id = ctx.entitlement_id,
+        principal_id = ctx.principal_id,
+        authentication_mechanism = ctx.authentication_mechanism,
+        commandAt = command.and_then(CommandTime::accepted).map(|time| time.epoch_ms()),
+        commandAtSource = command.map(CommandTime::source),
+        error = %error,
+        "subscription transition"
+    );
+}
+
 fn log_fail_closed(
     ctx: &TransitionContext<'_>,
     producer: Producer,
@@ -204,7 +233,15 @@ async fn fail_closed_disable(
 ) -> Result<(), ControlPlaneError> {
     match disable_rule(ctx, rule_name).await {
         Ok(()) | Err(RuleCallError::Missing) => Ok(()),
-        Err(RuleCallError::Failed(_)) => {
+        Err(RuleCallError::Failed(source)) => {
+            log_source_error(
+                ctx,
+                producer,
+                attempt,
+                "fail_closed_disable_failed",
+                update,
+                &source,
+            );
             let error = ControlPlaneError::FailClosedIncomplete {
                 environment: ctx.environment.to_string(),
             };
@@ -353,7 +390,7 @@ async fn converge_rules(
             }
             if target {
                 coverage =
-                    match read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await {
+                    match read_coverage(ctx, producer, update, attempts, &snapshot.stream).await {
                         Ok(coverage) => coverage,
                         Err(error) => {
                             let error = recover_after_failure(
@@ -429,7 +466,15 @@ async fn converge_rules(
             }
         }
 
-        snapshot = match commit::read_snapshot(ctx, producer == Producer::Update).await {
+        snapshot = match commit::read_snapshot(
+            ctx,
+            producer,
+            update,
+            attempts,
+            producer == Producer::Update,
+        )
+        .await
+        {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 let error = recover_after_failure(
@@ -439,7 +484,7 @@ async fn converge_rules(
                 return Err(error);
             }
         };
-        coverage = match read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await {
+        coverage = match read_coverage(ctx, producer, update, attempts, &snapshot.stream).await {
             Ok(coverage) => coverage,
             Err(error) => {
                 let error = recover_after_failure(
@@ -520,11 +565,15 @@ async fn rematerialize_failed<R: Rematerializer>(
             .timestamp_millis()
             .saturating_add(i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX)),
     };
-    if rematerializer
-        .rematerialize(request, timeout)
-        .await
-        .is_err()
-    {
+    if let Err(source) = rematerializer.rematerialize(request, timeout).await {
+        log_source_error(
+            ctx,
+            Producer::Update,
+            attempts,
+            "rematerialization_failed",
+            update,
+            &source,
+        );
         log_outcome(
             ctx,
             Producer::Update,
@@ -538,8 +587,8 @@ async fn rematerialize_failed<R: Rematerializer>(
         });
     }
 
-    let snapshot = commit::read_snapshot(ctx, true).await?;
-    let coverage = read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await?;
+    let snapshot = commit::read_snapshot(ctx, Producer::Update, update, attempts, true).await?;
+    let coverage = read_coverage(ctx, Producer::Update, update, attempts, &snapshot.stream).await?;
     let environment = snapshot
         .stream
         .environments
@@ -595,10 +644,17 @@ pub(super) async fn reconcile<R: Rematerializer>(
 ) -> Result<SweepReport, ControlPlaneError> {
     let mut attempts = 0;
     let (mut snapshot, coverage, kind) = loop {
-        let snapshot = commit::read_snapshot(ctx, producer == Producer::Update).await?;
+        let snapshot = commit::read_snapshot(
+            ctx,
+            producer,
+            update,
+            attempts,
+            producer == Producer::Update,
+        )
+        .await?;
         let coverage = match match initial_coverage.take() {
             Some(coverage) => Ok(coverage),
-            None => read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await,
+            None => read_coverage(ctx, producer, update, attempts, &snapshot.stream).await,
         } {
             Ok(coverage) => coverage,
             Err(error) if producer == Producer::Revocation => {

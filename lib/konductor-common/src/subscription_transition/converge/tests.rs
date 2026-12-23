@@ -1306,6 +1306,58 @@ async fn transition_log_contains_fence_identity_and_correlation_fields() {
     assert_eq!(line["fields"]["storedCommandAt"], 200);
     assert_eq!(line["fields"]["storedValue"], true);
 }
+
+#[tokio::test]
+async fn legacy_and_worker_logs_carry_command_and_revocation_correlation() {
+    let stream = stream(StreamStatus::Active, true);
+    let fixture = DynamoFixture::new(&stream);
+    let ddb = fixture.client();
+    let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+    let context = context(&ddb, &eventbridge, &stream);
+    let legacy_buffer = LogBuffer::default();
+    let worker_buffer = LogBuffer::default();
+    let _log_lock = LOG_LOCK.lock().await;
+
+    tracing::subscriber::with_default(log_subscriber(&legacy_buffer), || {
+        super::log_outcome(
+            &context,
+            Producer::Update,
+            0,
+            "recorded",
+            Some(super::UpdateIntent {
+                requested: false,
+                command_time: CommandTime::Legacy,
+            }),
+            None,
+        );
+    });
+    let mut worker_context = context;
+    worker_context.revocation_id = Some("revocation-1");
+    worker_context.entitlement_id = Some("entitlement-1");
+    tracing::subscriber::with_default(log_subscriber(&worker_buffer), || {
+        super::log_outcome(
+            &worker_context,
+            Producer::Revocation,
+            2,
+            "fail_closed_disabled",
+            None,
+            None,
+        );
+    });
+
+    let legacy_output = String::from_utf8(legacy_buffer.0.lock().unwrap().clone()).unwrap();
+    let legacy: serde_json::Value = serde_json::from_str(legacy_output.trim()).unwrap();
+    assert_eq!(legacy["fields"]["commandAtSource"], "legacy");
+    assert!(legacy["fields"]["commandAt"].is_null());
+    let worker_output = String::from_utf8(worker_buffer.0.lock().unwrap().clone()).unwrap();
+    let worker: serde_json::Value = serde_json::from_str(worker_output.trim()).unwrap();
+    assert_eq!(worker["fields"]["producer_role"], "revocation");
+    assert_eq!(worker["fields"]["revocation_id"], "revocation-1");
+    assert_eq!(worker["fields"]["entitlement_id"], "entitlement-1");
+    assert_eq!(worker["fields"]["trigger"], "message-1");
+    assert_eq!(worker["fields"]["attempt"], 2);
+}
+
 #[tokio::test]
 async fn failed_environment_rematerializes_disabled_then_enables_after_fresh_reads() {
     let failed = stream(StreamStatus::Failed, false);

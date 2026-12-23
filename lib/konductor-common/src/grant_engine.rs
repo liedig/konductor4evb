@@ -307,8 +307,8 @@ async fn first_applicable_binding(
     Ok(AuthorizationDecision::Deny)
 }
 
-/// strongly consistent query on the consumer partition; the administration
-/// GSIs never feed an allow decision.
+/// Grant engine using strongly consistent consumer-partition queries; the
+/// administration GSIs never feed an allow decision.
 pub struct DynamoGrantEngine {
     store: BindingStore,
     entitlement_store: EntitlementStore,
