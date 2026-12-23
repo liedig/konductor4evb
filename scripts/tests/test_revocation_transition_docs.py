@@ -349,3 +349,39 @@ def test_runbook_keeps_escalation_replay_denial_audit_fields_and_both_drains():
         assert field in repair
     assert "Before the first protocol deployment, drain `SubscriptionsQueue`" in deploy
     assert "Before a roll-forward after a rollback, drain `SubscriptionsQueue`" in deploy
+
+
+DOCS_SITE = "https://liedig.github.io/konductor4evb/"
+
+
+def heading_ids(markdown):
+    ids = set()
+    for match in re.finditer(r"^#{1,6} +(.+?) *$", markdown, re.MULTILINE):
+        title = match.group(1)
+        explicit = re.search(r"\{#([^}]+)\}$", title)
+        if explicit:
+            ids.add(explicit.group(1))
+            continue
+        slug = re.sub(r"[^\w\s-]", "", title.replace("`", "")).strip().lower()
+        ids.add(re.sub(r"[\s-]+", "-", slug))
+    return ids
+
+
+def docs_page(site_path):
+    stem = site_path.strip("/")
+    for candidate in (f"docs/{stem}.md", f"docs/{stem}/index.md", f"docs/{stem}/README.md"):
+        if (REPO / candidate).exists():
+            return REPO / candidate
+    raise AssertionError(f"no docs page for {site_path}")
+
+
+def test_every_template_runbook_link_resolves_to_a_heading_id():
+    pattern = re.compile(re.escape(DOCS_SITE) + r"([a-z0-9/_-]+)/#([A-Za-z0-9_-]+)")
+    links = []
+    for template in sorted(REPO.glob("*.yaml")) + sorted((REPO / "api").glob("*.yaml")):
+        for site_path, anchor in pattern.findall(template.read_text()):
+            links.append((template.name, site_path, anchor))
+
+    assert links
+    for template, site_path, anchor in links:
+        assert anchor in heading_ids(docs_page(site_path).read_text()), (template, site_path, anchor)

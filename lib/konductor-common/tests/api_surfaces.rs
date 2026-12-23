@@ -368,6 +368,7 @@ fn function_policy_grants(doc: &Value, logical_id: &str) -> Vec<PolicyGrant> {
         .filter_map(|policy| policy.get("Statement"))
         .flat_map(seq)
         .map(|statement| {
+            assert_eq!(text(at(statement, "Effect")), "Allow");
             let actions: Vec<&str> = seq(at(statement, "Action")).iter().map(text).collect();
             let resource = at(statement, "Resource");
             let resources: Vec<&str> = match untag(resource) {
@@ -1820,7 +1821,10 @@ fn revocation_worker_concurrency_has_one_numeric_template_source() {
             .count(),
         1
     );
-    assert!(!source.contains("RevocationWorkerConcurrency:\n"));
+    let doc = core_template();
+    assert!(mapping(at(&doc, "Parameters"))
+        .keys()
+        .all(|key| !text(key).to_lowercase().contains("revocation")));
 }
 
 #[test]
