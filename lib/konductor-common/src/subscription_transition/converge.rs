@@ -593,6 +593,20 @@ mod tests {
     use super::Producer;
     use crate::subscription_transition::MaterializeStatus;
 
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     struct NoRematerializer;
 
     impl Rematerializer for NoRematerializer {
@@ -1205,6 +1219,342 @@ mod tests {
         assert_eq!(outcome, TransitionOutcome::Converged { enabled: false });
     }
 
+    #[tokio::test]
+    async fn eight_conditional_conflicts_exhaust_the_shared_attempt_budget() {
+        let stream = stream(StreamStatus::Active, false);
+        let mut rules = vec![get_stream(&stream), coverage(true)];
+        for attempt in 0..8 {
+            if attempt > 0 {
+                rules.push(get_stream(&stream));
+                rules.push(coverage(true));
+            }
+            rules.push(conflict());
+        }
+        let refs: Vec<_> = rules.iter().collect();
+        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &refs);
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+
+        let result = reconcile_update(
+            &context(&ddb, &eventbridge, &stream),
+            &NoRematerializer,
+            false,
+            accepted(),
+            &|| Duration::from_secs(60),
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(RetryableFailure(ControlPlaneError::SubscriptionTransitionConflict { attempts: 8, .. }))
+        ));
+        assert_eq!(rules.iter().filter(|rule| rule.num_calls() == 1).count(), rules.len());
+    }
+
+    #[tokio::test]
+    async fn equal_time_with_a_different_value_is_superseded() {
+        let mut stream = stream(StreamStatus::Active, true);
+        stream.state_command_at = Some(HashMap::from([("dev".to_string(), 100)]));
+        let first_get = get_stream(&stream);
+        let first_coverage = coverage(true);
+        let enable_rule = enable();
+        let second_get = get_stream(&stream);
+        let second_coverage = coverage(true);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&first_get, &first_coverage, &second_get, &second_coverage]
+        );
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[&enable_rule]);
+
+        let outcome = reconcile_update(
+            &context(&ddb, &eventbridge, &stream),
+            &NoRematerializer,
+            false,
+            accepted(),
+            &|| Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, TransitionOutcome::Superseded { enabled: true });
+    }
+
+    #[tokio::test]
+    async fn legacy_command_commits_without_a_fence_when_none_exists() {
+        let stream = stream(StreamStatus::AwaitingPromotion, false);
+        let get = get_stream(&stream);
+        let covered = coverage(true);
+        let update = mock!(aws_sdk_dynamodb::Client::update_item)
+            .match_requests(|request| {
+                request.update_expression() == Some("SET environments.#env.enabled = :enabled, updatedAt = :now")
+                    && request.condition_expression().is_some_and(|condition| {
+                        condition.contains("attribute_not_exists(stateCommandAt.#env)")
+                    })
+                    && !request.expression_attribute_values().is_some_and(|values| values.contains_key(":map"))
+            })
+            .then_output(|| UpdateItemOutput::builder().build());
+        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered, &update]);
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+
+        let outcome = reconcile_update(
+            &context(&ddb, &eventbridge, &stream),
+            &NoRematerializer,
+            false,
+            CommandTime::Legacy,
+            &|| Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, TransitionOutcome::Recorded { enabled: false });
+    }
+
+    #[tokio::test]
+    async fn legacy_command_is_superseded_by_any_stored_fence() {
+        let mut stream = stream(StreamStatus::Active, true);
+        stream.state_command_at = Some(HashMap::from([("dev".to_string(), 1)]));
+        let first_get = get_stream(&stream);
+        let first_coverage = coverage(true);
+        let enable_rule = enable();
+        let second_get = get_stream(&stream);
+        let second_coverage = coverage(true);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&first_get, &first_coverage, &second_get, &second_coverage]
+        );
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[&enable_rule]);
+
+        let outcome = reconcile_update(
+            &context(&ddb, &eventbridge, &stream),
+            &NoRematerializer,
+            false,
+            CommandTime::Legacy,
+            &|| Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, TransitionOutcome::Superseded { enabled: true });
+    }
+
+    #[tokio::test]
+    async fn revocation_redelivery_disables_already_disabled_intent() {
+        let stream = stream(StreamStatus::Active, false);
+        let first_get = get_stream(&stream);
+        let first_coverage = coverage(true);
+        let disable_rule = disable();
+        let second_get = get_stream(&stream);
+        let second_coverage = coverage(true);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&first_get, &first_coverage, &second_get, &second_coverage]
+        );
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[&disable_rule]);
+
+        let outcome = reconcile_revocation(
+            &context(&ddb, &eventbridge, &stream),
+            &|| Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, TransitionOutcome::Converged { enabled: false });
+        assert_eq!(disable_rule.num_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn attempt_exhaustion_after_an_own_enable_fails_closed() {
+        let enabled = stream(StreamStatus::Active, true);
+        let mut disabled = enabled.clone();
+        disabled.environments.get_mut("dev").unwrap().enabled = false;
+        let mut ddb_rules = vec![get_stream(&enabled), coverage(true), commit()];
+        let mut eventbridge_rules = Vec::new();
+        for attempt in 0..8 {
+            let stored = if attempt % 2 == 0 { &disabled } else { &enabled };
+            ddb_rules.push(get_stream(stored));
+            ddb_rules.push(coverage(true));
+            eventbridge_rules.push(if attempt % 2 == 0 { enable() } else { disable() });
+        }
+        eventbridge_rules.push(disable());
+        let ddb_refs: Vec<_> = ddb_rules.iter().collect();
+        let eventbridge_refs: Vec<_> = eventbridge_rules.iter().collect();
+        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &ddb_refs);
+        let eventbridge = mock_client!(aws_sdk_eventbridge, RuleMode::Sequential, &eventbridge_refs);
+
+        let result = reconcile_update(
+            &context(&ddb, &eventbridge, &enabled),
+            &NoRematerializer,
+            true,
+            accepted(),
+            &|| Duration::from_secs(60),
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(RetryableFailure(ControlPlaneError::SubscriptionTransitionConflict { attempts: 8, .. }))
+        ));
+        assert_eq!(eventbridge_rules.last().unwrap().num_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn sweep_coverage_lost_before_enable_applies_disabled_instead() {
+        let stream = stream(StreamStatus::Active, true);
+        let first_get = get_stream(&stream);
+        let first_coverage = coverage(true);
+        let describe = mock!(aws_sdk_eventbridge::Client::describe_rule)
+            .then_output(|| DescribeRuleOutput::builder().state(RuleState::Disabled).build());
+        let fresh_coverage = coverage(false);
+        let disable_rule = disable();
+        let second_get = get_stream(&stream);
+        let final_coverage = coverage(false);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&first_get, &first_coverage, &fresh_coverage, &second_get, &final_coverage]
+        );
+        let eventbridge = mock_client!(
+            aws_sdk_eventbridge,
+            RuleMode::Sequential,
+            &[&describe, &disable_rule]
+        );
+
+        let outcome = reconcile_sweep(
+            &context(&ddb, &eventbridge, &stream),
+            &|| Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, TransitionOutcome::Converged { enabled: false });
+        assert_eq!(disable_rule.num_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn sweep_missing_enabled_rule_fails_the_candidate() {
+        let stream = stream(StreamStatus::Active, true);
+        let get = get_stream(&stream);
+        let covered = coverage(true);
+        let describe = mock!(aws_sdk_eventbridge::Client::describe_rule).then_error(|| {
+            aws_sdk_eventbridge::operation::describe_rule::DescribeRuleError::ResourceNotFoundException(
+                aws_sdk_eventbridge::types::error::ResourceNotFoundException::builder().build(),
+            )
+        });
+        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered]);
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[&describe]);
+
+        let result = reconcile_sweep(
+            &context(&ddb, &eventbridge, &stream),
+            &|| Duration::from_secs(60),
+        )
+        .await;
+
+        assert!(matches!(result, Err(SweepFailure::CandidateFailed(ControlPlaneError::EventBridge(_)))));
+    }
+
+    #[tokio::test]
+    async fn read_failure_after_disable_is_retryable_for_update_and_aborts_sweep() {
+        let stream = stream(StreamStatus::Active, false);
+        let first_get = get_stream(&stream);
+        let first_coverage = coverage(true);
+        let update = commit();
+        let disable_rule = disable();
+        let failed_read = mock!(aws_sdk_dynamodb::Client::get_item).then_error(|| {
+            GetItemError::InternalServerError(InternalServerError::builder().build())
+        });
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&first_get, &first_coverage, &update, &failed_read]
+        );
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[&disable_rule]);
+        let result = reconcile_update(
+            &context(&ddb, &eventbridge, &stream),
+            &NoRematerializer,
+            false,
+            accepted(),
+            &|| Duration::from_secs(60),
+        )
+        .await;
+        assert!(matches!(result, Err(RetryableFailure(ControlPlaneError::StreamReadFailed { .. }))));
+
+        let first_get = get_stream(&stream);
+        let first_coverage = coverage(true);
+        let failed_read = mock!(aws_sdk_dynamodb::Client::get_item).then_error(|| {
+            GetItemError::InternalServerError(InternalServerError::builder().build())
+        });
+        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&first_get, &first_coverage, &failed_read]);
+        let describe = mock!(aws_sdk_eventbridge::Client::describe_rule)
+            .then_output(|| DescribeRuleOutput::builder().state(RuleState::Enabled).build());
+        let disable_rule = disable();
+        let eventbridge = mock_client!(
+            aws_sdk_eventbridge,
+            RuleMode::Sequential,
+            &[&describe, &disable_rule]
+        );
+        let result = reconcile_sweep(
+            &context(&ddb, &eventbridge, &stream),
+            &|| Duration::from_secs(60),
+        )
+        .await;
+        assert!(matches!(result, Err(SweepFailure::AbortRun(ControlPlaneError::StreamReadFailed { .. }))));
+    }
+
+    #[test]
+    fn transition_log_contains_fence_identity_and_correlation_fields() {
+        let stream = stream(StreamStatus::Active, true);
+        let snapshot = crate::subscription_transition::commit::Snapshot {
+            stream: stream.clone(),
+            stored_command_at: Some(200),
+            command_map_exists: true,
+        };
+        let ddb = mock_client!(aws_sdk_dynamodb, &[]);
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+        let context = context(&ddb, &eventbridge, &stream);
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_ansi(false)
+            .with_writer({
+                let buffer = buffer.clone();
+                move || buffer.clone()
+            })
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            super::log_outcome(
+                &context,
+                Producer::Update,
+                3,
+                "superseded",
+                Some(super::UpdateIntent { requested: false, command_time: accepted() }),
+                Some(&snapshot),
+            );
+        });
+
+        let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        let line: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+        for (field, expected) in [
+            ("producer_role", "update"),
+            ("consumer", "checkout"),
+            ("producer", "orders"),
+            ("schema", "acme-orders@OrderCreated"),
+            ("environment", "dev"),
+            ("outcome", "superseded"),
+            ("trigger", "message-1"),
+            ("commandAtSource", "request"),
+            ("principal_id", "principal-1"),
+            ("authentication_mechanism", "oauth"),
+        ] {
+            assert_eq!(line["fields"][field], expected, "field {field}");
+        }
+        assert_eq!(line["fields"]["attempt"], 3);
+        assert_eq!(line["fields"]["commandAt"], 100);
+        assert_eq!(line["fields"]["storedCommandAt"], 200);
+        assert_eq!(line["fields"]["storedValue"], true);
+    }
     #[tokio::test]
     async fn failed_environment_rematerializes_disabled_then_enables_after_fresh_reads() {
         let failed = stream(StreamStatus::Failed, false);
