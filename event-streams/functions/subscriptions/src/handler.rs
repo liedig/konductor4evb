@@ -1557,6 +1557,76 @@ mod tests {
         assert!(events.lock().unwrap().is_empty());
     }
     #[tokio::test]
+    async fn strong_stream_read_failure_before_a_rule_call_is_retryable() {
+        set_env();
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let stream_error = mock!(aws_sdk_dynamodb::Client::get_item)
+            .match_requests(|req| req.table_name() == Some("streams"))
+            .then_error(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemError::ResourceNotFoundException(
+                    ResourceNotFoundException::builder().build(),
+                )
+            });
+        let entitlements = entitlements_rule(true);
+        let (put_events, events) = capture_put_events();
+        let enable = mock!(aws_sdk_eventbridge::Client::enable_rule)
+            .then_output(|| EnableRuleOutput::builder().build());
+        let c = clients(
+            &[&binding, &checkout, &entitlements, &stream_error],
+            &[&put_events, &enable],
+            &[],
+        );
+        let rec = record(
+            "msg-stream-read-error",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(
+            result["batchItemFailures"],
+            json!([{"itemIdentifier": "msg-stream-read-error"}])
+        );
+        assert_eq!(enable.num_calls(), 0);
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ordinary_disable_rule_failure_is_retryable() {
+        set_env();
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let (stream, update, _state) = stateful_stream_rules(active_stream_item());
+        let entitlements = entitlements_rule(true);
+        let disable = mock!(aws_sdk_eventbridge::Client::disable_rule).then_error(|| {
+            aws_sdk_eventbridge::operation::disable_rule::DisableRuleError::InternalException(
+                aws_sdk_eventbridge::types::error::InternalException::builder().build(),
+            )
+        });
+        let (put_events, events) = capture_put_events();
+        let c = clients(
+            &[&binding, &checkout, &stream, &entitlements, &update],
+            &[&put_events, &disable],
+            &[],
+        );
+        let rec = record(
+            "msg-disable-error",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": false}})),
+        );
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(
+            result["batchItemFailures"],
+            json!([{"itemIdentifier": "msg-disable-error"}])
+        );
+        assert_eq!(disable.num_calls(), 1);
+        assert!(events.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
     async fn mismatched_consumer_domain_is_rejected_deterministically() {
         set_env();
         let put_events = put_events_rule();
