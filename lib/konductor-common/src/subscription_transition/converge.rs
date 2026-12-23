@@ -949,6 +949,51 @@ mod tests {
         assert_eq!(update.num_calls(), 1);
     }
 
+    #[tokio::test]
+    async fn step_functions_updated_at_is_the_exact_commit_version() {
+        let stream = stream(StreamStatus::AwaitingPromotion, false);
+        let stored_version = "2026-12-23T02:00:00.000Z";
+        let mut item = stream_to_item(&stream);
+        item.insert(
+            "updatedAt".to_string(),
+            aws_sdk_dynamodb::types::AttributeValue::S(stored_version.to_string()),
+        );
+        let get = mock!(aws_sdk_dynamodb::Client::get_item).then_output(move || {
+            GetItemOutput::builder()
+                .set_item(Some(item.clone()))
+                .build()
+        });
+        let covered = coverage(true);
+        let update = mock!(aws_sdk_dynamodb::Client::update_item)
+            .match_requests(move |request| {
+                request
+                    .expression_attribute_values()
+                    .and_then(|values| values.get(":version"))
+                    .and_then(|value| value.as_s().ok())
+                    == Some(&stored_version.to_string())
+            })
+            .then_output(|| UpdateItemOutput::builder().build());
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&get, &covered, &update]
+        );
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+
+        let outcome = reconcile_update(
+            &context(&ddb, &eventbridge, &stream),
+            &NoRematerializer,
+            false,
+            accepted(),
+            &|| Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, TransitionOutcome::Recorded { enabled: false });
+        assert_eq!(update.num_calls(), 1);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn not_entitled_commit_logs_named_outcome() {
         let stream = stream(StreamStatus::AwaitingPromotion, false);
@@ -1407,6 +1452,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slow_reread_after_own_enable_disables_with_twenty_one_seconds_left() {
+        let enabled = stream(StreamStatus::Active, true);
+        let mut disabled = enabled.clone();
+        disabled.environments.get_mut("dev").unwrap().enabled = false;
+        let first_get = get_stream(&enabled);
+        let first_coverage = coverage(true);
+        let update = commit();
+        let enable_rule = enable();
+        let second_get = get_stream(&disabled);
+        let second_coverage = coverage(true);
+        let disable_rule = disable();
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[
+                &first_get,
+                &first_coverage,
+                &update,
+                &second_get,
+                &second_coverage
+            ]
+        );
+        let eventbridge = mock_client!(
+            aws_sdk_eventbridge,
+            RuleMode::Sequential,
+            &[&enable_rule, &disable_rule]
+        );
+        let calls = AtomicUsize::new(0);
+        let remaining = || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_secs(21)
+            }
+        };
+
+        let result = reconcile_update(
+            &context(&ddb, &eventbridge, &enabled),
+            &NoRematerializer,
+            true,
+            accepted(),
+            &remaining,
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(RetryableFailure(ControlPlaneError::DeadlineExceeded { .. }))
+        ));
+        assert_eq!(first_get.num_calls() + second_get.num_calls(), 2);
+        assert_eq!(disable_rule.num_calls(), 1);
+    }
+
+    #[tokio::test]
     async fn missing_rule_on_disable_is_converged() {
         let stream = stream(StreamStatus::Active, false);
         let get = get_stream(&stream);
@@ -1517,6 +1616,57 @@ mod tests {
 
         assert_eq!(outcome, TransitionOutcome::Converged { enabled: false });
         assert!(logged_outcomes(&buffer).contains(&"rule_missing".to_string()));
+    }
+
+    #[tokio::test]
+    async fn describe_error_after_own_enable_fails_closed() {
+        let enabled = stream(StreamStatus::Active, true);
+        let mut disabled = enabled.clone();
+        disabled.environments.get_mut("dev").unwrap().enabled = false;
+        let first_get = get_stream(&enabled);
+        let first_coverage = coverage(true);
+        let describe_disabled = mock!(aws_sdk_eventbridge::Client::describe_rule).then_output(|| {
+            DescribeRuleOutput::builder()
+                .state(RuleState::Disabled)
+                .build()
+        });
+        let fresh_coverage = coverage(true);
+        let enable_rule = enable();
+        let second_get = get_stream(&disabled);
+        let second_coverage = coverage(true);
+        let describe_error = mock!(aws_sdk_eventbridge::Client::describe_rule).then_error(|| {
+            aws_sdk_eventbridge::operation::describe_rule::DescribeRuleError::InternalException(
+                InternalException::builder().build(),
+            )
+        });
+        let disable_rule = disable();
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[
+                &first_get,
+                &first_coverage,
+                &fresh_coverage,
+                &second_get,
+                &second_coverage
+            ]
+        );
+        let eventbridge = mock_client!(
+            aws_sdk_eventbridge,
+            RuleMode::Sequential,
+            &[&describe_disabled, &enable_rule, &describe_error, &disable_rule]
+        );
+
+        let result = reconcile_sweep(&context(&ddb, &eventbridge, &enabled), &|| {
+            Duration::from_secs(60)
+        })
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(SweepFailure::CandidateFailed(ControlPlaneError::EventBridge(_)))
+        ));
+        assert_eq!(disable_rule.num_calls(), 1);
     }
 
     #[tokio::test]
