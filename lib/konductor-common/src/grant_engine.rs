@@ -578,6 +578,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checked_authorization_surfaces_store_errors_while_authorize_denies() {
+        use aws_sdk_dynamodb::operation::get_item::GetItemError;
+        use aws_sdk_dynamodb::types::error::ResourceNotFoundException;
+        use aws_smithy_mocks::{mock, mock_client, RuleMode};
+
+        let store_error = mock!(aws_sdk_dynamodb::Client::get_item).then_error(|| {
+            GetItemError::ResourceNotFoundException(ResourceNotFoundException::builder().build())
+        });
+        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::MatchAny, &[&store_error]);
+        let engine = DynamoGrantEngine::new(
+            crate::grant_store::BindingStore::new(ddb.clone(), "bindings"),
+            crate::entitlement_store::EntitlementStore::new(ddb, "entitlements"),
+        );
+        let principal = oauth(&["orders-publishers"]);
+
+        assert!(matches!(
+            engine
+                .authorize_checked(&principal, actions::SCHEMA_PUBLISH, "orders")
+                .await,
+            Err(crate::error::ControlPlaneError::EntitlementReadFailed { .. })
+        ));
+        assert_eq!(
+            engine
+                .authorize(&principal, actions::SCHEMA_PUBLISH, "orders")
+                .await,
+            AuthorizationDecision::Deny
+        );
+    }
+
+    #[tokio::test]
+    async fn checked_subscription_authorization_surfaces_entitlement_store_errors() {
+        use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
+        use aws_sdk_dynamodb::operation::query::QueryError;
+        use aws_sdk_dynamodb::types::error::ResourceNotFoundException;
+        use aws_smithy_mocks::{mock, mock_client, RuleMode};
+
+        let binding = RoleBinding::new(
+            "rb-subscriber",
+            BindingPrincipal::cognito_group(ISSUER, "checkout-subscribers").unwrap(),
+            ResourceRole::Subscriber,
+            "checkout",
+            chrono::Utc::now(),
+            "fixture",
+        )
+        .unwrap();
+        let binding_item = crate::grant_store::binding_to_item(&binding);
+        let binding_rule = mock!(aws_sdk_dynamodb::Client::get_item).then_output(move || {
+            GetItemOutput::builder().set_item(Some(binding_item.clone())).build()
+        });
+        let entitlement_rule = mock!(aws_sdk_dynamodb::Client::query).then_error(|| {
+            QueryError::ResourceNotFoundException(ResourceNotFoundException::builder().build())
+        });
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&binding_rule, &entitlement_rule]
+        );
+        let engine = DynamoGrantEngine::new(
+            crate::grant_store::BindingStore::new(ddb.clone(), "bindings"),
+            crate::entitlement_store::EntitlementStore::new(ddb, "entitlements"),
+        );
+
+        assert!(matches!(
+            engine
+                .authorize_checked(
+                    &oauth(&["checkout-subscribers"]),
+                    actions::SUBSCRIPTION_ENABLE,
+                    "checkout/orders/OrderCreated",
+                )
+                .await,
+            Err(crate::error::ControlPlaneError::EntitlementReadFailed { consumer_domain })
+                if consumer_domain == "checkout"
+        ));
+    }
+
+    #[tokio::test]
     async fn global_roles_do_not_substitute_for_bindings() {
         let engine = InMemoryGrantEngine::new(vec![orders_publisher_binding()]);
         let admin = TrustedPrincipal::oauth(
