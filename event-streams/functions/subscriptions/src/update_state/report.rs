@@ -29,7 +29,41 @@ impl fmt::Display for UpdateFailureReason<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::UpdateFailureReason;
+    use konductor_common::subscription_transition::{
+        RematerializedStatus, TransitionOutcome,
+    };
+    use serde_json::json;
+
+    use super::{environment_outcome, UpdateFailureReason};
+
+    #[test]
+    fn succeeded_environments_use_effective_state_and_keep_materialization() {
+        assert_eq!(
+            environment_outcome(TransitionOutcome::Converged { enabled: false }),
+            Some(json!({"enabled": false}))
+        );
+        assert_eq!(
+            environment_outcome(TransitionOutcome::Recorded { enabled: true }),
+            Some(json!({"enabled": true}))
+        );
+        for (status, wire) in [
+            (RematerializedStatus::AwaitingPromotion, "AWAITING"),
+            (RematerializedStatus::Failed, "FAILED"),
+        ] {
+            assert_eq!(
+                environment_outcome(TransitionOutcome::Rematerialized { status }),
+                Some(json!({"enabled": true, "materialization": wire}))
+            );
+        }
+        assert_eq!(
+            environment_outcome(TransitionOutcome::Superseded { enabled: true }),
+            None
+        );
+        assert_eq!(
+            environment_outcome(TransitionOutcome::NotEntitled { enabled: false }),
+            None
+        );
+    }
 
     #[test]
     fn failure_reasons_use_the_exact_contract_strings() {
