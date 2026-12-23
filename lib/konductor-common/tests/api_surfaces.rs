@@ -1517,11 +1517,14 @@ fn subscription_command_queue_retains_standard_queues_with_bounded_redelivery() 
         text(at(at(props(queue), "RedrivePolicy"), "deadLetterTargetArn")),
         "SubscriptionsDlq.Arn"
     );
+    let function = props(resource(&doc, "SubscriptionsFunction"));
+    let timeout = if mapping(function).contains_key("Timeout") {
+        at(function, "Timeout")
+    } else {
+        at(at(at(&doc, "Globals"), "Function"), "Timeout")
+    };
     assert_eq!(
-        int(at(
-            props(resource(&doc, "SubscriptionsFunction")),
-            "Timeout"
-        )) * 6,
+        int(timeout) * 6,
         int(at(props(queue), "VisibilityTimeout")),
         "the queue visibility is six times the function timeout"
     );
@@ -1774,7 +1777,9 @@ fn only_errors_and_missed_run_alarms_route_alarm_and_ok_notifications() {
         for field in ["AlarmActions", "OKActions"] {
             let condition = seq(at(alarm, field));
             assert_eq!(text(&condition[0]), "NotificationsEnabled");
-            assert_eq!(text(&condition[1]), "PlatformNotificationsTopic");
+            let actions = seq(&condition[1]);
+            assert_eq!(actions.len(), 1);
+            assert_eq!(text(&actions[0]), "PlatformNotificationsTopic");
             assert_eq!(text(&condition[2]), "AWS::NoValue");
         }
     }

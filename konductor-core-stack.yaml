@@ -616,10 +616,33 @@ Resources:
     UpdateReplacePolicy: Delete
     Properties:
       QueueName: !Sub "konductor-subscriptions-queue"
-      VisibilityTimeout: 30
+      VisibilityTimeout: 180
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt SubscriptionsDlq.Arn
         maxReceiveCount: 3
+
+  SubscriptionsQueueAdmissionOnlyPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref SubscriptionsQueue
+        - !Ref SubscriptionsDlq
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyNonApiSenders
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - sqs:SendMessage
+            Resource:
+              - !GetAtt SubscriptionsQueue.Arn
+              - !GetAtt SubscriptionsDlq.Arn
+            Condition:
+              ArnNotLike:
+                aws:PrincipalArn:
+                  - !GetAtt KonductorApiSqsRole.Arn
+                  - !Sub "arn:aws:sts::${AWS::AccountId}:assumed-role/konductor-apigw-sqs-role/*"
 
   PublishDlq:
     Type: AWS::SQS::Queue
@@ -698,7 +721,8 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub "konductor-subscriptions-dlq-depth-alarm"
-      AlarmDescription: Subscription commands accumulating in the DLQ — inspect and replay
+      AlarmDescription: >-
+        Subscription commands accumulating in the DLQ — replay by resending through POST /subscriptions/state; runbook: https://liedig.github.io/konductor4evb/operations/entitlement-revocation/#subscriptionsdlqdepthalarm
       Namespace: AWS/SQS
       MetricName: ApproximateNumberOfMessagesVisible
       Dimensions:
@@ -863,6 +887,104 @@ Resources:
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
 
+  EntitlementCoverageSweepCompletedFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref EntitlementCoverageSweepLogGroup
+      FilterPattern: '{ $.fields.message = "coverage sweep finished" && $.fields.scanComplete IS TRUE }'
+      MetricTransformations:
+        - MetricName: EntitlementCoverageSweepCompleted
+          MetricNamespace: Konductor/Entitlements
+          MetricValue: "1"
+
+  EntitlementCoverageSweepRuleRepairsFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref EntitlementCoverageSweepLogGroup
+      FilterPattern: '{ $.fields.message = "coverage sweep repaired rule" }'
+      MetricTransformations:
+        - MetricName: EntitlementCoverageSweepRuleRepairs
+          MetricNamespace: Konductor/Entitlements
+          MetricValue: "1"
+
+  EntitlementCoverageSweepErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "konductor-entitlement-coverage-sweep-errors-alarm"
+      AlarmDescription: >-
+        Coverage sweep invocation failed. Runbook: https://liedig.github.io/konductor4evb/operations/entitlement-revocation/#entitlementcoveragesweeperrorsalarm.
+        Logs Insights: fields @timestamp, fields.outcome, fields.reason, fields.scanComplete, fields.failed | filter fields.message = "coverage sweep finished" | sort @timestamp desc.
+        Reasons: completed, candidate_failures, entitlement_read_failed, fail_closed_incomplete, deadline, scan_failed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref EntitlementCoverageSweepFunction
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [NotificationsEnabled, [!Ref PlatformNotificationsTopic], !Ref AWS::NoValue]
+      OKActions: !If [NotificationsEnabled, [!Ref PlatformNotificationsTopic], !Ref AWS::NoValue]
+
+  EntitlementCoverageSweepMissedRunAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "konductor-entitlement-coverage-sweep-missed-run-alarm"
+      AlarmDescription: >-
+        No coverage sweep completed its scan for two hours. Runbook: https://liedig.github.io/konductor4evb/operations/entitlement-revocation/#entitlementcoveragesweepmissedrunalarm.
+        Logs Insights: fields @timestamp, fields.outcome, fields.reason, fields.scanComplete, fields.failed | filter fields.message = "coverage sweep finished" | sort @timestamp desc.
+        Reasons: completed, candidate_failures, entitlement_read_failed, fail_closed_incomplete, deadline, scan_failed.
+      Namespace: Konductor/Entitlements
+      MetricName: EntitlementCoverageSweepCompleted
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: !If [NotificationsEnabled, [!Ref PlatformNotificationsTopic], !Ref AWS::NoValue]
+      OKActions: !If [NotificationsEnabled, [!Ref PlatformNotificationsTopic], !Ref AWS::NoValue]
+
+  EntitlementCoverageSweepDurationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "konductor-entitlement-coverage-sweep-duration-alarm"
+      AlarmDescription: >-
+        Coverage sweep maximum duration exceeded 200 seconds. Runbook: https://liedig.github.io/konductor4evb/operations/entitlement-revocation/#entitlementcoveragesweepdurationalarm.
+        Logs Insights: fields @timestamp, fields.outcome, fields.reason, fields.scanComplete, fields.failed | filter fields.message = "coverage sweep finished" | sort @timestamp desc.
+        Reasons: completed, candidate_failures, entitlement_read_failed, fail_closed_incomplete, deadline, scan_failed.
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref EntitlementCoverageSweepFunction
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 200000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  EntitlementCoverageSweepRuleRepairsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "konductor-entitlement-coverage-sweep-rule-repairs-alarm"
+      AlarmDescription: >-
+        Coverage sweep repaired at least one EventBridge rule. Runbook: https://liedig.github.io/konductor4evb/operations/entitlement-revocation/#entitlementcoveragesweeprulerepairsalarm.
+        Logs Insights: fields @timestamp, fields.producer, fields.consumer, fields.environment, fields.actualState, fields.effectiveState | filter fields.message = "coverage sweep repaired rule" | sort @timestamp desc.
+        Reasons: completed, candidate_failures, entitlement_read_failed, fail_closed_incomplete, deadline, scan_failed.
+      Namespace: Konductor/Entitlements
+      MetricName: EntitlementCoverageSweepRuleRepairs
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
   # Individual denials are expected (fail-closed posture); a spike signals a
   # misconfigured seeding, a client regression, or probing.
   SubscriptionAuthorizationDenialsFilter:
@@ -975,6 +1097,9 @@ Resources:
             Principal:
               Service: apigateway.amazonaws.com
             Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
 
   KonductorApiSqsPolicy:
     Type: AWS::IAM::Policy
@@ -3477,7 +3602,7 @@ Resources:
       FunctionName: !Sub "konductor-entitlement-revocation-worker"
       CodeUri: ./control-plane/functions/entitlement-revocation-worker
       Handler: bootstrap
-      ReservedConcurrentExecutions: 2
+      ReservedConcurrentExecutions: &EntitlementRevocationWorkerConcurrency 2
       Timeout: 120
       Environment:
         Variables:
@@ -3517,7 +3642,7 @@ Resources:
             Queue: !GetAtt EntitlementRevocationQueue.Arn
             BatchSize: 10
             ScalingConfig:
-              MaximumConcurrency: 2
+              MaximumConcurrency: *EntitlementRevocationWorkerConcurrency
             FunctionResponseTypes:
               - ReportBatchItemFailures
 
@@ -3556,6 +3681,7 @@ Resources:
             - Effect: Allow
               Action:
                 - events:DisableRule
+                - events:DescribeRule
               Resource: !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/${Organization}-*"
       Events:
         HourlySweep:
@@ -3564,6 +3690,13 @@ Resources:
             Schedule: rate(1 hour)
             Name: !Sub "konductor-entitlement-coverage-sweep"
             Description: Reconciliation backstop — disables subscriptions whose entitlement coverage lapsed
+
+  EntitlementCoverageSweepEventInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref EntitlementCoverageSweepFunction
+      Qualifier: "$LATEST"
+      MaximumRetryAttempts: 0
 
   # ---- Approval Notification Functions ----
   # The approval request function deploys even with notifications disabled:
@@ -3995,6 +4128,17 @@ Resources:
             Condition:
               ArnEquals:
                 aws:SourceArn: !GetAtt PlatformOperatorNotificationRule.Arn
+          - Sid: AllowSweepAlarmNotifications
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref PlatformNotificationsTopic
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  - !GetAtt EntitlementCoverageSweepErrorsAlarm.Arn
+                  - !GetAtt EntitlementCoverageSweepMissedRunAlarm.Arn
 
   # SNS email subscriptions require a one-time confirmation click by the
   # recipient before messages are delivered.
