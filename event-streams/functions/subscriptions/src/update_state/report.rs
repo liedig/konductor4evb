@@ -13,12 +13,12 @@ pub fn environment_outcome(outcome: TransitionOutcome) -> Option<Value> {
         TransitionOutcome::Converged { enabled } | TransitionOutcome::Recorded { enabled } => {
             Some(json!({"enabled": enabled}))
         }
-        TransitionOutcome::Rematerialized { status } => {
+        TransitionOutcome::Rematerialized { status, enabled } => {
             let status = match status {
                 RematerializedStatus::AwaitingPromotion => MaterializeStatus::Awaiting,
                 RematerializedStatus::Failed => MaterializeStatus::Failed,
             };
-            Some(json!({"enabled": true, "materialization": status.as_str()}))
+            Some(json!({"enabled": enabled, "materialization": status.as_str()}))
         }
         TransitionOutcome::Superseded { .. } | TransitionOutcome::NotEntitled { .. } => None,
     }

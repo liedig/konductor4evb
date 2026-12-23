@@ -62,7 +62,11 @@ pub enum TransitionOutcome {
     /// An enable lacked coverage; the stored effective state was applied.
     NotEntitled { enabled: bool },
     /// Materialize finished without making the environment ACTIVE.
-    Rematerialized { status: RematerializedStatus },
+    Rematerialized {
+        status: RematerializedStatus,
+        /// Freshly read stored intent after materialization completes.
+        enabled: bool,
+    },
     /// An environment without a rule recorded only its desired state.
     Recorded { enabled: bool },
 }

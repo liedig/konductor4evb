@@ -1024,11 +1024,11 @@ mod tests {
                     && req
                         .payload()
                         .map(|b| {
-                            let text = String::from_utf8_lossy(b.as_ref()).into_owned();
-                            text.contains("\"environment\":\"prod\"")
-                                && text.contains("\"enabled\":false")
-                                && text.contains("\"triggerId\":\"msg-heal-failed\"")
-                                && text.contains("\"deadlineEpochMs\":")
+                            let payload: Value = serde_json::from_slice(b.as_ref()).unwrap();
+                            payload["environment"] == "prod"
+                                && payload["enabled"] == false
+                                && payload["triggerId"] == "msg-heal-failed"
+                                && payload["deadlineEpochMs"].is_i64()
                         })
                         .unwrap_or(false)
             })
