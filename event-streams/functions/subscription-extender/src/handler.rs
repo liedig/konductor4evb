@@ -606,6 +606,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_materialize_status_counts_as_failed() {
+        set_env();
+        let active = stream(
+            StreamStatus::Active,
+            vec![("staging", StreamStatus::AwaitingPromotion, true)],
+        );
+        let query = streams_query_rule(vec![active]);
+        let domain = domain_rule();
+        let outcome = json!({
+            "status": "UNKNOWN",
+            "environment": "staging",
+            "enabled": true,
+            "ruleName": "checkout-OrderNotification"
+        });
+        let invoke = invoke_rule("staging", true, outcome);
+        let clients = clients(&[&query, &domain], &[&invoke], &[], &[]);
+
+        let summary = handle(&clients, promotion_event("staging")).await.unwrap();
+
+        assert_eq!(summary["extended"], 0);
+        assert_eq!(summary["failed"], 1);
+        assert_eq!(summary["skipped"], 0);
+    }
+    #[tokio::test]
     async fn invocation_failure_fails_the_event_for_retry() {
         set_env();
         let active = stream(

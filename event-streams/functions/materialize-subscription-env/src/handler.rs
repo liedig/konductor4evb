@@ -416,7 +416,8 @@ mod tests {
 
     use aws_sdk_cloudwatch::operation::put_metric_alarm::PutMetricAlarmOutput;
     use aws_sdk_dynamodb::operation::query::QueryOutput;
-    use aws_sdk_dynamodb::operation::update_item::UpdateItemOutput;
+    use aws_sdk_dynamodb::operation::update_item::{UpdateItemError, UpdateItemOutput};
+    use aws_sdk_dynamodb::types::error::ConditionalCheckFailedException;
     use aws_sdk_dynamodb::types::{AttributeValue, ReturnValue};
     use aws_sdk_eventbridge::operation::put_rule::PutRuleOutput;
     use aws_sdk_eventbridge::operation::put_targets::PutTargetsOutput;
@@ -764,6 +765,160 @@ mod tests {
         assert_eq!(merge.num_calls(), 1);
     }
 
+    #[tokio::test]
+    async fn absent_entry_uses_the_whole_entry_fallback_without_a_read() {
+        set_env();
+        let describe = describe_not_found_rule();
+        let existing = mock!(aws_sdk_dynamodb::Client::update_item)
+            .match_requests(|req| {
+                req.condition_expression() == Some("attribute_exists(environments.#env)")
+            })
+            .then_error(|| {
+                UpdateItemError::ConditionalCheckFailedException(
+                    ConditionalCheckFailedException::builder()
+                        .message("entry absent")
+                        .build(),
+                )
+            });
+        let absent = mock!(aws_sdk_dynamodb::Client::update_item)
+            .match_requests(|req| {
+                req.condition_expression() == Some("attribute_not_exists(environments.#env)")
+                    && req
+                        .expression_attribute_values()
+                        .and_then(|values| values.get(":entry"))
+                        .and_then(|value| value.as_m().ok())
+                        .and_then(|entry| entry.get("enabled"))
+                        .and_then(|value| value.as_bool().ok())
+                        == Some(&false)
+            })
+            .then_output(|| UpdateItemOutput::builder().build());
+        let clients = Clients {
+            ddb: mock_client!(
+                aws_sdk_dynamodb,
+                RuleMode::Sequential,
+                &[&existing, &absent]
+            ),
+            schemas: mock_client!(aws_sdk_schemas, &[&describe]),
+            eventbridge: mock_client!(aws_sdk_eventbridge, &[]),
+            cloudwatch: mock_client!(aws_sdk_cloudwatch, &[]),
+        };
+
+        let outcome = handle(&clients, input("shipping", "billing", false))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome["status"], "AWAITING");
+        assert_eq!(existing.num_calls(), 1);
+        assert_eq!(absent.num_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_merge_condition_failure_is_a_failed_outcome_without_a_third_call() {
+        set_env();
+        let describe = describe_not_found_rule();
+        let merge = mock!(aws_sdk_dynamodb::Client::update_item).then_error(|| {
+            UpdateItemError::ConditionalCheckFailedException(
+                ConditionalCheckFailedException::builder()
+                    .message("entry changed")
+                    .build(),
+            )
+        });
+        let clients = Clients {
+            ddb: mock_client!(aws_sdk_dynamodb, RuleMode::MatchAny, &[&merge]),
+            schemas: mock_client!(aws_sdk_schemas, &[&describe]),
+            eventbridge: mock_client!(aws_sdk_eventbridge, &[]),
+            cloudwatch: mock_client!(aws_sdk_cloudwatch, &[]),
+        };
+
+        let outcome = handle(&clients, input("shipping", "billing", false))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome["status"], "FAILED");
+        assert_eq!(outcome["error"]["failedStep"], "MergeStreamEntry");
+        assert!(outcome["error"]["cause"]
+            .as_str()
+            .unwrap()
+            .contains("entry changed"));
+        assert_eq!(merge.num_calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn stored_disabled_corrects_a_rule_put_enabled_with_the_same_definition() {
+        set_env();
+        let entitlements = covering_entitlement_rule();
+        let describe = describe_rule(3);
+        let enabled = put_rule_rule(RuleState::Enabled, 3);
+        let disabled = put_rule_rule(RuleState::Disabled, 3);
+        let targets = put_targets_rule("shipping");
+        let alarm = alarm_rule();
+        let merge = merge_rule("ACTIVE", false);
+        let clients = Clients {
+            ddb: mock_client!(aws_sdk_dynamodb, &[&entitlements, &merge]),
+            schemas: mock_client!(aws_sdk_schemas, &[&describe]),
+            eventbridge: mock_client!(
+                aws_sdk_eventbridge,
+                RuleMode::Sequential,
+                &[&enabled, &targets, &disabled]
+            ),
+            cloudwatch: mock_client!(aws_sdk_cloudwatch, &[&alarm]),
+        };
+
+        let outcome = handle(&clients, input("shipping", "billing", true))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome["status"], "SUCCEEDED");
+        assert_eq!(enabled.num_calls(), 1);
+        assert_eq!(disabled.num_calls(), 1);
+        assert_eq!(merge.num_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn passed_deadline_stops_before_put_rule_and_the_merge() {
+        set_env();
+        let describe = describe_rule(3);
+        let rule = put_rule_rule(RuleState::Disabled, 3);
+        let targets = put_targets_rule("shipping");
+        let alarm = alarm_rule();
+        let merge = merge_rule("ACTIVE", false);
+        let clients = clients(&[&merge], &[&describe], &[&rule, &targets], &[&alarm]);
+        let mut event = input("shipping", "billing", false);
+        event["deadlineEpochMs"] = json!(0);
+        event["triggerId"] = json!("message-1");
+
+        let outcome = handle(&clients, event).await.unwrap();
+
+        assert_eq!(outcome["status"], "FAILED");
+        assert_eq!(outcome["error"]["failedStep"], "DeadlineExceeded");
+        assert_eq!(rule.num_calls(), 0);
+        assert_eq!(merge.num_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn deadline_passing_after_put_rule_stops_before_the_merge() {
+        set_env();
+        let describe = describe_rule(3);
+        let rule = mock!(aws_sdk_eventbridge::Client::put_rule)
+            .match_requests(|req| req.state() == Some(&RuleState::Disabled))
+            .then_output(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+                PutRuleOutput::builder().rule_arn(RULE_ARN).build()
+            });
+        let targets = put_targets_rule("shipping");
+        let alarm = alarm_rule();
+        let merge = merge_rule("ACTIVE", false);
+        let clients = clients(&[&merge], &[&describe], &[&rule, &targets], &[&alarm]);
+        let mut event = input("shipping", "billing", false);
+        event["deadlineEpochMs"] = json!(Utc::now().timestamp_millis() + 1000);
+
+        let outcome = handle(&clients, event).await.unwrap();
+
+        assert_eq!(outcome["status"], "FAILED");
+        assert_eq!(outcome["error"]["failedStep"], "DeadlineExceeded");
+        assert_eq!(rule.num_calls(), 1);
+        assert_eq!(merge.num_calls(), 0);
+    }
     #[tokio::test]
     async fn malformed_input_is_an_error() {
         set_env();
