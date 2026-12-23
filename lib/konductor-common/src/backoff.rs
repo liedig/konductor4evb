@@ -103,6 +103,27 @@ mod tests {
     }
 
     #[test]
+    fn transition_retry_delay_uses_full_jitter_from_20ms_with_a_500ms_cap() {
+        let delay = |jitter: &dyn JitterSource, attempt| {
+            retry_delay_with(
+                jitter,
+                attempt,
+                Duration::from_millis(20),
+                Duration::from_millis(500),
+            )
+        };
+        assert_eq!(delay(&ZeroJitter, 1), Duration::ZERO);
+        assert_eq!(delay(&MaxJitter, 1), Duration::from_millis(20));
+        assert_eq!(delay(&MaxJitter, 2), Duration::from_millis(40));
+        assert_eq!(delay(&MaxJitter, 3), Duration::from_millis(80));
+        assert_eq!(delay(&MaxJitter, 4), Duration::from_millis(160));
+        assert_eq!(delay(&MaxJitter, 5), Duration::from_millis(320));
+        assert_eq!(delay(&MaxJitter, 6), Duration::from_millis(500));
+        assert_eq!(delay(&MaxJitter, 30), Duration::from_millis(500));
+        assert_eq!(delay(&HalfJitter, 6), Duration::from_millis(250));
+    }
+
+    #[test]
     fn visibility_backoff_lies_within_half_d_and_d() {
         for receive_count in 1..=25u32 {
             let d_secs = 1u64
