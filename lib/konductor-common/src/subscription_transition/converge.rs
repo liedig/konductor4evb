@@ -293,7 +293,7 @@ async fn converge_rules(
         .ok_or_else(|| deadline(ctx))?;
     let mut own_enable = false;
     loop {
-        let target = effective_state(ctx, producer, &snapshot, coverage);
+        let mut target = effective_state(ctx, producer, &snapshot, coverage);
         if producer == Producer::Sweep {
             if remaining() < RESERVED_SLICE {
                 let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, deadline(ctx)).await;
@@ -323,8 +323,9 @@ async fn converge_rules(
                         return Err(error);
                     }
                 };
-                if effective_state(ctx, producer, &snapshot, coverage) != target {
-                    continue;
+                let fresh_target = effective_state(ctx, producer, &snapshot, coverage);
+                if fresh_target != target {
+                    target = fresh_target;
                 }
             }
         }
