@@ -3,11 +3,13 @@
 import copy
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qsl
 
 import yaml
 
 REPO = Path(__file__).resolve().parent.parent.parent
 OPENAPI = REPO / "api" / "openapi-oauth.yaml"
+IAM_OPENAPI = REPO / "api" / "openapi-iam.yaml"
 TEMPLATE = REPO / "konductor-core-stack.yaml"
 HTTP_METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 
@@ -42,7 +44,37 @@ class OpenApiContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.document = load_yaml(OPENAPI)
+        cls.iam_document = load_yaml(IAM_OPENAPI)
         cls.template = load_yaml(TEMPLATE)
+
+    def test_subscription_state_commands_carry_request_time_epoch(self):
+        for surface, document in (
+            ("oauth", self.document),
+            ("iam", self.iam_document),
+        ):
+            with self.subTest(surface=surface):
+                integration = document["paths"]["/subscriptions/state"]["post"][
+                    "x-amazon-apigateway-integration"
+                ]
+                request_template = integration["requestTemplates"]["application/json"]
+                parameters = dict(
+                    parse_qsl(request_template, keep_blank_values=True)
+                )
+                indexes = [
+                    key.split(".")[1]
+                    for key, value in parameters.items()
+                    if key.endswith(".Name") and value == "RequestTimeEpoch"
+                ]
+                self.assertEqual(len(indexes), 1)
+                index = indexes[0]
+                self.assertEqual(
+                    parameters[f"MessageAttribute.{index}.Value.StringValue"],
+                    "$context.requestTimeEpoch",
+                )
+                self.assertEqual(
+                    parameters[f"MessageAttribute.{index}.Value.DataType"],
+                    "String",
+                )
 
     def test_every_raw_security_requirement_declares_its_scheme(self):
         declared = self.document.get("components", {}).get("securitySchemes", {})

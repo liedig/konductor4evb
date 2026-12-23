@@ -1497,6 +1497,395 @@ fn entitlement_observability_covers_the_revocation_path_and_drift() {
 }
 
 #[test]
+fn subscription_command_queue_retains_standard_queues_with_bounded_redelivery() {
+    let doc = core_template();
+    let resources = mapping(at(&doc, "Resources"));
+    let queue_count = resources
+        .values()
+        .filter(|resource| text(at(resource, "Type")) == "AWS::SQS::Queue")
+        .count();
+    assert_eq!(queue_count, 12, "the protocol adds no queue");
+
+    let queue = resource(&doc, "SubscriptionsQueue");
+    assert_eq!(text(at(queue, "Type")), "AWS::SQS::Queue");
+    assert_eq!(int(at(props(queue), "VisibilityTimeout")), 180);
+    assert_eq!(
+        int(at(at(props(queue), "RedrivePolicy"), "maxReceiveCount")),
+        3
+    );
+    assert_eq!(
+        text(at(at(props(queue), "RedrivePolicy"), "deadLetterTargetArn")),
+        "SubscriptionsDlq.Arn"
+    );
+    assert_eq!(
+        int(at(
+            props(resource(&doc, "SubscriptionsFunction")),
+            "Timeout"
+        )) * 6,
+        int(at(props(queue), "VisibilityTimeout")),
+        "the queue visibility is six times the function timeout"
+    );
+    for logical_id in ["SubscriptionsQueue", "SubscriptionsDlq"] {
+        let queue = resource(&doc, logical_id);
+        assert_eq!(text(at(queue, "Type")), "AWS::SQS::Queue");
+        assert!(mapping(props(queue)).get("FifoQueue").is_none());
+        assert!(mapping(props(queue))
+            .get("ContentBasedDeduplication")
+            .is_none());
+    }
+}
+
+#[test]
+fn subscription_command_queues_deny_every_sender_except_the_api_role() {
+    let doc = core_template();
+    let policy = resource(&doc, "SubscriptionsQueueAdmissionOnlyPolicy");
+    assert_eq!(text(at(policy, "Type")), "AWS::SQS::QueuePolicy");
+    let queues: Vec<&str> = seq(at(props(policy), "Queues")).iter().map(text).collect();
+    assert_eq!(queues, ["SubscriptionsQueue", "SubscriptionsDlq"]);
+
+    let statements = seq(at(at(props(policy), "PolicyDocument"), "Statement"));
+    assert_eq!(statements.len(), 1);
+    let deny = &statements[0];
+    assert_eq!(text(at(deny, "Effect")), "Deny");
+    assert_eq!(text(at(deny, "Principal")), "*");
+    assert_eq!(seq(at(deny, "Action")), &["sqs:SendMessage"]);
+    let resources: Vec<&str> = seq(at(deny, "Resource")).iter().map(text).collect();
+    assert_eq!(
+        resources,
+        ["SubscriptionsQueue.Arn", "SubscriptionsDlq.Arn"]
+    );
+
+    let exempt = seq(at(
+        at(at(deny, "Condition"), "ArnNotLike"),
+        "aws:PrincipalArn",
+    ));
+    assert_eq!(text(&exempt[0]), "KonductorApiSqsRole.Arn");
+    assert_eq!(
+        text(&exempt[1]),
+        "arn:aws:sts::${AWS::AccountId}:assumed-role/konductor-apigw-sqs-role/*"
+    );
+}
+
+#[test]
+fn subscription_api_role_trusts_only_api_gateway_in_this_account() {
+    let doc = core_template();
+    let role = resource(&doc, "KonductorApiSqsRole");
+    let statements = seq(at(at(props(role), "AssumeRolePolicyDocument"), "Statement"));
+    assert_eq!(statements.len(), 1);
+    let statement = &statements[0];
+    assert_eq!(text(at(statement, "Effect")), "Allow");
+    assert_eq!(
+        text(at(at(statement, "Principal"), "Service")),
+        "apigateway.amazonaws.com"
+    );
+    assert_eq!(text(at(statement, "Action")), "sts:AssumeRole");
+    assert_eq!(
+        text(at(
+            at(at(statement, "Condition"), "StringEquals"),
+            "aws:SourceAccount"
+        )),
+        "AWS::AccountId"
+    );
+}
+
+#[test]
+fn revocation_worker_concurrency_has_one_numeric_template_source() {
+    let doc = core_template();
+    let worker = props(resource(&doc, "EntitlementRevocationWorkerFunction"));
+    assert_eq!(int(at(worker, "ReservedConcurrentExecutions")), 2);
+    let trigger = at(at(at(worker, "Events"), "RevocationQueue"), "Properties");
+    assert_eq!(
+        int(at(at(trigger, "ScalingConfig"), "MaximumConcurrency")),
+        2
+    );
+
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../konductor-core-stack.yaml");
+    let source = std::fs::read_to_string(path).expect("read core template source");
+    assert_eq!(
+        source
+            .matches("ReservedConcurrentExecutions: &EntitlementRevocationWorkerConcurrency 2")
+            .count(),
+        1
+    );
+    assert_eq!(
+        source
+            .matches("MaximumConcurrency: *EntitlementRevocationWorkerConcurrency")
+            .count(),
+        1
+    );
+    assert!(!source.contains("RevocationWorkerConcurrency:\n"));
+}
+
+#[test]
+fn coverage_sweep_disables_async_retries_and_can_describe_rules() {
+    let doc = core_template();
+    let invoke = resource(&doc, "EntitlementCoverageSweepEventInvokeConfig");
+    assert_eq!(text(at(invoke, "Type")), "AWS::Lambda::EventInvokeConfig");
+    assert_eq!(
+        text(at(props(invoke), "FunctionName")),
+        "EntitlementCoverageSweepFunction"
+    );
+    assert_eq!(text(at(props(invoke), "Qualifier")), "$LATEST");
+    assert_eq!(int(at(props(invoke), "MaximumRetryAttempts")), 0);
+
+    let function = resource(&doc, "EntitlementCoverageSweepFunction");
+    let policies = seq(at(props(function), "Policies"));
+    let describe = policies
+        .iter()
+        .filter_map(|policy| policy.get("Statement"))
+        .flat_map(seq)
+        .find(|statement| {
+            seq(at(statement, "Action"))
+                .iter()
+                .any(|action| text(action) == "events:DescribeRule")
+        })
+        .expect("sweep must describe actual rule state");
+    assert_eq!(
+        text(at(describe, "Resource")),
+        "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/${Organization}-*"
+    );
+}
+
+#[test]
+fn coverage_sweep_metric_filters_match_summary_and_repair_logs() {
+    let doc = core_template();
+    for (logical_id, pattern, metric_name) in [
+        (
+            "EntitlementCoverageSweepCompletedFilter",
+            "{ $.fields.message = \"coverage sweep finished\" && $.fields.scanComplete IS TRUE }",
+            "EntitlementCoverageSweepCompleted",
+        ),
+        (
+            "EntitlementCoverageSweepRuleRepairsFilter",
+            "{ $.fields.message = \"coverage sweep repaired rule\" }",
+            "EntitlementCoverageSweepRuleRepairs",
+        ),
+    ] {
+        let filter = resource(&doc, logical_id);
+        assert_eq!(text(at(filter, "Type")), "AWS::Logs::MetricFilter");
+        assert_eq!(
+            text(at(props(filter), "LogGroupName")),
+            "EntitlementCoverageSweepLogGroup"
+        );
+        assert_eq!(text(at(props(filter), "FilterPattern")), pattern);
+        let transformations = seq(at(props(filter), "MetricTransformations"));
+        assert_eq!(transformations.len(), 1);
+        let transformation = &transformations[0];
+        assert_eq!(text(at(transformation, "MetricName")), metric_name);
+        assert_eq!(
+            text(at(transformation, "MetricNamespace")),
+            "Konductor/Entitlements"
+        );
+        assert_eq!(text(at(transformation, "MetricValue")), "1");
+    }
+}
+
+fn assert_alarm_function_dimension(doc: &Value, logical_id: &str) {
+    let alarm = props(resource(doc, logical_id));
+    let dimensions = seq(at(alarm, "Dimensions"));
+    assert_eq!(dimensions.len(), 1);
+    assert_eq!(text(at(&dimensions[0], "Name")), "FunctionName");
+    assert_eq!(
+        text(at(&dimensions[0], "Value")),
+        "EntitlementCoverageSweepFunction"
+    );
+}
+
+#[test]
+fn coverage_sweep_errors_alarm_counts_failed_invocations_for_one_hour() {
+    let doc = core_template();
+    let alarm = props(resource(&doc, "EntitlementCoverageSweepErrorsAlarm"));
+    assert_eq!(text(at(alarm, "Namespace")), "AWS/Lambda");
+    assert_eq!(text(at(alarm, "MetricName")), "Errors");
+    assert_alarm_function_dimension(&doc, "EntitlementCoverageSweepErrorsAlarm");
+    assert_eq!(text(at(alarm, "Statistic")), "Sum");
+    assert_eq!(int(at(alarm, "Period")), 3600);
+    assert_eq!(int(at(alarm, "EvaluationPeriods")), 1);
+    assert_eq!(int(at(alarm, "Threshold")), 1);
+    assert_eq!(
+        text(at(alarm, "ComparisonOperator")),
+        "GreaterThanOrEqualToThreshold"
+    );
+}
+
+#[test]
+fn coverage_sweep_missed_run_alarm_requires_two_hours_without_a_completed_scan() {
+    let doc = core_template();
+    let alarm = props(resource(&doc, "EntitlementCoverageSweepMissedRunAlarm"));
+    assert_eq!(text(at(alarm, "Namespace")), "Konductor/Entitlements");
+    assert_eq!(
+        text(at(alarm, "MetricName")),
+        "EntitlementCoverageSweepCompleted"
+    );
+    assert_eq!(text(at(alarm, "Statistic")), "Sum");
+    assert_eq!(int(at(alarm, "Period")), 3600);
+    assert_eq!(int(at(alarm, "EvaluationPeriods")), 2);
+    assert_eq!(int(at(alarm, "DatapointsToAlarm")), 2);
+    assert_eq!(int(at(alarm, "Threshold")), 1);
+    assert_eq!(text(at(alarm, "ComparisonOperator")), "LessThanThreshold");
+    assert_eq!(text(at(alarm, "TreatMissingData")), "breaching");
+}
+
+#[test]
+fn coverage_sweep_duration_alarm_warns_before_the_function_timeout() {
+    let doc = core_template();
+    let alarm = props(resource(&doc, "EntitlementCoverageSweepDurationAlarm"));
+    assert_eq!(text(at(alarm, "Namespace")), "AWS/Lambda");
+    assert_eq!(text(at(alarm, "MetricName")), "Duration");
+    assert_alarm_function_dimension(&doc, "EntitlementCoverageSweepDurationAlarm");
+    assert_eq!(text(at(alarm, "Statistic")), "Maximum");
+    assert_eq!(int(at(alarm, "Period")), 3600);
+    assert_eq!(int(at(alarm, "EvaluationPeriods")), 1);
+    assert_eq!(int(at(alarm, "Threshold")), 200000);
+    assert_eq!(
+        text(at(alarm, "ComparisonOperator")),
+        "GreaterThanThreshold"
+    );
+}
+
+#[test]
+fn coverage_sweep_rule_repairs_alarm_counts_every_repair_for_one_hour() {
+    let doc = core_template();
+    let alarm = props(resource(&doc, "EntitlementCoverageSweepRuleRepairsAlarm"));
+    assert_eq!(text(at(alarm, "Namespace")), "Konductor/Entitlements");
+    assert_eq!(
+        text(at(alarm, "MetricName")),
+        "EntitlementCoverageSweepRuleRepairs"
+    );
+    assert_eq!(text(at(alarm, "Statistic")), "Sum");
+    assert_eq!(int(at(alarm, "Period")), 3600);
+    assert_eq!(int(at(alarm, "EvaluationPeriods")), 1);
+    assert_eq!(int(at(alarm, "Threshold")), 1);
+    assert_eq!(
+        text(at(alarm, "ComparisonOperator")),
+        "GreaterThanOrEqualToThreshold"
+    );
+}
+
+#[test]
+fn only_errors_and_missed_run_alarms_route_alarm_and_ok_notifications() {
+    let doc = core_template();
+    for logical_id in [
+        "EntitlementCoverageSweepErrorsAlarm",
+        "EntitlementCoverageSweepMissedRunAlarm",
+    ] {
+        let alarm = props(resource(&doc, logical_id));
+        for field in ["AlarmActions", "OKActions"] {
+            let condition = seq(at(alarm, field));
+            assert_eq!(text(&condition[0]), "NotificationsEnabled");
+            assert_eq!(text(&condition[1]), "PlatformNotificationsTopic");
+            assert_eq!(text(&condition[2]), "AWS::NoValue");
+        }
+    }
+
+    for (logical_id, alarm) in mapping(at(&doc, "Resources")) {
+        if text(at(alarm, "Type")) != "AWS::CloudWatch::Alarm" {
+            continue;
+        }
+        let logical_id = text(logical_id);
+        if ![
+            "EntitlementCoverageSweepErrorsAlarm",
+            "EntitlementCoverageSweepMissedRunAlarm",
+        ]
+        .contains(&logical_id)
+        {
+            assert!(
+                mapping(props(alarm)).get("AlarmActions").is_none(),
+                "{logical_id}"
+            );
+            assert!(
+                mapping(props(alarm)).get("OKActions").is_none(),
+                "{logical_id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn platform_topic_accepts_only_the_two_routed_sweep_alarm_arns() {
+    let doc = core_template();
+    let policy = resource(&doc, "PlatformNotificationsTopicPolicy");
+    let statements = seq(at(at(props(policy), "PolicyDocument"), "Statement"));
+    let cloudwatch = statements
+        .iter()
+        .find(|statement| {
+            at(statement, "Principal")
+                .get("Service")
+                .map(text)
+                .is_some_and(|service| service == "cloudwatch.amazonaws.com")
+        })
+        .expect("CloudWatch alarm publishing statement");
+    assert_eq!(text(at(cloudwatch, "Effect")), "Allow");
+    assert_eq!(text(at(cloudwatch, "Action")), "sns:Publish");
+    assert_eq!(
+        text(at(cloudwatch, "Resource")),
+        "PlatformNotificationsTopic"
+    );
+    let source_arns = seq(at(
+        at(at(cloudwatch, "Condition"), "ArnEquals"),
+        "aws:SourceArn",
+    ));
+    let source_arns: Vec<&str> = source_arns.iter().map(text).collect();
+    assert_eq!(
+        source_arns,
+        [
+            "EntitlementCoverageSweepErrorsAlarm.Arn",
+            "EntitlementCoverageSweepMissedRunAlarm.Arn"
+        ]
+    );
+}
+
+#[test]
+fn every_sweep_alarm_description_links_its_runbook_and_log_query() {
+    const RUNBOOK: &str =
+        "https://liedig.github.io/konductor4evb/operations/entitlement-revocation/";
+    const SUMMARY_QUERY: &str = "fields @timestamp, fields.outcome, fields.reason, fields.scanComplete, fields.failed | filter fields.message = \"coverage sweep finished\" | sort @timestamp desc";
+    const REPAIR_QUERY: &str = "fields @timestamp, fields.producer, fields.consumer, fields.environment, fields.actualState, fields.effectiveState | filter fields.message = \"coverage sweep repaired rule\" | sort @timestamp desc";
+    let doc = core_template();
+    for (logical_id, query) in [
+        ("EntitlementCoverageSweepErrorsAlarm", SUMMARY_QUERY),
+        ("EntitlementCoverageSweepMissedRunAlarm", SUMMARY_QUERY),
+        ("EntitlementCoverageSweepDurationAlarm", SUMMARY_QUERY),
+        ("EntitlementCoverageSweepRuleRepairsAlarm", REPAIR_QUERY),
+    ] {
+        let description = text(at(props(resource(&doc, logical_id)), "AlarmDescription"));
+        assert!(
+            description.contains(&format!("{RUNBOOK}#{}", logical_id.to_lowercase())),
+            "{logical_id}: {description}"
+        );
+        assert!(description.contains("Logs Insights:"), "{logical_id}");
+        assert!(description.contains(query), "{logical_id}: {description}");
+        for reason in [
+            "completed",
+            "candidate_failures",
+            "entitlement_read_failed",
+            "fail_closed_incomplete",
+            "deadline",
+            "scan_failed",
+        ] {
+            assert!(
+                description.contains(reason),
+                "{logical_id} missing {reason}"
+            );
+        }
+    }
+}
+
+#[test]
+fn subscriptions_dlq_alarm_points_to_api_replay_runbook() {
+    let doc = core_template();
+    let description = text(at(
+        props(resource(&doc, "SubscriptionsDlqDepthAlarm")),
+        "AlarmDescription",
+    ));
+    assert!(description.contains("POST /subscriptions/state"));
+    assert!(description.contains(
+        "https://liedig.github.io/konductor4evb/operations/entitlement-revocation/#subscriptionsdlqdepthalarm"
+    ));
+    assert!(!description.contains("inspect and replay"));
+}
+#[test]
 fn activation_materializes_each_environment_via_the_shared_function() {
     let doc = core_template();
     let workflow = resource(&doc, "ActivateSubscriptionWorkflow");
