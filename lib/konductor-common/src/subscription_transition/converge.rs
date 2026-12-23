@@ -77,8 +77,10 @@ fn log_fail_closed(
     ctx: &TransitionContext<'_>,
     producer: Producer,
     attempt: u32,
+    update: Option<UpdateIntent>,
     error: &ControlPlaneError,
 ) {
+    let command = command_time(update);
     tracing::error!(
         producer_role = producer.as_str(),
         consumer = %ctx.stream.consumer_domain,
@@ -92,6 +94,8 @@ fn log_fail_closed(
         entitlement_id = ctx.entitlement_id,
         principal_id = ctx.principal_id,
         authentication_mechanism = ctx.authentication_mechanism,
+        commandAt = command.and_then(CommandTime::accepted).map(|time| time.epoch_ms()),
+        commandAtSource = command.map(CommandTime::source),
         error = %error,
         "subscription transition"
     );
@@ -200,6 +204,7 @@ async fn fail_closed_disable(
     rule_name: &str,
     producer: Producer,
     attempt: u32,
+    update: Option<UpdateIntent>,
 ) -> Result<(), ControlPlaneError> {
     match disable_rule(ctx, rule_name).await {
         Ok(()) | Err(RuleCallError::Missing) => Ok(()),
@@ -207,7 +212,7 @@ async fn fail_closed_disable(
             let error = ControlPlaneError::FailClosedIncomplete {
                 environment: ctx.environment.to_string(),
             };
-            log_fail_closed(ctx, producer, attempt, &error);
+            log_fail_closed(ctx, producer, attempt, update, &error);
             Err(error)
         }
     }
@@ -265,10 +270,13 @@ async fn recover_after_failure(
     own_enable: bool,
     producer: Producer,
     attempt: u32,
+    update: Option<UpdateIntent>,
     error: ControlPlaneError,
 ) -> ControlPlaneError {
     if own_enable {
-        if let Err(fail_closed) = fail_closed_disable(ctx, rule_name, producer, attempt).await {
+        if let Err(fail_closed) =
+            fail_closed_disable(ctx, rule_name, producer, attempt, update).await
+        {
             return fail_closed;
         }
     }
@@ -303,6 +311,7 @@ async fn converge_rules(
                     own_enable,
                     producer,
                     attempts,
+                    update,
                     deadline(ctx),
                 )
                 .await;
@@ -323,7 +332,7 @@ async fn converge_rules(
                     }
                     let error = ControlPlaneError::EventBridge("rule not found".to_string());
                     let error = recover_after_failure(
-                        ctx, &rule_name, own_enable, producer, attempts, error,
+                        ctx, &rule_name, own_enable, producer, attempts, update, error,
                     )
                     .await;
                     return Err(error);
@@ -334,7 +343,7 @@ async fn converge_rules(
                 Ok(Some(_)) => {}
                 Err(error) => {
                     let error = recover_after_failure(
-                        ctx, &rule_name, own_enable, producer, attempts, error,
+                        ctx, &rule_name, own_enable, producer, attempts, update, error,
                     )
                     .await;
                     return Err(error);
@@ -346,7 +355,7 @@ async fn converge_rules(
                         Ok(coverage) => coverage,
                         Err(error) => {
                             let error = recover_after_failure(
-                                ctx, &rule_name, own_enable, producer, attempts, error,
+                                ctx, &rule_name, own_enable, producer, attempts, update, error,
                             )
                             .await;
                             return Err(error);
@@ -366,6 +375,7 @@ async fn converge_rules(
                 own_enable,
                 producer,
                 attempts,
+                update,
                 deadline(ctx),
             )
             .await;
@@ -375,7 +385,8 @@ async fn converge_rules(
             own_enable = true;
             if let Err(error) = enable_rule(ctx, &rule_name).await {
                 let error =
-                    recover_after_failure(ctx, &rule_name, true, producer, attempts, error).await;
+                    recover_after_failure(ctx, &rule_name, true, producer, attempts, update, error)
+                        .await;
                 return Err(error);
             }
         } else {
@@ -386,7 +397,7 @@ async fn converge_rules(
                 }
                 Err(RuleCallError::Failed(error)) => {
                     let error = recover_after_failure(
-                        ctx, &rule_name, own_enable, producer, attempts, error,
+                        ctx, &rule_name, own_enable, producer, attempts, update, error,
                     )
                     .await;
                     return Err(error);
@@ -397,18 +408,20 @@ async fn converge_rules(
         snapshot = match commit::read_snapshot(ctx, producer == Producer::Update).await {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                let error =
-                    recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error)
-                        .await;
+                let error = recover_after_failure(
+                    ctx, &rule_name, own_enable, producer, attempts, update, error,
+                )
+                .await;
                 return Err(error);
             }
         };
         coverage = match read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await {
             Ok(coverage) => coverage,
             Err(error) => {
-                let error =
-                    recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error)
-                        .await;
+                let error = recover_after_failure(
+                    ctx, &rule_name, own_enable, producer, attempts, update, error,
+                )
+                .await;
                 return Err(error);
             }
         };
@@ -421,14 +434,23 @@ async fn converge_rules(
         attempts += 1;
         if attempts >= MAX_ATTEMPTS {
             let error = conflict(ctx, attempts);
-            let error =
-                recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
+            let error = recover_after_failure(
+                ctx, &rule_name, own_enable, producer, attempts, update, error,
+            )
+            .await;
             return Err(error);
         }
         if own_enable && remaining() < ENABLE_LOOP_HEADROOM {
-            let error =
-                recover_after_failure(ctx, &rule_name, true, producer, attempts, deadline(ctx))
-                    .await;
+            let error = recover_after_failure(
+                ctx,
+                &rule_name,
+                true,
+                producer,
+                attempts,
+                update,
+                deadline(ctx),
+            )
+            .await;
             return Err(error);
         }
         backoff(attempts).await;
@@ -550,8 +572,14 @@ pub(super) async fn reconcile<R: Rematerializer>(
             Err(error) if producer == Producer::Revocation => {
                 if let Some(environment) = snapshot.stream.environments.get(ctx.environment) {
                     if commit::has_rule(environment.status) && remaining() >= FAIL_CLOSED_HEADROOM {
-                        fail_closed_disable(ctx, &environment.rule_name, producer, attempts)
-                            .await?;
+                        fail_closed_disable(
+                            ctx,
+                            &environment.rule_name,
+                            producer,
+                            attempts,
+                            update,
+                        )
+                        .await?;
                         log_outcome(
                             ctx,
                             producer,
@@ -1146,7 +1174,9 @@ mod tests {
             &[&enable_rule, &disable_rule]
         );
         let buffer = LogBuffer::default();
-        let _log_lock = LOG_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _log_lock = LOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _guard = tracing::subscriber::set_default(log_subscriber(&buffer));
 
         let result = reconcile_update(
