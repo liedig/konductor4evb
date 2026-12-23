@@ -56,6 +56,36 @@ pub async fn handle(
     message_id: &str,
     remaining: RemainingTime<'_>,
 ) -> Result<()> {
+    let result = handle_inner(
+        clients, authorizer, record, message, principal, message_id, remaining,
+    )
+    .await;
+
+    if result.is_err() {
+        let max_receive_count = command::configured_max_receive_count()?;
+        if command::is_final_receive(record, max_receive_count) {
+            let cp_bus = env::var("KONDUKTOR_EVENT_BUS").context("KONDUKTOR_EVENT_BUS not set")?;
+            report::emit_failed(
+                &clients.eb,
+                &cp_bus,
+                &message.body.subscription_id,
+                UpdateFailureReason::RetriesExhausted.to_string(),
+            )
+            .await?;
+        }
+    }
+
+    result
+}
+async fn handle_inner(
+    clients: &Clients,
+    authorizer: &DynamoGrantEngine,
+    record: &Value,
+    message: &UpdateStateMessage,
+    principal: &TrustedPrincipal,
+    message_id: &str,
+    remaining: RemainingTime<'_>,
+) -> Result<()> {
     let cp_bus = env::var("KONDUKTOR_EVENT_BUS").context("KONDUKTOR_EVENT_BUS not set")?;
     let streams_table = env::var("EVENT_STREAMS_TABLE").context("EVENT_STREAMS_TABLE not set")?;
     let entitlements_table =
@@ -115,16 +145,7 @@ pub async fn handle(
         function_arn,
         consumer_account_id: domain.owner_account_id.clone(),
     };
-    let outcomes = match runner.run(body, command_time).await {
-        Ok(outcomes) => outcomes,
-        Err(error) => {
-            let max_receive_count = command::configured_max_receive_count()?;
-            if command::is_final_receive(record, max_receive_count) {
-                emit_failed(UpdateFailureReason::RetriesExhausted.to_string()).await?;
-            }
-            return Err(error);
-        }
-    };
+    let outcomes = runner.run(body, command_time).await?;
     let env_outcomes = outcomes.values;
 
     if env_outcomes.is_empty() {
