@@ -410,11 +410,14 @@ async fn finish(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     use aws_sdk_cloudwatch::operation::put_metric_alarm::PutMetricAlarmOutput;
     use aws_sdk_dynamodb::operation::query::QueryOutput;
-    use aws_sdk_dynamodb::operation::update_item::{UpdateItemInput, UpdateItemOutput};
+    use aws_sdk_dynamodb::operation::update_item::UpdateItemOutput;
+    use aws_sdk_dynamodb::types::{AttributeValue, ReturnValue};
     use aws_sdk_eventbridge::operation::put_rule::PutRuleOutput;
     use aws_sdk_eventbridge::operation::put_targets::PutTargetsOutput;
     use aws_sdk_eventbridge::types::RuleState;
@@ -549,26 +552,30 @@ mod tests {
             .then_output(|| PutMetricAlarmOutput::builder().build())
     }
 
-    fn entry_field(req: &UpdateItemInput, field: &str) -> Option<String> {
-        req.expression_attribute_values()?
-            .get(":entry")?
-            .as_m()
-            .ok()?
-            .get(field)?
-            .as_s()
-            .ok()
-            .cloned()
-    }
-
-    fn merge_rule(expected_status: &'static str) -> Rule {
+    fn merge_rule(expected_status: &'static str, stored_enabled: bool) -> Rule {
         mock!(aws_sdk_dynamodb::Client::update_item)
             .match_requests(move |req| {
+                let expression = req.update_expression().unwrap_or_default();
                 req.table_name() == Some("konductor-event-streams")
-                    && req.update_expression()
-                        == Some("SET environments.#env = :entry, updatedAt = :now")
-                    && entry_field(req, "status").as_deref() == Some(expected_status)
+                    && req.condition_expression() == Some("attribute_exists(environments.#env)")
+                    && req.return_values() == Some(&ReturnValue::AllNew)
+                    && expression.contains("environments.#env.status = :status")
+                    && !expression.contains("enabled")
+                    && req
+                        .expression_attribute_values()
+                        .and_then(|values| values.get(":status"))
+                        .and_then(|value| value.as_s().ok())
+                        .map(String::as_str)
+                        == Some(expected_status)
             })
-            .then_output(|| UpdateItemOutput::builder().build())
+            .then_output(move || {
+                let entry =
+                    HashMap::from([("enabled".to_string(), AttributeValue::Bool(stored_enabled))]);
+                let environments = HashMap::from([("dev".to_string(), AttributeValue::M(entry))]);
+                UpdateItemOutput::builder()
+                    .attributes("environments", AttributeValue::M(environments))
+                    .build()
+            })
     }
 
     fn clients(
@@ -593,7 +600,7 @@ mod tests {
         let rule = put_rule_rule(RuleState::Enabled, 3);
         let targets = put_targets_rule("shipping");
         let alarm = alarm_rule();
-        let merge = merge_rule("ACTIVE");
+        let merge = merge_rule("ACTIVE", true);
         let clients = clients(
             &[&entitlements, &merge],
             &[&describe],
@@ -624,7 +631,7 @@ mod tests {
         let describe = describe_not_found_rule();
         let rule = put_rule_rule(RuleState::Enabled, 3);
         let alarm = alarm_rule();
-        let merge = merge_rule("AWAITING_PROMOTION");
+        let merge = merge_rule("AWAITING_PROMOTION", true);
         let clients = clients(&[&entitlements, &merge], &[&describe], &[&rule], &[&alarm]);
 
         let outcome = handle(&clients, input("shipping", "billing", true))
@@ -645,7 +652,7 @@ mod tests {
         let entitlements = no_entitlements_rule();
         let describe = describe_rule(3);
         let rule = put_rule_rule(RuleState::Enabled, 3);
-        let merge = merge_rule("FAILED");
+        let merge = merge_rule("FAILED", true);
         let clients = clients(&[&entitlements, &merge], &[&describe], &[&rule], &[]);
 
         let outcome = handle(&clients, input("shipping", "billing", true))
@@ -669,7 +676,7 @@ mod tests {
         let rule = put_rule_rule(RuleState::Disabled, 3);
         let targets = put_targets_rule("shipping");
         let alarm = alarm_rule();
-        let merge = merge_rule("ACTIVE");
+        let merge = merge_rule("ACTIVE", false);
         let clients = clients(&[&merge], &[&describe], &[&rule, &targets], &[&alarm]);
 
         let outcome = handle(&clients, input("shipping", "billing", false))
@@ -688,7 +695,7 @@ mod tests {
         let rule = put_rule_rule(RuleState::Enabled, 3);
         let targets = put_targets_rule("billing");
         let alarm = alarm_rule();
-        let merge = merge_rule("ACTIVE");
+        let merge = merge_rule("ACTIVE", true);
         let clients = clients(&[&merge], &[&describe], &[&rule, &targets], &[&alarm]);
 
         let outcome = handle(&clients, input("billing", "billing", true))
@@ -706,7 +713,7 @@ mod tests {
         let rule = put_rule_rule(RuleState::Enabled, 3);
         let targets = put_targets_rule("shipping");
         let alarm = alarm_rule();
-        let merge = merge_rule("ACTIVE");
+        let merge = merge_rule("ACTIVE", true);
         let clients = clients(
             &[&entitlements, &merge],
             &[&describe],
@@ -739,7 +746,7 @@ mod tests {
             )
         });
         let targets = put_targets_rule("shipping");
-        let merge = merge_rule("FAILED");
+        let merge = merge_rule("FAILED", true);
         let clients = clients(
             &[&entitlements, &merge],
             &[&describe],

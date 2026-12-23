@@ -599,7 +599,7 @@ fn publish_queue_writes_are_restricted_to_admission() {
         .find(|s| text(at(s, "Sid")) == "DenyNonAdmissionSenders")
         .expect("queue policy must deny non-admission senders");
     assert_eq!(text(at(deny, "Effect")), "Deny");
-    let actions: Vec<&str> = seq(at(deny, "Action")).iter().map(|a| text(a)).collect();
+    let actions: Vec<&str> = seq(at(deny, "Action")).iter().map(text).collect();
     assert!(
         actions.contains(&"sqs:SendMessage"),
         "sqs:SendMessage authorizes both send APIs (batch has no distinct IAM action), got {actions:?}"
@@ -903,10 +903,7 @@ fn publish_request_schema_rejects_platform_owned_fields() {
             !boolean(at(schema, "additionalProperties")),
             "PublishRequest must reject unknown (platform-owned) fields"
         );
-        let mut required: Vec<&str> = seq(at(schema, "required"))
-            .iter()
-            .map(|v| text(v))
-            .collect();
+        let mut required: Vec<&str> = seq(at(schema, "required")).iter().map(text).collect();
         required.sort_unstable();
         assert_eq!(required, ["data", "domain", "eventName"]);
     }
@@ -997,10 +994,7 @@ fn schema_request_schemas_reject_platform_owned_fields() {
         let schemas = at(at(&doc, "components"), "schemas");
         let create = at(schemas, "CreateSchemaRequest");
         assert!(!boolean(at(create, "additionalProperties")));
-        let mut create_required: Vec<&str> = seq(at(create, "required"))
-            .iter()
-            .map(|v| text(v))
-            .collect();
+        let mut create_required: Vec<&str> = seq(at(create, "required")).iter().map(text).collect();
         create_required.sort_unstable();
         assert_eq!(
             create_required,
@@ -1009,10 +1003,7 @@ fn schema_request_schemas_reject_platform_owned_fields() {
 
         let append = at(schemas, "AppendSchemaVersionRequest");
         assert!(!boolean(at(append, "additionalProperties")));
-        let mut append_required: Vec<&str> = seq(at(append, "required"))
-            .iter()
-            .map(|v| text(v))
-            .collect();
+        let mut append_required: Vec<&str> = seq(at(append, "required")).iter().map(text).collect();
         append_required.sort_unstable();
         assert_eq!(append_required, ["content", "domain", "eventName"]);
     }
@@ -2793,7 +2784,7 @@ fn system_schema_bootstrap_uses_the_registry_name_not_the_ref_arn() {
     fn refs_registry(v: &Value) -> bool {
         match v {
             Value::Tagged(t) => {
-                t.tag.to_string() == "!Ref" && untag(v).as_str() == Some("SystemSchemaRegistry")
+                t.tag == "!Ref" && untag(v).as_str() == Some("SystemSchemaRegistry")
             }
             Value::Mapping(m) => m.values().any(refs_registry),
             Value::Sequence(s) => s.iter().any(refs_registry),
