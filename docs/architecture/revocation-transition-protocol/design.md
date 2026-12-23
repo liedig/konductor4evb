@@ -1,8 +1,8 @@
 # Design: Subscription transition protocol
 
-Request: [architecture unit](../../../.architect/revocation-transition-protocol/architect.json)
-Requirements: F1–F9, Q1–Q7 and C1–C6 in [requirements.jsonl](../../../.architect/revocation-transition-protocol/requirements.jsonl). The user confirmed F1, Q1–Q6 and C1–C2; added F2–F7 and C3 and revised F1, C1 and Q5 on 2026-12-20; and, on 2026-12-22, added F8, F9, Q7, C4 and C5, revised F7 and C3, then added C6 and accepted the residual outage window.
-Diagrams: [design JSON](../../../.architect/revocation-transition-protocol/design.json)
+Request: architecture working record `.architect/revocation-transition-protocol/architect.json`.
+Requirements: F1–F9, Q1–Q7 and C1–C6 in the architecture working record `.architect/revocation-transition-protocol/requirements.jsonl`. The user confirmed F1, Q1–Q6 and C1–C2; added F2–F7 and C3 and revised F1, C1 and Q5 on 2026-12-20; and, on 2026-12-22, added F8, F9, Q7, C4 and C5, revised F7 and C3, then added C6 and accepted the residual outage window.
+Diagrams: architecture working record `.architect/revocation-transition-protocol/design.json`.
 
 > **Correction.** An earlier draft described `POST /subscriptions/state` as a direct Lambda call. It is a queued command: API Gateway sends it to `SubscriptionsQueue` and returns 202. The Before view shows API Gateway and the queue, and this document replaces every claim that rested on the direct-call premise.
 

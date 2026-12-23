@@ -37,6 +37,23 @@ The `DomainProvisioningFailed` payload carries `failedEnvironment` (or `null` fo
 
 All three promotion events share a base payload: `promotionId`, `domain`, `schemaName` (the event name, not the registry's full name), `sourceEnvironment`, `targetEnvironment`, and `toVersion`, plus `fromVersion` once the replay prefix is known. `SchemaPromotionCompleted` adds a `repin` summary (`matched`, `repinned`, `failed`) when the re-pin phase ran; `SchemaPromotionFailed` adds `reason` (`DIVERGED` or `REPLAY_FAILED`) and `failedVersion` when the replay produced a partial prefix. They are emitted by the stream consumer off committed promotions-table transitions, so they are at-least-once and can arrive seconds after the transition.
 
+### Subscription state update payloads
+
+`UpdateSubscriptionSucceeded.environments` reports each converged environment's **effective state**, not an echo of the requested state. A requested enable can therefore carry `enabled: false` when a revocation or newer command wins during reconciliation. Superseded environments are omitted when other environments converge; if every requested environment is superseded, the handler emits `UpdateSubscriptionFailed` instead.
+
+Enabling a FAILED environment first rematerializes it with the rule disabled. When the reconciler outcome is `Rematerialized`, the Succeeded event reports the stored enabled intent and includes the existing `materialization` payload key for that environment. The key carries the `MaterializeStatus` wire string: `AWAITING` when the stored environment is AWAITING_PROMOTION, or `FAILED` when materialization failed. Neither means the environment is ACTIVE or its rule is enabled.
+
+`UpdateSubscriptionFailed.reason` is free text with these transition-protocol values:
+
+| Reason | Meaning |
+|---|---|
+| `superseded by a newer state change` | A newer command committed every requested environment. Existing rules are still converged to stored effective state. |
+| `no covering entitlement for consumer '<consumer>' on '<schema>'` | An enable lacks coverage. This existing not-entitled reason also applies when a superseded enable has no covering entitlement. |
+| `retries exhausted` | The command did not finish within the queue's approximate receive budget. Some environments may have committed; read the subscription and send a new API command only if its state still needs to change. |
+| `invalid command time` | The internal SQS timestamps were malformed or outside the accepted bound, so the command made no write and was acknowledged. |
+
+The receive count is approximate: `retries exhausted` can occasionally be missing or can arrive before a final attempt later succeeds, and separate attempts can emit more than one outcome event. A replay is a new `POST /subscriptions/state` command with a new outcome. Until outcome events carry `requestId`, consumers treat the latest event for a subscription as current. For cross-domain streams the hourly sweep converges rules to stored state; a self-subscription rule can remain different until the next command.
+
 Domain-management events use the source `konductor.domain-management`; subscription events use `konductor.event-streams`. The `DomainRegistrationApproved` event is the key orchestration trigger—it initiates the provisioning workflow via an EventBridge rule on the konductor bus.
 
 **Platform operator notifications.** In addition to the per-event owner notifications above, platform operators get full lifecycle visibility through one subscription point. A single EventBridge rule with an input transformer forwards every lifecycle event on the konductor bus (any `source` with the `konductor.` prefix) to the `konductor-platform-notifications` SNS topic. `PlatformOperatorEmail` is subscribed at deploy time (one-time SNS confirmation required); future notification channel adapters (Slack, SMTP relays) attach as additional topic subscribers. The operator path is SNS-only and independent of SES—in particular, `DomainApprovalNotificationFailed` still reaches operators when SES delivery is the failed dependency.

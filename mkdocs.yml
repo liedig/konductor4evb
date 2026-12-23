@@ -103,6 +103,7 @@ nav:
           - Troubleshoot installation: operations/installation-troubleshooting.md
       - Operate and recover:
           - Domain recovery and cleanup: operations/domain-recovery.md
+          - Entitlement revocation and recovery: operations/entitlement-revocation.md
           - Metadata rollout: operations/metadata-rollout.md
           - Schema promotion: operations/schema-promotion.md
           - System event recovery: operations/system-events.md

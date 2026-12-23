@@ -7,6 +7,25 @@ Older rationale is available through the [decision index](docs/decisions/README.
 
 ## Unreleased
 
+- Add the subscription transition protocol (`pr17-review-wave4/T2`). Queued
+  state commands now use a per-environment acceptance-time command fence and
+  bounded reconciliation, with fail-closed disables when coverage or a rule
+  call cannot be proven safe. Enabling FAILED environments rematerializes them
+  with the rule initially disabled, materialization no longer overwrites a
+  newer stored `enabled` value, and the hourly sweep scans non-REMOVED streams
+  to repair intent and rule drift. Only `KonductorApiSqsRole` may call
+  `SendMessage` on `SubscriptionsQueue` or `SubscriptionsDlq`; replay a failed
+  command through a new API request, not DLQ redrive. New sweep errors,
+  missed-run, duration, and rule-repair alarms join the existing revocation and
+  drift alarms; the first two notify on both alarm and recovery when platform
+  notifications are enabled. `UpdateSubscriptionSucceeded` now reports effective
+  state and omits superseded environments, while `UpdateSubscriptionFailed`
+  adds superseded, retries-exhausted, and invalid-command-time reasons. The
+  subscriptions queue visibility timeout rises from 30 s to 180 s, which also
+  delays subscribe and unsubscribe retries. See the
+  [transition decision](docs/decisions/revocation-transition-protocol.md) and
+  [operations runbook](docs/operations/entitlement-revocation.md) for recovery
+  procedures and accepted outage windows.
 - Declare Konductor for Amazon EventBridge as beta and not production ready in
   the repository README and on the published documentation landing page. Do
   not use it for production workloads. See the
