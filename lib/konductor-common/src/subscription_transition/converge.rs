@@ -130,7 +130,7 @@ fn set_committed_value(
         return;
     }
     if let Some(entry) = snapshot.stream.environments.get_mut(environment) {
-        entry.enabled = update.map_or(false, |intent| intent.requested);
+        entry.enabled = update.is_some_and(|intent| intent.requested);
     }
 }
 
@@ -275,6 +275,7 @@ async fn recover_after_failure(
     error
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn converge_rules(
     ctx: &TransitionContext<'_>,
     producer: Producer,
@@ -680,6 +681,15 @@ mod tests {
     }
 
     fn log_subscriber(buffer: &LogBuffer) -> impl tracing::Subscriber {
+        static GLOBAL_TRACING: std::sync::Once = std::sync::Once::new();
+        GLOBAL_TRACING.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(std::io::sink)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
+        tracing::callsite::rebuild_interest_cache();
         let buffer = buffer.clone();
         tracing_subscriber::fmt()
             .json()
