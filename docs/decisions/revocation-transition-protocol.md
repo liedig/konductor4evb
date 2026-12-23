@@ -167,14 +167,14 @@ DLQ's deny does not block SQS's own dead-letter move.
 
 - Requirements F1–F9, Q1–Q7 and C1–C6, confirmed with the user on 2026-12-20
   and 2026-12-22, recorded in
-  `.architect/revocation-transition-protocol/requirements.jsonl`.
+  architecture working record `.architect/revocation-transition-protocol/requirements.jsonl`.
 - The design document and its rendered diagrams:
   [design](../architecture/revocation-transition-protocol/design.md),
-  `.architect/revocation-transition-protocol/design.json`.
+  architecture working record `.architect/revocation-transition-protocol/design.json`.
 - Four review rounds over seven perspectives (security, failure handling,
   observability, API standards, side effects, testing standard, Rust
   conventions): confirmed findings V1–V82, all handled in the design except
   the follow-ups named above, recorded in
-  `.architect/revocation-transition-protocol/findings.jsonl`.
+  architecture working record `.architect/revocation-transition-protocol/findings.jsonl`.
 
 [Decision index](README.md)

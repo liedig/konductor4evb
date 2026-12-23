@@ -38,7 +38,7 @@ The index summarizes the classification and rationale for each write path.
 | `send-approval-request-notification` | STAY |—(risk noted) |
 | Outcome/notification email handlers (5) | ENVELOPE-DRIVEN | Not applicable |
 | `subscriptions/subscribe.rs` | MIGRATE | `stream-subscription-outcomes` |
-| `subscriptions/update_state.rs` | STAY (confirmed 2026-12-22, `pr17-review-wave4/T2`: fenced commit and convergence) | V34, V44, V68, V78 |
+| `subscriptions/update_state.rs` | STAY (confirmed 2026-12-22, `pr17-review-wave4/T2`: fenced commit and convergence) | V34, V44, V68, V78, outcome-event request correlation |
 | `subscriptions/unsubscribe.rs` | STAY | `fix-unsubscribe-execution-idempotency` |
 | `materialize-subscription-env` | ENVELOPE-DRIVEN (confirmed 2026-12-22, `pr17-review-wave4/T2`: conditional merge preserves stored intent) | V44, V68, materialize compensation, repin race |
 | `subscription-extender` | ENVELOPE-DRIVEN (confirmed 2026-12-22, `pr17-review-wave4/T2`: merge variants and stale-enabled correction) | V44, materialize compensation, repin race |

@@ -4,11 +4,17 @@
 
 ### Requirement: Subscription state command acceptance-time fence
 
-API Gateway SHALL attach a `RequestTimeEpoch` message attribute taken from `$context.requestTimeEpoch` to every `POST /subscriptions/state` command it enqueues, on both the OAuth and IAM surfaces. The subscription command handler SHALL conditionally commit each environment's desired state together with that acceptance time, recorded per environment in the event-stream item. A command whose acceptance time is older than the recorded time for an environment, or equal to it with a different requested value, SHALL be superseded: it SHALL commit nothing for that environment. A command whose acceptance time and requested value both equal the recorded ones SHALL count as already desired and SHALL reapply its rule call. A message without `RequestTimeEpoch` SHALL be treated as older than any recorded command: superseded when a recorded time exists for the environment, otherwise committed without recording a time. A command that requests the already-stored value SHALL still record its acceptance time.
+API Gateway SHALL attach `RequestTimeEpoch` from `$context.requestTimeEpoch` to every enqueued `POST /subscriptions/state` command on both API surfaces. The handler SHALL conditionally commit each environment's desired state and acceptance time together. An older command, or an equal-time command with a different value, SHALL be superseded without a commit; an equal-time redelivery with the same value SHALL reapply its rule call.
 
 #### Scenario: Older command is superseded
 
 - **WHEN** a state command for an environment is processed whose acceptance time is older than the time recorded for that environment
+- **THEN** the handler SHALL commit nothing for that environment
+- **AND THEN** the command SHALL be reported as superseded
+
+#### Scenario: Equal-time command with a different value is superseded
+
+- **WHEN** a state command's acceptance time equals the recorded time but its requested value differs
 - **THEN** the handler SHALL commit nothing for that environment
 - **AND THEN** the command SHALL be reported as superseded
 
@@ -47,7 +53,7 @@ The subscription command handler SHALL validate the command timestamps before an
 
 ### Requirement: Subscription command outcome events for state updates
 
-For `POST /subscriptions/state`, the handler SHALL report each environment's effective state in `UpdateSubscriptionSucceeded`, which can differ from the requested value when a revocation or a newer command wins during processing. A partly applied command SHALL emit `UpdateSubscriptionSucceeded` listing only the converged environments; superseded environments SHALL be omitted from the event and logged. A command whose every requested environment is superseded SHALL emit `UpdateSubscriptionFailed` with reason `superseded by a newer state change`, or with the existing not-entitled reason when the command was an enable and coverage is absent. An enable requested without coverage SHALL emit `UpdateSubscriptionFailed` with the existing not-entitled reason. A command that fails retryably on its final receive SHALL also emit `UpdateSubscriptionFailed` with reason `retries exhausted`. A rematerialized environment SHALL be reported under the existing `materialization` payload key. A command MAY produce more than one outcome event across redeliveries; until the events carry a request correlation, consumers SHALL treat the latest event for a subscription as current.
+For `POST /subscriptions/state`, `UpdateSubscriptionSucceeded` SHALL report effective state, which can differ from the request. A partly applied command SHALL list only converged environments and omit and log superseded ones. A fully superseded command SHALL emit `UpdateSubscriptionFailed` with reason `superseded by a newer state change`. A rematerialized environment SHALL use the existing `materialization` payload key.
 
 #### Scenario: Effective state can differ from the request
 
@@ -63,6 +69,21 @@ For `POST /subscriptions/state`, the handler SHALL report each environment's eff
 
 - **WHEN** every requested environment of a state command is superseded
 - **THEN** the handler SHALL emit `UpdateSubscriptionFailed` with reason `superseded by a newer state change` and acknowledge the message
+
+#### Scenario: Superseded enable without coverage is not entitled
+
+- **WHEN** every requested environment is superseded for an enable command and coverage is absent
+- **THEN** the handler SHALL emit `UpdateSubscriptionFailed` with the existing not-entitled reason
+
+#### Scenario: Enable without coverage is not entitled
+
+- **WHEN** an enable command has no covering entitlement
+- **THEN** the handler SHALL emit `UpdateSubscriptionFailed` with the existing not-entitled reason
+
+#### Scenario: Redeliveries can produce multiple outcome events
+
+- **WHEN** separate receives of a command produce outcome events
+- **THEN** consumers SHALL treat the latest event for the subscription as current until request correlation is available
 
 #### Scenario: Retries exhausted on the final receive
 
@@ -102,7 +123,7 @@ When an authorization store read or a coverage read fails during a state command
 
 ### Requirement: Subscription command queue admission policy
 
-`SubscriptionsQueue` and its dead-letter queue SHALL each carry a queue policy that denies `sqs:SendMessage` to every principal except the API Gateway SQS role, matched by role ARN and assumed-role ARN. That role's trust policy SHALL allow `apigateway.amazonaws.com` only with an `aws:SourceAccount` condition naming the platform account. `SubscriptionsQueue` SHALL have a visibility timeout of 180 seconds, six times the 30-second handler timeout, and SHALL keep its three-receive redrive policy and dead-letter queue. Console and CLI dead-letter redrive SHALL be denied as a consequence; replay SHALL be a new `POST /subscriptions/state` request carrying the failed command's body, which receives a new acceptance time and its own outcome event.
+`SubscriptionsQueue` and its DLQ SHALL deny `sqs:SendMessage` except to the API Gateway SQS role, matched by role and assumed-role ARNs. That role's trust SHALL allow API Gateway only with `aws:SourceAccount` for the platform account. The queue SHALL use a 180-second visibility timeout and keep three receives before dead-lettering. Replay SHALL be a new `POST /subscriptions/state` request, not DLQ redrive.
 
 #### Scenario: Non-API sender is denied
 
@@ -114,6 +135,7 @@ When an authorization store read or a coverage read fails during a state command
 - **WHEN** an operator replays a failed state command from the dead-letter queue
 - **THEN** the replay SHALL be sent as a new `POST /subscriptions/state` request with the failed command's body
 - **AND THEN** it SHALL receive a new acceptance time and its own outcome event
+- **AND THEN** console and CLI dead-letter redrive SHALL be denied
 
 #### Scenario: Visibility timeout outlives the handler
 

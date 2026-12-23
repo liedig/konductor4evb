@@ -24,17 +24,56 @@ environment, SQS message ID or revocation ID, and the relevant alarm period.
 
 ## Alarm map
 
-| Alarm | Meaning and first response |
-|---|---|
-| `SubscriptionsDlqDepthAlarm` | A subscription command exhausted its receives. Follow [Replay a failed subscription command](#replay-a-failed-subscription-command); never DLQ-redrive it. |
-| `EntitlementRevocationDlqDepthAlarm` | A revocation record did not converge. Follow [Redrive the revocation DLQ](#redrive-the-revocation-dlq). |
-| `EntitlementRevocationWorkerErrorsAlarm` | The worker invocation failed. Read [Revocation worker failures](#revocation-worker-failures); per-record batch failures do not increment this alarm. |
-| `EntitlementStreamConsumerIteratorAgeAlarm` | Revocation stream records are accumulating. Check consumer errors and shard progress, then use [Revocation worker failures](#revocation-worker-failures) and [Redrive the revocation DLQ](#redrive-the-revocation-dlq). |
-| `EntitlementCoverageSweepDriftAlarm` | The sweep disabled stored intent because coverage was absent. Inspect `coverage sweep drift` and [Coverage sweep failures](#coverage-sweep-failures). |
-| `EntitlementCoverageSweepErrorsAlarm` | The sweep returned an error, including persistent candidate failures. Follow [Coverage sweep failures](#coverage-sweep-failures). |
-| `EntitlementCoverageSweepMissedRunAlarm` | No complete scan summary arrived for two hours. Follow [Coverage sweep failures](#coverage-sweep-failures) and [rerun the sweep](#rerun-the-sweep). |
-| `EntitlementCoverageSweepDurationAlarm` | The hourly run exceeded 200 seconds and is approaching its timeout. Inspect the summary and [Rerun the sweep](#rerun-the-sweep) only after the current invocation ends. |
-| `EntitlementCoverageSweepRuleRepairsAlarm` | The sweep changed at least one EventBridge rule to match effective state. Inspect `coverage sweep repaired rule` and [Find a late rule caller](#find-a-late-rule-caller). |
+### SubscriptionsDlqDepthAlarm {#subscriptionsdlqdepthalarm}
+
+A subscription command exhausted its receives. Follow
+[Replay a failed subscription command](#replay-a-failed-subscription-command);
+never DLQ-redrive it.
+
+### EntitlementRevocationDlqDepthAlarm {#entitlementrevocationdlqdepthalarm}
+
+A revocation record did not converge. Follow
+[Redrive the revocation DLQ](#redrive-the-revocation-dlq).
+
+### EntitlementRevocationWorkerErrorsAlarm {#entitlementrevocationworkererrorsalarm}
+
+The worker invocation failed. Read
+[Revocation worker failures](#revocation-worker-failures); per-record batch
+failures do not increment this alarm.
+
+### EntitlementStreamConsumerIteratorAgeAlarm {#entitlementstreamconsumeriteratoragealarm}
+
+Revocation stream records are accumulating. Check consumer errors and shard
+progress, then use [Revocation worker failures](#revocation-worker-failures)
+and [Redrive the revocation DLQ](#redrive-the-revocation-dlq).
+
+### EntitlementCoverageSweepDriftAlarm {#entitlementcoveragesweepdriftalarm}
+
+The sweep disabled stored intent because coverage was absent. Inspect
+`coverage sweep drift` and [Coverage sweep failures](#coverage-sweep-failures).
+
+### EntitlementCoverageSweepErrorsAlarm {#entitlementcoveragesweeperrorsalarm}
+
+The sweep returned an error, including persistent candidate failures. Follow
+[Coverage sweep failures](#coverage-sweep-failures).
+
+### EntitlementCoverageSweepMissedRunAlarm {#entitlementcoveragesweepmissedrunalarm}
+
+No complete scan summary arrived for two hours. Follow
+[Coverage sweep failures](#coverage-sweep-failures) and
+[rerun the sweep](#rerun-the-sweep).
+
+### EntitlementCoverageSweepDurationAlarm {#entitlementcoveragesweepdurationalarm}
+
+The hourly run exceeded 200 seconds and is approaching its timeout. Inspect
+the summary and [rerun the sweep](#rerun-the-sweep) only after the current
+invocation ends.
+
+### EntitlementCoverageSweepRuleRepairsAlarm {#entitlementcoveragesweeprulerepairsalarm}
+
+The sweep changed at least one EventBridge rule to match effective state.
+Inspect `coverage sweep repaired rule` and
+[Find a late rule caller](#find-a-late-rule-caller).
 
 The errors and missed-run alarms publish both alarm and recovery notifications
 through `AlarmActions` and `OKActions` when platform notifications are enabled.
@@ -49,8 +88,10 @@ record. The alarm descriptions include the corresponding Logs Insights query.
 ## Verify alarm notifications after deployment
 
 After each deployment, confirm that the platform notifications topic and its
-subscriptions still receive alarm transitions. In the same account and Region
-as the stack, temporarily transition the errors alarm, then restore it:
+subscriptions still receive alarm transitions. First check the alarm's current state with `aws cloudwatch describe-alarms`; alarm actions fire only on a state change. If the errors alarm is already in ALARM, wait for its genuine recovery
+or use the missed-run alarm instead of hiding an operational signal. In the
+same account and Region as the stack, temporarily transition an alarm that is
+currently OK, then restore it:
 
 ```bash
 aws cloudwatch set-alarm-state \
@@ -88,6 +129,7 @@ already have committed some environments.
 | `FailClosedIncomplete` | EventBridge or DynamoDB remained unavailable during the corrective disable. This is the accepted residual window: an enabled rule may remain until redelivery or the next sweep succeeds. |
 | Rematerialization returns AWAITING or FAILED | The Succeeded event includes the `materialization` payload. Resolve promotion or materialization errors; do not treat AWAITING as ACTIVE. |
 | Late `EnableRule`, `DisableRule`, or `PutRule` | The command reread, superseded redelivery, worker, or sweep narrows the rule to effective state. Use [Find a late rule caller](#find-a-late-rule-caller) if drift recurs. |
+| `MalformedCommandFence` in logs | A stored command-fence value is malformed and cannot safely order commands. Follow [Clear a bad command-fence entry](#clear-a-bad-command-fence-entry) before replaying. |
 
 The receive count is approximate, so `retries exhausted` can occasionally be
 missing or can precede a later successful attempt. A resend has its own
@@ -103,9 +145,11 @@ acceptance time and outcome event.
    schema, requested environments, original message ID, and failure logs.
 2. Read the current subscription. Decide whether any environments still need
    the requested state; do not assume the DLQ body was never committed.
-3. Send a new authenticated `POST /subscriptions/state` request with the
-   original request body through the OAuth API. Do not copy SQS attributes into
-   the request: API Gateway creates a new acceptance-time fence.
+3. The SQS body is an envelope shaped as `{"body": <request JSON>}`. Send a
+   new authenticated `POST /subscriptions/state` request through the OAuth API,
+   using the value of the DLQ message's `body` field as the request body, not
+   the outer SQS envelope. Do not copy SQS attributes into the request: API
+   Gateway creates a new acceptance-time fence.
 4. Confirm the new SQS message ID and its outcome event. Check effective state,
    not just the requested value, and check `materialization` when present.
 5. Delete the inspected DLQ message only through the authorized operator path
@@ -114,10 +158,13 @@ acceptance time and outcome event.
 ## Entitlement store outage
 
 An entitlement read failure is not proof of revocation. The update handler
-returns a retryable failure when authorization storage fails. The worker and
-sweep disable affected rules without committing a new desired state when they
-cannot establish coverage. This fail-closed behavior can temporarily interrupt
-delivery while preserving the stored intent needed for recovery.
+returns a retryable failure when authorization storage fails. The worker SHALL disable affected rules without committing a new desired state and SHALL fail
+the record. In contrast, the sweep SHALL abort with reason
+`entitlement_read_failed`, with no write and no enable; it attempts a
+fail-closed disable of only a rule that the same sweep run had just enabled.
+This behavior can temporarily interrupt delivery while preserving the stored
+intent needed for recovery, without a transient sweep read error disabling
+subscriptions in bulk.
 
 If a post-enable read fails, or an enable has an unknown result, the reconciler
 attempts a corrective `DisableRule`. If that disable cannot finish, the named
@@ -188,10 +235,10 @@ The schedule is the only automatic retry layer; asynchronous Lambda retries
 are disabled. A scan with candidate failures counts as a completed run for the
 missed-run alarm, so use the errors alarm and `failed` count as well.
 
-A missing rule is converged only when effective state is disabled. Otherwise
-it increments `ruleMissing` and fails that candidate. A repair log includes the
-actual rule state, effective state, stored value, and coverage; use it to
-distinguish entitlement drift from a late rule writer.
+A missing rule increments `ruleMissing` in both cases: it is converged when
+effective state is disabled, and fails the candidate only when effective state is enabled. A repair log includes the actual rule state, effective state,
+stored value, and coverage; use it to distinguish entitlement drift from a
+late rule writer.
 
 ## Rerun the sweep
 
@@ -211,11 +258,13 @@ schedule remains the backstop if a manual run is unnecessary.
 
 ## Find a late rule caller
 
-Search CloudTrail management events in the producer account and Region for
-`EnableRule`, `DisableRule`, and `PutRule` around the repair timestamp. Filter
-on the rule name `{consumer}-{detailType}` and bus
-`{org}-{env}-{producer}-event-bus`. `PutRule` matters because materialize uses
-it for both rule creation and the stale-enabled correction.
+Search CloudTrail management events in the Konductor platform account, in the
+core stack's Region, for `EnableRule`, `DisableRule`, and `PutRule` around the
+repair timestamp. Filter on the rule name `{consumer}-{detailType}` and bus
+`{org}-{env}-{producer}-event-bus`. The rule lives on that platform-account
+bus; a same-named bus in the domain account is a different resource. `PutRule`
+matters because materialize uses it for both rule creation and the
+stale-enabled correction.
 
 Compare `userIdentity`, source IP, AWS service principal, request ID, and
 `eventTime` with the reconciler logs. Update logs carry the SQS message ID,
@@ -250,9 +299,10 @@ routine response to a superseded event.
 ## Deploy, rollback, and roll-forward
 
 Before the first protocol deployment, drain `SubscriptionsQueue`: stop new
-state-update callers, then wait until both visible and in-flight message counts
-are zero. Do not purge accepted customer commands. Resume callers only after
-the new API mapping, queue policy, and handler are deployed together.
+subscribe, unsubscribe, and state-update callers, then wait until all
+subscribe, unsubscribe, and state-update messages are gone and both visible and in-flight message counts are zero. Do not purge accepted customer
+commands. Resume all subscription write callers only after the new API
+mapping, queue policy, and handler are deployed together.
 
 Before a roll-forward after a rollback, drain `SubscriptionsQueue` the same
 way; older code ignores the fence and writes around it, so a fence recorded
