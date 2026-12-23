@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::backoff::{retry_delay_with, UuidJitter};
+use crate::backoff::{transition_retry_delay, UuidJitter};
 use crate::error::ControlPlaneError;
 use crate::streams::StreamStatus;
 
@@ -117,13 +117,7 @@ fn conflict(ctx: &TransitionContext<'_>, attempts: u32) -> ControlPlaneError {
 }
 
 async fn backoff(attempt: u32) {
-    tokio::time::sleep(retry_delay_with(
-        &UuidJitter,
-        attempt,
-        Duration::from_millis(20),
-        Duration::from_millis(500),
-    ))
-    .await;
+    tokio::time::sleep(transition_retry_delay(&UuidJitter, attempt)).await;
 }
 
 fn set_committed_value(

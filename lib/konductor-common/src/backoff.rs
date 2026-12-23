@@ -7,6 +7,8 @@ use std::time::Duration;
 const RETRY_BASE: Duration = Duration::from_millis(100);
 const RETRY_CAP: Duration = Duration::from_secs(1);
 const MAX_VISIBILITY_BACKOFF_SECS: u64 = 60;
+const TRANSITION_RETRY_BASE: Duration = Duration::from_millis(20);
+const TRANSITION_RETRY_CAP: Duration = Duration::from_millis(500);
 
 /// Randomness for jittered delays. Implementations return a uniformly random
 /// duration within the given bound.
@@ -48,6 +50,11 @@ pub fn retry_delay_with(
     let shift = attempt.saturating_sub(1).min(13);
     let budget = base.saturating_mul(1 << shift).min(cap);
     jitter.up_to(budget)
+}
+
+/// Transition retry delay with injectable full jitter and bounded exponential growth.
+pub fn transition_retry_delay(jitter: &dyn JitterSource, attempt: u32) -> Duration {
+    retry_delay_with(jitter, attempt, TRANSITION_RETRY_BASE, TRANSITION_RETRY_CAP)
 }
 
 /// Redelivery delay for a throttled message seen `receive_count` times
