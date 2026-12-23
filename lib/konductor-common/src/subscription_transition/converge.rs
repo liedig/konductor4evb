@@ -7,7 +7,7 @@ use crate::streams::StreamStatus;
 use super::command_time::CommandTime;
 use super::commit::{self, CommitKind, Snapshot};
 use super::coverage::{read_coverage, Coverage};
-use super::{Rematerializer, RemainingTime, TransitionContext, TransitionOutcome};
+use super::{RemainingTime, Rematerializer, TransitionContext, TransitionOutcome};
 
 const MAX_ATTEMPTS: u32 = 8;
 const RESERVED_SLICE: Duration = Duration::from_secs(16);
@@ -169,10 +169,7 @@ enum RuleCallError {
     Failed(ControlPlaneError),
 }
 
-async fn disable_rule(
-    ctx: &TransitionContext<'_>,
-    rule_name: &str,
-) -> Result<(), RuleCallError> {
+async fn disable_rule(ctx: &TransitionContext<'_>, rule_name: &str) -> Result<(), RuleCallError> {
     let bus = format!(
         "{}-{}-{}-event-bus",
         ctx.organization, ctx.environment, ctx.stream.producer_domain
@@ -216,7 +213,10 @@ async fn fail_closed_disable(
     }
 }
 
-async fn enable_rule(ctx: &TransitionContext<'_>, rule_name: &str) -> Result<(), ControlPlaneError> {
+async fn enable_rule(
+    ctx: &TransitionContext<'_>,
+    rule_name: &str,
+) -> Result<(), ControlPlaneError> {
     let bus = format!(
         "{}-{}-{}-event-bus",
         ctx.organization, ctx.environment, ctx.stream.producer_domain
@@ -296,14 +296,35 @@ async fn converge_rules(
         let mut target = effective_state(ctx, producer, &snapshot, coverage);
         if producer == Producer::Sweep {
             if remaining() < RESERVED_SLICE {
-                let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, deadline(ctx)).await;
+                let error = recover_after_failure(
+                    ctx,
+                    &rule_name,
+                    own_enable,
+                    producer,
+                    attempts,
+                    deadline(ctx),
+                )
+                .await;
                 return Err(error);
             }
             match describe_rule(ctx, &rule_name).await {
-                Ok(None) if !target => return Ok(successful_outcome(kind, false)),
                 Ok(None) => {
+                    log_outcome(
+                        ctx,
+                        producer,
+                        attempts,
+                        "rule_missing",
+                        update,
+                        Some(&snapshot),
+                    );
+                    if !target {
+                        return Ok(successful_outcome(kind, false));
+                    }
                     let error = ControlPlaneError::EventBridge("rule not found".to_string());
-                    let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
+                    let error = recover_after_failure(
+                        ctx, &rule_name, own_enable, producer, attempts, error,
+                    )
+                    .await;
                     return Err(error);
                 }
                 Ok(Some(actual)) if actual == target => {
@@ -311,18 +332,25 @@ async fn converge_rules(
                 }
                 Ok(Some(_)) => {}
                 Err(error) => {
-                    let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
+                    let error = recover_after_failure(
+                        ctx, &rule_name, own_enable, producer, attempts, error,
+                    )
+                    .await;
                     return Err(error);
                 }
             }
             if target {
-                coverage = match read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await {
-                    Ok(coverage) => coverage,
-                    Err(error) => {
-                        let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
-                        return Err(error);
-                    }
-                };
+                coverage =
+                    match read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await {
+                        Ok(coverage) => coverage,
+                        Err(error) => {
+                            let error = recover_after_failure(
+                                ctx, &rule_name, own_enable, producer, attempts, error,
+                            )
+                            .await;
+                            return Err(error);
+                        }
+                    };
                 let fresh_target = effective_state(ctx, producer, &snapshot, coverage);
                 if fresh_target != target {
                     target = fresh_target;
@@ -331,13 +359,22 @@ async fn converge_rules(
         }
 
         if remaining() < RESERVED_SLICE {
-            let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, deadline(ctx)).await;
+            let error = recover_after_failure(
+                ctx,
+                &rule_name,
+                own_enable,
+                producer,
+                attempts,
+                deadline(ctx),
+            )
+            .await;
             return Err(error);
         }
         if target {
             own_enable = true;
             if let Err(error) = enable_rule(ctx, &rule_name).await {
-                let error = recover_after_failure(ctx, &rule_name, true, producer, attempts, error).await;
+                let error =
+                    recover_after_failure(ctx, &rule_name, true, producer, attempts, error).await;
                 return Err(error);
             }
         } else {
@@ -347,7 +384,10 @@ async fn converge_rules(
                     return Ok(successful_outcome(kind, false));
                 }
                 Err(RuleCallError::Failed(error)) => {
-                    let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
+                    let error = recover_after_failure(
+                        ctx, &rule_name, own_enable, producer, attempts, error,
+                    )
+                    .await;
                     return Err(error);
                 }
             }
@@ -356,14 +396,18 @@ async fn converge_rules(
         snapshot = match commit::read_snapshot(ctx, producer == Producer::Update).await {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
+                let error =
+                    recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error)
+                        .await;
                 return Err(error);
             }
         };
         coverage = match read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await {
             Ok(coverage) => coverage,
             Err(error) => {
-                let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
+                let error =
+                    recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error)
+                        .await;
                 return Err(error);
             }
         };
@@ -376,11 +420,14 @@ async fn converge_rules(
         attempts += 1;
         if attempts >= MAX_ATTEMPTS {
             let error = conflict(ctx, attempts);
-            let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
+            let error =
+                recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
             return Err(error);
         }
         if own_enable && remaining() < ENABLE_LOOP_HEADROOM {
-            let error = recover_after_failure(ctx, &rule_name, true, producer, attempts, deadline(ctx)).await;
+            let error =
+                recover_after_failure(ctx, &rule_name, true, producer, attempts, deadline(ctx))
+                    .await;
             return Err(error);
         }
         backoff(attempts).await;
@@ -424,7 +471,11 @@ async fn rematerialize_failed<R: Rematerializer>(
             .timestamp_millis()
             .saturating_add(i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX)),
     };
-    if rematerializer.rematerialize(request, timeout).await.is_err() {
+    if rematerializer
+        .rematerialize(request, timeout)
+        .await
+        .is_err()
+    {
         log_outcome(
             ctx,
             Producer::Update,
@@ -447,12 +498,12 @@ async fn rematerialize_failed<R: Rematerializer>(
         .ok_or_else(|| ControlPlaneError::RematerializationFailed {
             environment: ctx.environment.to_string(),
         })?;
-    match environment.status {
+    let status = match environment.status {
         StreamStatus::Active if coverage == Coverage::Uncovered => {
-            Ok(successful_outcome(kind, false))
+            return Ok(successful_outcome(kind, false));
         }
         StreamStatus::Active => {
-            converge_rules(
+            return converge_rules(
                 ctx,
                 Producer::Update,
                 update,
@@ -462,18 +513,25 @@ async fn rematerialize_failed<R: Rematerializer>(
                 attempts,
                 remaining,
             )
-            .await
+            .await;
         }
-        StreamStatus::AwaitingPromotion => Ok(TransitionOutcome::Rematerialized {
-            status: super::RematerializedStatus::AwaitingPromotion,
-        }),
-        StreamStatus::Failed => Ok(TransitionOutcome::Rematerialized {
-            status: super::RematerializedStatus::Failed,
-        }),
-        _ => Err(ControlPlaneError::RematerializationFailed {
-            environment: ctx.environment.to_string(),
-        }),
-    }
+        StreamStatus::AwaitingPromotion => super::RematerializedStatus::AwaitingPromotion,
+        StreamStatus::Failed => super::RematerializedStatus::Failed,
+        _ => {
+            return Err(ControlPlaneError::RematerializationFailed {
+                environment: ctx.environment.to_string(),
+            });
+        }
+    };
+    log_outcome(
+        ctx,
+        Producer::Update,
+        attempts,
+        "rematerialized",
+        update,
+        Some(&snapshot),
+    );
+    Ok(TransitionOutcome::Rematerialized { status })
 }
 pub(super) async fn reconcile<R: Rematerializer>(
     ctx: &TransitionContext<'_>,
@@ -485,12 +543,22 @@ pub(super) async fn reconcile<R: Rematerializer>(
     let mut attempts = 0;
     let (mut snapshot, coverage, kind) = loop {
         let snapshot = commit::read_snapshot(ctx, producer == Producer::Update).await?;
-        let coverage = match read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await {
+        let coverage = match read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await
+        {
             Ok(coverage) => coverage,
             Err(error) if producer == Producer::Revocation => {
                 if let Some(environment) = snapshot.stream.environments.get(ctx.environment) {
                     if commit::has_rule(environment.status) && remaining() >= FAIL_CLOSED_HEADROOM {
-                        fail_closed_disable(ctx, &environment.rule_name, producer, attempts).await?;
+                        fail_closed_disable(ctx, &environment.rule_name, producer, attempts)
+                            .await?;
+                        log_outcome(
+                            ctx,
+                            producer,
+                            attempts,
+                            "fail_closed_disabled",
+                            update,
+                            Some(&snapshot),
+                        );
                     }
                 }
                 return Err(error);
@@ -513,7 +581,11 @@ pub(super) async fn reconcile<R: Rematerializer>(
         ctx,
         producer,
         attempts,
-        if kind == CommitKind::Superseded { "superseded" } else { "recorded" },
+        match kind {
+            CommitKind::Superseded => "superseded",
+            CommitKind::NotEntitled => "not_entitled",
+            CommitKind::Committed | CommitKind::AlreadyDesired => "recorded",
+        },
         update,
         Some(&snapshot),
     );
@@ -523,7 +595,10 @@ pub(super) async fn reconcile<R: Rematerializer>(
         .environments
         .get(ctx.environment)
         .ok_or_else(|| deadline(ctx))?;
-    if matches!(environment.status, StreamStatus::Pending | StreamStatus::AwaitingPromotion) {
+    if matches!(
+        environment.status,
+        StreamStatus::Pending | StreamStatus::AwaitingPromotion
+    ) {
         if matches!(kind, CommitKind::Committed | CommitKind::AlreadyDesired) {
             return Ok(TransitionOutcome::Recorded {
                 enabled: environment.enabled,
@@ -550,17 +625,11 @@ pub(super) async fn reconcile<R: Rematerializer>(
         .await;
     }
     converge_rules(
-        ctx,
-        producer,
-        update,
-        snapshot,
-        coverage,
-        kind,
-        attempts,
-        remaining,
+        ctx, producer, update, snapshot, coverage, kind, attempts, remaining,
     )
     .await
-}#[cfg(test)]
+}
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -569,7 +638,9 @@ mod tests {
     use aws_sdk_dynamodb::operation::get_item::{GetItemError, GetItemOutput};
     use aws_sdk_dynamodb::operation::query::{QueryError, QueryOutput};
     use aws_sdk_dynamodb::operation::update_item::{UpdateItemError, UpdateItemOutput};
-    use aws_sdk_dynamodb::types::error::{ConditionalCheckFailedException, InternalServerError, ResourceNotFoundException};
+    use aws_sdk_dynamodb::types::error::{
+        ConditionalCheckFailedException, InternalServerError, ResourceNotFoundException,
+    };
     use aws_sdk_eventbridge::operation::describe_rule::DescribeRuleOutput;
     use aws_sdk_eventbridge::operation::disable_rule::DisableRuleError;
     use aws_sdk_eventbridge::operation::enable_rule::EnableRuleError;
@@ -584,13 +655,15 @@ mod tests {
     use crate::streams::{EnvStream, EventStream, StreamStatus};
     use crate::streams_db::stream_to_item;
     use crate::subscription_transition::{
-        reconcile_revocation, reconcile_sweep, reconcile_update, CommandTime,
-        RematerializeRequest, Rematerializer, RetryableFailure, StateCommandTime,
-        SweepFailure, TransitionContext, TransitionOutcome,
+        reconcile_revocation, reconcile_sweep, reconcile_update, CommandTime, RematerializeRequest,
+        Rematerializer, RetryableFailure, StateCommandTime, SweepFailure, TransitionContext,
+        TransitionOutcome,
     };
 
     use super::Producer;
     use crate::subscription_transition::MaterializeStatus;
+
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[derive(Clone, Default)]
     struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -670,9 +743,10 @@ mod tests {
         ) -> Result<MaterializeStatus, ControlPlaneError> {
             self.timeouts.lock().unwrap().push(timeout);
             self.requests.lock().unwrap().push(request);
-            self.reply.map_err(|()| ControlPlaneError::RematerializationFailed {
-                environment: "dev".to_string(),
-            })
+            self.reply
+                .map_err(|()| ControlPlaneError::RematerializationFailed {
+                    environment: "dev".to_string(),
+                })
         }
     }
 
@@ -731,7 +805,11 @@ mod tests {
         let item = stream_to_item(stream);
         mock!(aws_sdk_dynamodb::Client::get_item)
             .match_requests(|request| request.consistent_read() == Some(true))
-            .then_output(move || GetItemOutput::builder().set_item(Some(item.clone())).build())
+            .then_output(move || {
+                GetItemOutput::builder()
+                    .set_item(Some(item.clone()))
+                    .build()
+            })
     }
 
     fn coverage(covered: bool) -> Rule {
@@ -764,13 +842,15 @@ mod tests {
     }
 
     fn enable() -> Rule {
-        mock!(aws_sdk_eventbridge::Client::enable_rule)
-            .then_output(|| aws_sdk_eventbridge::operation::enable_rule::EnableRuleOutput::builder().build())
+        mock!(aws_sdk_eventbridge::Client::enable_rule).then_output(|| {
+            aws_sdk_eventbridge::operation::enable_rule::EnableRuleOutput::builder().build()
+        })
     }
 
     fn disable() -> Rule {
-        mock!(aws_sdk_eventbridge::Client::disable_rule)
-            .then_output(|| aws_sdk_eventbridge::operation::disable_rule::DisableRuleOutput::builder().build())
+        mock!(aws_sdk_eventbridge::Client::disable_rule).then_output(|| {
+            aws_sdk_eventbridge::operation::disable_rule::DisableRuleOutput::builder().build()
+        })
     }
 
     fn accepted() -> CommandTime {
@@ -793,7 +873,11 @@ mod tests {
                 })
             })
             .then_output(|| UpdateItemOutput::builder().build());
-        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &uncovered, &update]);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&get, &uncovered, &update]
+        );
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
 
         let outcome = reconcile_update(
@@ -810,7 +894,7 @@ mod tests {
         assert_eq!(update.num_calls(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn not_entitled_commit_logs_named_outcome() {
         let stream = stream(StreamStatus::AwaitingPromotion, false);
         let get = get_stream(&stream);
@@ -818,6 +902,9 @@ mod tests {
         let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &uncovered]);
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
         let buffer = LogBuffer::default();
+        let _log_lock = LOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _guard = tracing::subscriber::set_default(log_subscriber(&buffer));
 
         let outcome = reconcile_update(
@@ -831,7 +918,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(outcome, TransitionOutcome::NotEntitled { enabled: false });
-        assert!(logged_outcomes(&buffer).contains(&"not_entitled".to_string()));
+        let outcomes = logged_outcomes(&buffer);
+        assert!(
+            outcomes.contains(&"not_entitled".to_string()),
+            "{outcomes:?}"
+        );
     }
 
     #[tokio::test]
@@ -910,8 +1001,14 @@ mod tests {
             aws_sdk_dynamodb,
             RuleMode::Sequential,
             &[
-                &first_get, &first_coverage, &first_update, &second_get,
-                &second_coverage, &second_update, &third_get, &third_coverage,
+                &first_get,
+                &first_coverage,
+                &first_update,
+                &second_get,
+                &second_coverage,
+                &second_update,
+                &third_get,
+                &third_coverage,
             ]
         );
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[&disable_rule]);
@@ -949,8 +1046,13 @@ mod tests {
             aws_sdk_dynamodb,
             RuleMode::Sequential,
             &[
-                &first_get, &first_coverage, &update, &second_get, &second_coverage,
-                &third_get, &third_coverage,
+                &first_get,
+                &first_coverage,
+                &update,
+                &second_get,
+                &second_coverage,
+                &third_get,
+                &third_coverage,
             ]
         );
         let eventbridge = mock_client!(
@@ -984,7 +1086,11 @@ mod tests {
             EnableRuleError::InternalException(InternalException::builder().build())
         });
         let disable_rule = disable();
-        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered, &update]);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&get, &covered, &update]
+        );
         let eventbridge = mock_client!(
             aws_sdk_eventbridge,
             RuleMode::Sequential,
@@ -1000,7 +1106,10 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(result, Err(RetryableFailure(ControlPlaneError::EventBridge(_)))));
+        assert!(matches!(
+            result,
+            Err(RetryableFailure(ControlPlaneError::EventBridge(_)))
+        ));
         assert_eq!(disable_rule.num_calls(), 1);
     }
 
@@ -1016,7 +1125,11 @@ mod tests {
         let disable_rule = mock!(aws_sdk_eventbridge::Client::disable_rule).then_error(|| {
             DisableRuleError::InternalException(InternalException::builder().build())
         });
-        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered, &update]);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&get, &covered, &update]
+        );
         let eventbridge = mock_client!(
             aws_sdk_eventbridge,
             RuleMode::Sequential,
@@ -1070,7 +1183,10 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(result, Err(RetryableFailure(ControlPlaneError::StreamReadFailed { .. }))));
+        assert!(matches!(
+            result,
+            Err(RetryableFailure(ControlPlaneError::StreamReadFailed { .. }))
+        ));
         assert_eq!(update.num_calls(), 1);
         assert_eq!(disable_rule.num_calls(), 1);
     }
@@ -1086,8 +1202,11 @@ mod tests {
                 aws_sdk_dynamodb::types::AttributeValue::S("bad".to_string()),
             )])),
         );
-        let get = mock!(aws_sdk_dynamodb::Client::get_item)
-            .then_output(move || GetItemOutput::builder().set_item(Some(item.clone())).build());
+        let get = mock!(aws_sdk_dynamodb::Client::get_item).then_output(move || {
+            GetItemOutput::builder()
+                .set_item(Some(item.clone()))
+                .build()
+        });
         let ddb = mock_client!(aws_sdk_dynamodb, &[&get]);
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
 
@@ -1113,7 +1232,11 @@ mod tests {
         let get = get_stream(&stream);
         let covered = coverage(true);
         let update = commit();
-        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered, &update]);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&get, &covered, &update]
+        );
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
 
         let result = reconcile_update(
@@ -1125,7 +1248,10 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(result, Err(RetryableFailure(ControlPlaneError::DeadlineExceeded { .. }))));
+        assert!(matches!(
+            result,
+            Err(RetryableFailure(ControlPlaneError::DeadlineExceeded { .. }))
+        ));
     }
 
     #[tokio::test]
@@ -1141,7 +1267,13 @@ mod tests {
         let ddb = mock_client!(
             aws_sdk_dynamodb,
             RuleMode::Sequential,
-            &[&first_get, &first_coverage, &update, &second_get, &second_coverage]
+            &[
+                &first_get,
+                &first_coverage,
+                &update,
+                &second_get,
+                &second_coverage
+            ]
         );
         let eventbridge = mock_client!(
             aws_sdk_eventbridge,
@@ -1166,7 +1298,10 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(result, Err(RetryableFailure(ControlPlaneError::DeadlineExceeded { .. }))));
+        assert!(matches!(
+            result,
+            Err(RetryableFailure(ControlPlaneError::DeadlineExceeded { .. }))
+        ));
         assert_eq!(disable_rule.num_calls(), 1);
     }
 
@@ -1181,7 +1316,11 @@ mod tests {
                 aws_sdk_eventbridge::types::error::ResourceNotFoundException::builder().build(),
             )
         });
-        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered, &update]);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&get, &covered, &update]
+        );
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[&disable_rule]);
 
         let outcome = reconcile_update(
@@ -1197,7 +1336,7 @@ mod tests {
         assert_eq!(outcome, TransitionOutcome::Converged { enabled: false });
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn revocation_coverage_failure_disables_without_committing() {
         let stream = stream(StreamStatus::Active, true);
         let get = get_stream(&stream);
@@ -1208,15 +1347,22 @@ mod tests {
         let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &read_error]);
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[&disable_rule]);
         let buffer = LogBuffer::default();
+        let _log_lock = LOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _guard = tracing::subscriber::set_default(log_subscriber(&buffer));
 
-        let result = reconcile_revocation(
-            &context(&ddb, &eventbridge, &stream),
-            &|| Duration::from_secs(60),
-        )
+        let result = reconcile_revocation(&context(&ddb, &eventbridge, &stream), &|| {
+            Duration::from_secs(60)
+        })
         .await;
 
-        assert!(matches!(result, Err(RetryableFailure(ControlPlaneError::EntitlementReadFailed { .. }))));
+        assert!(matches!(
+            result,
+            Err(RetryableFailure(
+                ControlPlaneError::EntitlementReadFailed { .. }
+            ))
+        ));
         assert_eq!(disable_rule.num_calls(), 1);
         assert!(logged_outcomes(&buffer).contains(&"fail_closed_disabled".to_string()));
     }
@@ -1226,15 +1372,17 @@ mod tests {
         let stream = stream(StreamStatus::Active, true);
         let get = get_stream(&stream);
         let covered = coverage(true);
-        let describe = mock!(aws_sdk_eventbridge::Client::describe_rule)
-            .then_output(|| DescribeRuleOutput::builder().state(RuleState::Enabled).build());
+        let describe = mock!(aws_sdk_eventbridge::Client::describe_rule).then_output(|| {
+            DescribeRuleOutput::builder()
+                .state(RuleState::Enabled)
+                .build()
+        });
         let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered]);
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[&describe]);
 
-        let outcome = reconcile_sweep(
-            &context(&ddb, &eventbridge, &stream),
-            &|| Duration::from_secs(60),
-        )
+        let outcome = reconcile_sweep(&context(&ddb, &eventbridge, &stream), &|| {
+            Duration::from_secs(60)
+        })
         .await
         .unwrap();
 
@@ -1242,7 +1390,7 @@ mod tests {
         assert_eq!(describe.num_calls(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn sweep_missing_disabled_rule_is_converged() {
         let stream = stream(StreamStatus::Active, false);
         let get = get_stream(&stream);
@@ -1255,12 +1403,14 @@ mod tests {
         let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered]);
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[&describe]);
         let buffer = LogBuffer::default();
+        let _log_lock = LOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _guard = tracing::subscriber::set_default(log_subscriber(&buffer));
 
-        let outcome = reconcile_sweep(
-            &context(&ddb, &eventbridge, &stream),
-            &|| Duration::from_secs(60),
-        )
+        let outcome = reconcile_sweep(&context(&ddb, &eventbridge, &stream), &|| {
+            Duration::from_secs(60)
+        })
         .await
         .unwrap();
 
@@ -1294,9 +1444,14 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(RetryableFailure(ControlPlaneError::SubscriptionTransitionConflict { attempts: 8, .. }))
+            Err(RetryableFailure(
+                ControlPlaneError::SubscriptionTransitionConflict { attempts: 8, .. }
+            ))
         ));
-        assert_eq!(rules.iter().filter(|rule| rule.num_calls() == 1).count(), rules.len());
+        assert_eq!(
+            rules.iter().filter(|rule| rule.num_calls() == 1).count(),
+            rules.len()
+        );
     }
 
     #[tokio::test]
@@ -1335,14 +1490,21 @@ mod tests {
         let covered = coverage(true);
         let update = mock!(aws_sdk_dynamodb::Client::update_item)
             .match_requests(|request| {
-                request.update_expression() == Some("SET environments.#env.enabled = :enabled, updatedAt = :now")
+                request.update_expression()
+                    == Some("SET environments.#env.enabled = :enabled, updatedAt = :now")
                     && request.condition_expression().is_some_and(|condition| {
                         condition.contains("attribute_not_exists(stateCommandAt.#env)")
                     })
-                    && !request.expression_attribute_values().is_some_and(|values| values.contains_key(":map"))
+                    && !request
+                        .expression_attribute_values()
+                        .is_some_and(|values| values.contains_key(":map"))
             })
             .then_output(|| UpdateItemOutput::builder().build());
-        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered, &update]);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&get, &covered, &update]
+        );
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
 
         let outcome = reconcile_update(
@@ -1402,10 +1564,9 @@ mod tests {
         );
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[&disable_rule]);
 
-        let outcome = reconcile_revocation(
-            &context(&ddb, &eventbridge, &stream),
-            &|| Duration::from_secs(60),
-        )
+        let outcome = reconcile_revocation(&context(&ddb, &eventbridge, &stream), &|| {
+            Duration::from_secs(60)
+        })
         .await
         .unwrap();
 
@@ -1421,16 +1582,25 @@ mod tests {
         let mut ddb_rules = vec![get_stream(&enabled), coverage(true), commit()];
         let mut eventbridge_rules = Vec::new();
         for attempt in 0..8 {
-            let stored = if attempt % 2 == 0 { &disabled } else { &enabled };
+            let stored = if attempt % 2 == 0 {
+                &disabled
+            } else {
+                &enabled
+            };
             ddb_rules.push(get_stream(stored));
             ddb_rules.push(coverage(true));
-            eventbridge_rules.push(if attempt % 2 == 0 { enable() } else { disable() });
+            eventbridge_rules.push(if attempt % 2 == 0 {
+                enable()
+            } else {
+                disable()
+            });
         }
         eventbridge_rules.push(disable());
         let ddb_refs: Vec<_> = ddb_rules.iter().collect();
         let eventbridge_refs: Vec<_> = eventbridge_rules.iter().collect();
         let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &ddb_refs);
-        let eventbridge = mock_client!(aws_sdk_eventbridge, RuleMode::Sequential, &eventbridge_refs);
+        let eventbridge =
+            mock_client!(aws_sdk_eventbridge, RuleMode::Sequential, &eventbridge_refs);
 
         let result = reconcile_update(
             &context(&ddb, &eventbridge, &enabled),
@@ -1443,7 +1613,9 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(RetryableFailure(ControlPlaneError::SubscriptionTransitionConflict { attempts: 8, .. }))
+            Err(RetryableFailure(
+                ControlPlaneError::SubscriptionTransitionConflict { attempts: 8, .. }
+            ))
         ));
         assert_eq!(eventbridge_rules.last().unwrap().num_calls(), 1);
     }
@@ -1453,8 +1625,11 @@ mod tests {
         let stream = stream(StreamStatus::Active, true);
         let first_get = get_stream(&stream);
         let first_coverage = coverage(true);
-        let describe = mock!(aws_sdk_eventbridge::Client::describe_rule)
-            .then_output(|| DescribeRuleOutput::builder().state(RuleState::Disabled).build());
+        let describe = mock!(aws_sdk_eventbridge::Client::describe_rule).then_output(|| {
+            DescribeRuleOutput::builder()
+                .state(RuleState::Disabled)
+                .build()
+        });
         let fresh_coverage = coverage(false);
         let disable_rule = disable();
         let second_get = get_stream(&stream);
@@ -1462,7 +1637,13 @@ mod tests {
         let ddb = mock_client!(
             aws_sdk_dynamodb,
             RuleMode::Sequential,
-            &[&first_get, &first_coverage, &fresh_coverage, &second_get, &final_coverage]
+            &[
+                &first_get,
+                &first_coverage,
+                &fresh_coverage,
+                &second_get,
+                &final_coverage
+            ]
         );
         let eventbridge = mock_client!(
             aws_sdk_eventbridge,
@@ -1470,10 +1651,9 @@ mod tests {
             &[&describe, &disable_rule]
         );
 
-        let outcome = reconcile_sweep(
-            &context(&ddb, &eventbridge, &stream),
-            &|| Duration::from_secs(60),
-        )
+        let outcome = reconcile_sweep(&context(&ddb, &eventbridge, &stream), &|| {
+            Duration::from_secs(60)
+        })
         .await
         .unwrap();
 
@@ -1494,13 +1674,17 @@ mod tests {
         let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered]);
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[&describe]);
 
-        let result = reconcile_sweep(
-            &context(&ddb, &eventbridge, &stream),
-            &|| Duration::from_secs(60),
-        )
+        let result = reconcile_sweep(&context(&ddb, &eventbridge, &stream), &|| {
+            Duration::from_secs(60)
+        })
         .await;
 
-        assert!(matches!(result, Err(SweepFailure::CandidateFailed(ControlPlaneError::EventBridge(_)))));
+        assert!(matches!(
+            result,
+            Err(SweepFailure::CandidateFailed(
+                ControlPlaneError::EventBridge(_)
+            ))
+        ));
     }
 
     #[tokio::test]
@@ -1527,28 +1711,42 @@ mod tests {
             &|| Duration::from_secs(60),
         )
         .await;
-        assert!(matches!(result, Err(RetryableFailure(ControlPlaneError::StreamReadFailed { .. }))));
+        assert!(matches!(
+            result,
+            Err(RetryableFailure(ControlPlaneError::StreamReadFailed { .. }))
+        ));
 
         let first_get = get_stream(&stream);
         let first_coverage = coverage(true);
         let failed_read = mock!(aws_sdk_dynamodb::Client::get_item).then_error(|| {
             GetItemError::InternalServerError(InternalServerError::builder().build())
         });
-        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&first_get, &first_coverage, &failed_read]);
-        let describe = mock!(aws_sdk_eventbridge::Client::describe_rule)
-            .then_output(|| DescribeRuleOutput::builder().state(RuleState::Enabled).build());
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&first_get, &first_coverage, &failed_read]
+        );
+        let describe = mock!(aws_sdk_eventbridge::Client::describe_rule).then_output(|| {
+            DescribeRuleOutput::builder()
+                .state(RuleState::Enabled)
+                .build()
+        });
         let disable_rule = disable();
         let eventbridge = mock_client!(
             aws_sdk_eventbridge,
             RuleMode::Sequential,
             &[&describe, &disable_rule]
         );
-        let result = reconcile_sweep(
-            &context(&ddb, &eventbridge, &stream),
-            &|| Duration::from_secs(60),
-        )
+        let result = reconcile_sweep(&context(&ddb, &eventbridge, &stream), &|| {
+            Duration::from_secs(60)
+        })
         .await;
-        assert!(matches!(result, Err(SweepFailure::AbortRun(ControlPlaneError::StreamReadFailed { .. }))));
+        assert!(matches!(
+            result,
+            Err(SweepFailure::AbortRun(
+                ControlPlaneError::StreamReadFailed { .. }
+            ))
+        ));
     }
 
     #[test]
@@ -1563,14 +1761,10 @@ mod tests {
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
         let context = context(&ddb, &eventbridge, &stream);
         let buffer = LogBuffer::default();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_ansi(false)
-            .with_writer({
-                let buffer = buffer.clone();
-                move || buffer.clone()
-            })
-            .finish();
+        let _log_lock = LOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let subscriber = log_subscriber(&buffer);
 
         tracing::subscriber::with_default(subscriber, || {
             super::log_outcome(
@@ -1578,7 +1772,10 @@ mod tests {
                 Producer::Update,
                 3,
                 "superseded",
-                Some(super::UpdateIntent { requested: false, command_time: accepted() }),
+                Some(super::UpdateIntent {
+                    requested: false,
+                    command_time: accepted(),
+                }),
                 Some(&snapshot),
             );
         });
@@ -1620,8 +1817,13 @@ mod tests {
             aws_sdk_dynamodb,
             RuleMode::Sequential,
             &[
-                &first_get, &first_coverage, &update, &second_get, &second_coverage,
-                &third_get, &third_coverage,
+                &first_get,
+                &first_coverage,
+                &update,
+                &second_get,
+                &second_coverage,
+                &third_get,
+                &third_coverage,
             ]
         );
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[&enable_rule]);
@@ -1643,11 +1845,14 @@ mod tests {
         assert!(!requests[0].enabled);
         assert_eq!(requests[0].trigger_id, "message-1");
         assert!(requests[0].deadline_epoch_ms > Utc::now().timestamp_millis());
-        assert_eq!(rematerializer.timeouts.lock().unwrap().as_slice(), &[Duration::from_secs(44)]);
+        assert_eq!(
+            rematerializer.timeouts.lock().unwrap().as_slice(),
+            &[Duration::from_secs(44)]
+        );
         assert_eq!(enable_rule.num_calls(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn rematerialization_to_awaiting_returns_rematerialized_without_rule_call() {
         let failed = stream(StreamStatus::Failed, false);
         let awaiting = stream(StreamStatus::AwaitingPromotion, false);
@@ -1659,11 +1864,20 @@ mod tests {
         let ddb = mock_client!(
             aws_sdk_dynamodb,
             RuleMode::Sequential,
-            &[&first_get, &first_coverage, &update, &second_get, &second_coverage]
+            &[
+                &first_get,
+                &first_coverage,
+                &update,
+                &second_get,
+                &second_coverage
+            ]
         );
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
         let rematerializer = StubRematerializer::status(MaterializeStatus::Awaiting);
         let buffer = LogBuffer::default();
+        let _log_lock = LOG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _guard = tracing::subscriber::set_default(log_subscriber(&buffer));
 
         let outcome = reconcile_update(
@@ -1722,7 +1936,11 @@ mod tests {
         let get = get_stream(&failed);
         let covered = coverage(true);
         let update = commit();
-        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered, &update]);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&get, &covered, &update]
+        );
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
         let rematerializer = StubRematerializer::failure();
 
@@ -1748,7 +1966,11 @@ mod tests {
         let get = get_stream(&failed);
         let covered = coverage(true);
         let update = commit();
-        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered, &update]);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&get, &covered, &update]
+        );
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
         let rematerializer = StubRematerializer::status(MaterializeStatus::Succeeded);
 
@@ -1761,7 +1983,10 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(result, Err(RetryableFailure(ControlPlaneError::DeadlineExceeded { .. }))));
+        assert!(matches!(
+            result,
+            Err(RetryableFailure(ControlPlaneError::DeadlineExceeded { .. }))
+        ));
         assert!(rematerializer.requests.lock().unwrap().is_empty());
     }
 
@@ -1777,7 +2002,13 @@ mod tests {
         let ddb = mock_client!(
             aws_sdk_dynamodb,
             RuleMode::Sequential,
-            &[&first_get, &first_coverage, &update, &second_get, &second_coverage]
+            &[
+                &first_get,
+                &first_coverage,
+                &update,
+                &second_get,
+                &second_coverage
+            ]
         );
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
         let rematerializer = StubRematerializer::status(MaterializeStatus::Succeeded);
@@ -1807,7 +2038,13 @@ mod tests {
         let ddb = mock_client!(
             aws_sdk_dynamodb,
             RuleMode::Sequential,
-            &[&first_get, &first_coverage, &update, &second_get, &second_coverage]
+            &[
+                &first_get,
+                &first_coverage,
+                &update,
+                &second_get,
+                &second_coverage
+            ]
         );
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
         let rematerializer = StubRematerializer::status(MaterializeStatus::Succeeded);
@@ -1823,7 +2060,9 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(RetryableFailure(ControlPlaneError::RematerializationFailed { .. }))
+            Err(RetryableFailure(
+                ControlPlaneError::RematerializationFailed { .. }
+            ))
         ));
     }
     #[test]
