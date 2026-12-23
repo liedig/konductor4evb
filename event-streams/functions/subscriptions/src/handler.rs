@@ -372,7 +372,13 @@ mod tests {
     }
 
     fn put_stream_rule() -> Rule {
-        mock!(aws_sdk_dynamodb::Client::put_item).then_output(|| PutItemOutput::builder().build())
+        mock!(aws_sdk_dynamodb::Client::put_item)
+            .match_requests(|request| {
+                request
+                    .item()
+                    .is_some_and(|item| !item.contains_key("stateCommandAt"))
+            })
+            .then_output(|| PutItemOutput::builder().build())
     }
 
     fn update_rule() -> Rule {

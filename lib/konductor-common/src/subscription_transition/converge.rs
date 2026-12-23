@@ -1278,6 +1278,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_epoch_number_stored_fence_is_rejected_without_a_write() {
+        let stream = stream(StreamStatus::Active, false);
+        let mut item = stream_to_item(&stream);
+        item.insert(
+            "stateCommandAt".to_string(),
+            aws_sdk_dynamodb::types::AttributeValue::M(HashMap::from([(
+                "dev".to_string(),
+                aws_sdk_dynamodb::types::AttributeValue::N("1700000001000.5".to_string()),
+            )])),
+        );
+        let get = mock!(aws_sdk_dynamodb::Client::get_item).then_output(move || {
+            GetItemOutput::builder()
+                .set_item(Some(item.clone()))
+                .build()
+        });
+        let ddb = mock_client!(aws_sdk_dynamodb, &[&get]);
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+
+        let result = reconcile_update(
+            &context(&ddb, &eventbridge, &stream),
+            &NoRematerializer,
+            false,
+            accepted(),
+            &|| Duration::from_secs(60),
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(RetryableFailure(ControlPlaneError::MalformedCommandFence { environment }))
+                if environment == "dev"
+        ));
+    }
+
+    #[tokio::test]
     async fn deadline_gate_prevents_initial_rule_call() {
         let stream = stream(StreamStatus::Active, false);
         let get = get_stream(&stream);

@@ -610,6 +610,25 @@ mod tests {
     }
 
     #[test]
+    fn item_to_stream_ignores_valid_and_malformed_command_fences() {
+        let expected = stream_to_item(&sample_stream());
+        for value in [
+            AttributeValue::N("1700000001000".to_string()),
+            AttributeValue::S("not-an-epoch".to_string()),
+        ] {
+            let mut item = expected.clone();
+            item.insert(
+                "stateCommandAt".to_string(),
+                AttributeValue::M(HashMap::from([("dev".to_string(), value)])),
+            );
+
+            let restored = item_to_stream(&item).unwrap();
+
+            assert_eq!(stream_to_item(&restored), expected);
+        }
+    }
+
+    #[test]
     fn state_command_fence_round_trips_at_the_item_top_level() {
         let mut stream = sample_stream();
         stream.state_command_at = Some(HashMap::from([("dev".to_string(), 1_700_000_001_000)]));
