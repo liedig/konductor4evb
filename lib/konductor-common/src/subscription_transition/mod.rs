@@ -65,6 +65,43 @@ pub enum TransitionOutcome {
     Recorded { enabled: bool },
 }
 
+/// Rule drift observed and repaired by a coverage sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuleRepair {
+    /// Actual rule state before the corrective call.
+    pub actual_enabled: bool,
+    /// Effective desired state applied by the corrective call.
+    pub effective_enabled: bool,
+    /// Stored enabled intent used to derive the effective state.
+    pub stored_enabled: bool,
+    /// Coverage used to derive the effective state.
+    pub coverage: Coverage,
+}
+
+/// Observable outcome and counters from reconciling one sweep candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweepReport {
+    /// Convergence outcome for the candidate.
+    pub outcome: TransitionOutcome,
+    /// Whether the environment's rule was absent.
+    pub rule_missing: bool,
+    /// Whether this reconciliation committed disabled intent.
+    pub intent_disabled: bool,
+    /// Rule drift repaired by this reconciliation, if any.
+    pub repair: Option<RuleRepair>,
+}
+
+impl SweepReport {
+    pub(super) fn new(outcome: TransitionOutcome) -> Self {
+        Self {
+            outcome,
+            rule_missing: false,
+            intent_disabled: false,
+            repair: None,
+        }
+    }
+}
+
 /// An update or revocation failure that its SQS envelope can retry.
 #[derive(Debug)]
 pub struct RetryableFailure(pub ControlPlaneError);
@@ -94,9 +131,11 @@ pub async fn reconcile_update<R: Rematerializer>(
             command_time,
         }),
         rematerializer,
+        None,
         remaining,
     )
     .await
+    .map(|report| report.outcome)
     .map_err(RetryableFailure)
 }
 
@@ -110,9 +149,30 @@ pub async fn reconcile_revocation(
         Producer::Revocation,
         None,
         &NoRematerialization,
+        None,
         remaining,
     )
     .await
+    .map(|report| report.outcome)
+    .map_err(RetryableFailure)
+}
+
+/// Reconciles a revocation using the worker's initial coverage read.
+pub async fn reconcile_revocation_with_coverage(
+    ctx: &TransitionContext<'_>,
+    coverage: Coverage,
+    remaining: RemainingTime<'_>,
+) -> Result<TransitionOutcome, RetryableFailure> {
+    converge::reconcile(
+        ctx,
+        Producer::Revocation,
+        None,
+        &NoRematerialization,
+        Some(coverage),
+        remaining,
+    )
+    .await
+    .map(|report| report.outcome)
     .map_err(RetryableFailure)
 }
 
@@ -120,16 +180,23 @@ pub async fn reconcile_revocation(
 pub async fn reconcile_sweep(
     ctx: &TransitionContext<'_>,
     remaining: RemainingTime<'_>,
-) -> Result<TransitionOutcome, SweepFailure> {
-    converge::reconcile(ctx, Producer::Sweep, None, &NoRematerialization, remaining)
-        .await
-        .map_err(|error| match error {
-            ControlPlaneError::EntitlementReadFailed { .. }
-            | ControlPlaneError::StreamReadFailed { .. }
-            | ControlPlaneError::DeadlineExceeded { .. }
-            | ControlPlaneError::FailClosedIncomplete { .. } => SweepFailure::AbortRun(error),
-            _ => SweepFailure::CandidateFailed(error),
-        })
+) -> Result<SweepReport, SweepFailure> {
+    converge::reconcile(
+        ctx,
+        Producer::Sweep,
+        None,
+        &NoRematerialization,
+        None,
+        remaining,
+    )
+    .await
+    .map_err(|error| match error {
+        ControlPlaneError::EntitlementReadFailed { .. }
+        | ControlPlaneError::StreamReadFailed { .. }
+        | ControlPlaneError::DeadlineExceeded { .. }
+        | ControlPlaneError::FailClosedIncomplete { .. } => SweepFailure::AbortRun(error),
+        _ => SweepFailure::CandidateFailed(error),
+    })
 }
 
 struct NoRematerialization;

@@ -10,12 +10,13 @@ use crate::streams::{EventStream, StreamStatus};
 use crate::streams_db::{item_to_stream, PK, SK};
 
 use super::command_time::CommandTime;
-use super::converge::{Producer, UpdateIntent};
+use super::converge::UpdateIntent;
 use super::coverage::Coverage;
 use super::TransitionContext;
 
 pub(super) struct Snapshot {
     pub stream: EventStream,
+    pub stored_updated_at: String,
     pub stored_command_at: Option<i64>,
     pub command_map_exists: bool,
 }
@@ -28,7 +29,7 @@ pub(super) enum CommitKind {
     NotEntitled,
 }
 
-fn stream_read_failed(ctx: &TransitionContext<'_>) -> ControlPlaneError {
+pub(super) fn stream_read_failed(ctx: &TransitionContext<'_>) -> ControlPlaneError {
     ControlPlaneError::StreamReadFailed {
         producer_domain: ctx.stream.producer_domain.clone(),
         schema_name: ctx.stream.schema_name.clone(),
@@ -57,6 +58,11 @@ pub(super) async fn read_snapshot(
         .await
         .map_err(|_| stream_read_failed(ctx))?;
     let item = output.item.ok_or_else(|| stream_read_failed(ctx))?;
+    let stored_updated_at = item
+        .get("updatedAt")
+        .and_then(|value| value.as_s().ok())
+        .cloned()
+        .ok_or_else(|| stream_read_failed(ctx))?;
     let stream = item_to_stream(&item).ok_or_else(|| stream_read_failed(ctx))?;
     let command_map_exists = item.contains_key("stateCommandAt");
     let stored_command_at = if decode_fence {
@@ -88,6 +94,7 @@ pub(super) async fn read_snapshot(
     };
     Ok(Snapshot {
         stream,
+        stored_updated_at,
         stored_command_at,
         command_map_exists,
     })
@@ -121,7 +128,6 @@ fn already_desired(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn commit(
     ctx: &TransitionContext<'_>,
-    producer: Producer,
     update: Option<UpdateIntent>,
     snapshot: &Snapshot,
     coverage: Coverage,
@@ -159,7 +165,6 @@ pub(super) async fn commit(
         write_commit(ctx, snapshot, false, None).await?;
         Ok(CommitKind::Committed)
     } else {
-        let _ = producer;
         Ok(CommitKind::AlreadyDesired)
     }
 }
@@ -170,7 +175,7 @@ async fn write_commit(
     enabled: bool,
     command: Option<CommandTime>,
 ) -> Result<(), ControlPlaneError> {
-    let version = snapshot.stream.updated_at.to_rfc3339();
+    let version = &snapshot.stored_updated_at;
     let now = Utc::now().to_rfc3339();
     let mut builder = ctx
         .ddb
@@ -185,7 +190,7 @@ async fn write_commit(
             )),
         )
         .expression_attribute_names("#env", ctx.environment)
-        .expression_attribute_values(":version", s(&version))
+        .expression_attribute_values(":version", s(version))
         .expression_attribute_values(":now", s(&now))
         .expression_attribute_values(":enabled", AttributeValue::Bool(enabled));
 

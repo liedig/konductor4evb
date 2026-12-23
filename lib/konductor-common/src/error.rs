@@ -121,6 +121,9 @@ pub enum ControlPlaneError {
     #[error("malformed command fence for environment {environment}")]
     MalformedCommandFence { environment: String },
 
+    #[error("subscription transition rule not found for environment {environment}")]
+    RuleMissing { environment: String },
+
     #[error("subscription transition deadline exceeded for environment {environment}")]
     DeadlineExceeded { environment: String },
 

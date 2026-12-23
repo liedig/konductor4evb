@@ -7,7 +7,9 @@ use crate::streams::StreamStatus;
 use super::command_time::CommandTime;
 use super::commit::{self, CommitKind, Snapshot};
 use super::coverage::{read_coverage, Coverage};
-use super::{RemainingTime, Rematerializer, TransitionContext, TransitionOutcome};
+use super::{
+    RemainingTime, Rematerializer, RuleRepair, SweepReport, TransitionContext, TransitionOutcome,
+};
 
 const MAX_ATTEMPTS: u32 = 8;
 const RESERVED_SLICE: Duration = Duration::from_secs(16);
@@ -293,16 +295,18 @@ async fn converge_rules(
     kind: CommitKind,
     mut attempts: u32,
     remaining: RemainingTime<'_>,
-) -> Result<TransitionOutcome, ControlPlaneError> {
+) -> Result<SweepReport, ControlPlaneError> {
     let rule_name = snapshot
         .stream
         .environments
         .get(ctx.environment)
         .map(|environment| environment.rule_name.clone())
-        .ok_or_else(|| deadline(ctx))?;
+        .ok_or_else(|| commit::stream_read_failed(ctx))?;
     let mut own_enable = false;
+    let mut repair = None;
     loop {
         let mut target = effective_state(ctx, producer, &snapshot, coverage);
+        let actual;
         if producer == Producer::Sweep {
             if remaining() < RESERVED_SLICE {
                 let error = recover_after_failure(
@@ -328,19 +332,23 @@ async fn converge_rules(
                         Some(&snapshot),
                     );
                     if !target {
-                        return Ok(successful_outcome(kind, false));
+                        let mut report = SweepReport::new(successful_outcome(kind, false));
+                        report.rule_missing = true;
+                        return Ok(report);
                     }
-                    let error = ControlPlaneError::EventBridge("rule not found".to_string());
+                    let error = ControlPlaneError::RuleMissing {
+                        environment: ctx.environment.to_string(),
+                    };
                     let error = recover_after_failure(
                         ctx, &rule_name, own_enable, producer, attempts, update, error,
                     )
                     .await;
                     return Err(error);
                 }
-                Ok(Some(actual)) if actual == target => {
-                    return Ok(successful_outcome(kind, target));
+                Ok(Some(rule_enabled)) if rule_enabled == target => {
+                    return Ok(SweepReport::new(successful_outcome(kind, target)));
                 }
-                Ok(Some(_)) => {}
+                Ok(Some(rule_enabled)) => actual = rule_enabled,
                 Err(error) => {
                     let error = recover_after_failure(
                         ctx, &rule_name, own_enable, producer, attempts, update, error,
@@ -362,10 +370,21 @@ async fn converge_rules(
                         }
                     };
                 let fresh_target = effective_state(ctx, producer, &snapshot, coverage);
-                if fresh_target != target {
-                    target = fresh_target;
-                }
+                target = fresh_target;
             }
+            if actual == target {
+                return Ok(SweepReport::new(successful_outcome(kind, target)));
+            }
+            repair = Some(RuleRepair {
+                actual_enabled: actual,
+                effective_enabled: target,
+                stored_enabled: snapshot
+                    .stream
+                    .environments
+                    .get(ctx.environment)
+                    .is_some_and(|environment| environment.enabled),
+                coverage,
+            });
         }
 
         if remaining() < RESERVED_SLICE {
@@ -393,7 +412,18 @@ async fn converge_rules(
             match disable_rule(ctx, &rule_name).await {
                 Ok(()) => {}
                 Err(RuleCallError::Missing) => {
-                    return Ok(successful_outcome(kind, false));
+                    log_outcome(
+                        ctx,
+                        producer,
+                        attempts,
+                        "rule_missing",
+                        update,
+                        Some(&snapshot),
+                    );
+                    let mut report = SweepReport::new(successful_outcome(kind, false));
+                    report.rule_missing = true;
+                    report.repair = repair;
+                    return Ok(report);
                 }
                 Err(RuleCallError::Failed(error)) => {
                     let error = recover_after_failure(
@@ -428,7 +458,9 @@ async fn converge_rules(
         let effective = effective_state(ctx, producer, &snapshot, coverage);
         if effective == target {
             log_outcome(ctx, producer, attempts, "converged", update, None);
-            return Ok(successful_outcome(kind, target));
+            let mut report = SweepReport::new(successful_outcome(kind, target));
+            report.repair = repair;
+            return Ok(report);
         }
 
         attempts += 1;
@@ -467,7 +499,7 @@ async fn rematerialize_failed<R: Rematerializer>(
     kind: CommitKind,
     attempts: u32,
     remaining: RemainingTime<'_>,
-) -> Result<TransitionOutcome, ControlPlaneError> {
+) -> Result<SweepReport, ControlPlaneError> {
     let available = remaining();
     if available < REMATERIALIZE_HEADROOM {
         return Err(deadline(ctx));
@@ -523,7 +555,7 @@ async fn rematerialize_failed<R: Rematerializer>(
         })?;
     let status = match environment.status {
         StreamStatus::Active if coverage == Coverage::Uncovered => {
-            return Ok(successful_outcome(kind, false));
+            return Ok(SweepReport::new(successful_outcome(kind, false)));
         }
         StreamStatus::Active => {
             return converge_rules(
@@ -554,20 +586,25 @@ async fn rematerialize_failed<R: Rematerializer>(
         update,
         Some(&snapshot),
     );
-    Ok(TransitionOutcome::Rematerialized { status })
+    Ok(SweepReport::new(TransitionOutcome::Rematerialized {
+        status,
+    }))
 }
 pub(super) async fn reconcile<R: Rematerializer>(
     ctx: &TransitionContext<'_>,
     producer: Producer,
     update: Option<UpdateIntent>,
     rematerializer: &R,
+    mut initial_coverage: Option<Coverage>,
     remaining: RemainingTime<'_>,
-) -> Result<TransitionOutcome, ControlPlaneError> {
+) -> Result<SweepReport, ControlPlaneError> {
     let mut attempts = 0;
     let (mut snapshot, coverage, kind) = loop {
         let snapshot = commit::read_snapshot(ctx, producer == Producer::Update).await?;
-        let coverage = match read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await
-        {
+        let coverage = match match initial_coverage.take() {
+            Some(coverage) => Ok(coverage),
+            None => read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await,
+        } {
             Ok(coverage) => coverage,
             Err(error) if producer == Producer::Revocation => {
                 if let Some(environment) = snapshot.stream.environments.get(ctx.environment) {
@@ -594,7 +631,7 @@ pub(super) async fn reconcile<R: Rematerializer>(
             }
             Err(error) => return Err(error),
         };
-        match commit::commit(ctx, producer, update, &snapshot, coverage).await {
+        match commit::commit(ctx, update, &snapshot, coverage).await {
             Ok(kind) => break (snapshot, coverage, kind),
             Err(ControlPlaneError::SubscriptionTransitionConflict { .. }) => {
                 attempts += 1;
@@ -618,25 +655,34 @@ pub(super) async fn reconcile<R: Rematerializer>(
         update,
         Some(&snapshot),
     );
+    let intent_disabled = producer == Producer::Sweep
+        && kind == CommitKind::Committed
+        && coverage == Coverage::Uncovered;
     set_committed_value(&mut snapshot, ctx.environment, kind, update);
     let environment = snapshot
         .stream
         .environments
         .get(ctx.environment)
-        .ok_or_else(|| deadline(ctx))?;
+        .ok_or_else(|| commit::stream_read_failed(ctx))?;
     if matches!(
         environment.status,
         StreamStatus::Pending | StreamStatus::AwaitingPromotion
     ) {
         if matches!(kind, CommitKind::Committed | CommitKind::AlreadyDesired) {
-            return Ok(TransitionOutcome::Recorded {
+            let mut report = SweepReport::new(TransitionOutcome::Recorded {
                 enabled: environment.enabled,
             });
+            report.intent_disabled = intent_disabled;
+            return Ok(report);
         }
-        return Ok(successful_outcome(kind, environment.enabled));
+        let mut report = SweepReport::new(successful_outcome(kind, environment.enabled));
+        report.intent_disabled = intent_disabled;
+        return Ok(report);
     }
     if !commit::has_rule(environment.status) {
-        return Ok(successful_outcome(kind, environment.enabled));
+        let mut report = SweepReport::new(successful_outcome(kind, environment.enabled));
+        report.intent_disabled = intent_disabled;
+        return Ok(report);
     }
     if environment.status == StreamStatus::Failed
         && update.is_some_and(|intent| intent.requested)
@@ -653,10 +699,12 @@ pub(super) async fn reconcile<R: Rematerializer>(
         )
         .await;
     }
-    converge_rules(
+    let mut report = converge_rules(
         ctx, producer, update, snapshot, coverage, kind, attempts, remaining,
     )
-    .await
+    .await?;
+    report.intent_disabled = intent_disabled;
+    Ok(report)
 }
 #[cfg(test)]
 mod tests {
@@ -1586,7 +1634,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(outcome.outcome, TransitionOutcome::Converged { enabled: true });
+        assert_eq!(
+            outcome.outcome,
+            TransitionOutcome::Converged { enabled: true }
+        );
         assert!(!outcome.rule_missing);
         assert!(!outcome.intent_disabled);
         assert!(outcome.repair.is_none());
@@ -1617,7 +1668,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(outcome.outcome, TransitionOutcome::Converged { enabled: false });
+        assert_eq!(
+            outcome.outcome,
+            TransitionOutcome::Converged { enabled: false }
+        );
         assert!(outcome.rule_missing);
         assert!(!outcome.intent_disabled);
         assert!(outcome.repair.is_none());
@@ -1631,11 +1685,12 @@ mod tests {
         disabled.environments.get_mut("dev").unwrap().enabled = false;
         let first_get = get_stream(&enabled);
         let first_coverage = coverage(true);
-        let describe_disabled = mock!(aws_sdk_eventbridge::Client::describe_rule).then_output(|| {
-            DescribeRuleOutput::builder()
-                .state(RuleState::Disabled)
-                .build()
-        });
+        let describe_disabled =
+            mock!(aws_sdk_eventbridge::Client::describe_rule).then_output(|| {
+                DescribeRuleOutput::builder()
+                    .state(RuleState::Disabled)
+                    .build()
+            });
         let fresh_coverage = coverage(true);
         let enable_rule = enable();
         let second_get = get_stream(&disabled);
@@ -1660,7 +1715,12 @@ mod tests {
         let eventbridge = mock_client!(
             aws_sdk_eventbridge,
             RuleMode::Sequential,
-            &[&describe_disabled, &enable_rule, &describe_error, &disable_rule]
+            &[
+                &describe_disabled,
+                &enable_rule,
+                &describe_error,
+                &disable_rule
+            ]
         );
 
         let result = reconcile_sweep(&context(&ddb, &eventbridge, &enabled), &|| {
@@ -1670,7 +1730,9 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(SweepFailure::CandidateFailed(ControlPlaneError::EventBridge(_)))
+            Err(SweepFailure::CandidateFailed(
+                ControlPlaneError::EventBridge(_)
+            ))
         ));
         assert_eq!(disable_rule.num_calls(), 1);
     }
@@ -1905,7 +1967,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sweep_coverage_lost_before_enable_applies_disabled_instead() {
+    async fn sweep_coverage_lost_before_enable_skips_an_unneeded_disable() {
         let stream = stream(StreamStatus::Active, true);
         let first_get = get_stream(&stream);
         let first_coverage = coverage(true);
@@ -1915,34 +1977,24 @@ mod tests {
                 .build()
         });
         let fresh_coverage = coverage(false);
-        let disable_rule = disable();
-        let second_get = get_stream(&stream);
-        let final_coverage = coverage(false);
         let ddb = mock_client!(
             aws_sdk_dynamodb,
             RuleMode::Sequential,
-            &[
-                &first_get,
-                &first_coverage,
-                &fresh_coverage,
-                &second_get,
-                &final_coverage
-            ]
+            &[&first_get, &first_coverage, &fresh_coverage]
         );
-        let eventbridge = mock_client!(
-            aws_sdk_eventbridge,
-            RuleMode::Sequential,
-            &[&describe, &disable_rule]
-        );
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[&describe]);
 
-        let outcome = reconcile_sweep(&context(&ddb, &eventbridge, &stream), &|| {
+        let report = reconcile_sweep(&context(&ddb, &eventbridge, &stream), &|| {
             Duration::from_secs(60)
         })
         .await
         .unwrap();
 
-        assert_eq!(outcome, TransitionOutcome::Converged { enabled: false });
-        assert_eq!(disable_rule.num_calls(), 1);
+        assert_eq!(
+            report.outcome,
+            TransitionOutcome::Converged { enabled: false }
+        );
+        assert!(report.repair.is_none());
     }
 
     #[tokio::test]
@@ -1984,7 +2036,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(report.outcome, TransitionOutcome::Converged { enabled: false });
+        assert_eq!(
+            report.outcome,
+            TransitionOutcome::Converged { enabled: false }
+        );
         assert!(report.intent_disabled);
         assert!(!report.rule_missing);
         let repair = report.repair.unwrap();
@@ -2086,6 +2141,7 @@ mod tests {
     fn transition_log_contains_fence_identity_and_correlation_fields() {
         let stream = stream(StreamStatus::Active, true);
         let snapshot = crate::subscription_transition::commit::Snapshot {
+            stored_updated_at: stream.updated_at.to_rfc3339(),
             stream: stream.clone(),
             stored_command_at: Some(200),
             command_map_exists: true,
