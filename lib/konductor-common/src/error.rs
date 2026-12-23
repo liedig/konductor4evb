@@ -102,4 +102,7 @@ pub enum ControlPlaneError {
 
     #[error("invalid subscription command time: {reason}")]
     InvalidCommandTime { reason: String },
+
+    #[error("failed to read authorization coverage for consumer domain {consumer_domain}")]
+    EntitlementReadFailed { consumer_domain: String },
 }

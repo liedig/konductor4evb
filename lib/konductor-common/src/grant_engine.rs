@@ -137,6 +137,27 @@ async fn evaluate(
     action: &str,
     resource: &str,
 ) -> AuthorizationDecision {
+    match evaluate_checked(lookup, entitlements, principal, action, resource).await {
+        Ok(decision) => decision,
+        Err(error) => {
+            warn!(
+                action,
+                resource,
+                error = %error,
+                "grant decision: deny (store error, fail closed)"
+            );
+            AuthorizationDecision::Deny
+        }
+    }
+}
+
+async fn evaluate_checked(
+    lookup: &impl BindingLookup,
+    entitlements: &impl EntitlementLookup,
+    principal: &TrustedPrincipal,
+    action: &str,
+    resource: &str,
+) -> Result<AuthorizationDecision, crate::error::ControlPlaneError> {
     match action {
         actions::SUBSCRIPTION_CREATE | actions::SUBSCRIPTION_ENABLE => {
             evaluate_subscription(lookup, entitlements, principal, action, resource, true).await
@@ -153,20 +174,20 @@ async fn evaluate_binding_action(
     principal: &TrustedPrincipal,
     action: &str,
     resource: &str,
-) -> AuthorizationDecision {
+) -> Result<AuthorizationDecision, crate::error::ControlPlaneError> {
     let Some(role) = role_for_action(action) else {
         warn!(
             action,
             resource, "grant decision: deny (unrecognized action)"
         );
-        return AuthorizationDecision::Deny;
+        return Ok(AuthorizationDecision::Deny);
     };
     if resource.is_empty() || resource.contains('/') || resource.contains('#') {
         warn!(
             action,
             resource, "grant decision: deny (malformed domain resource)"
         );
-        return AuthorizationDecision::Deny;
+        return Ok(AuthorizationDecision::Deny);
     }
     first_applicable_binding(lookup, principal, role, action, resource).await
 }
@@ -182,7 +203,7 @@ async fn evaluate_subscription(
     action: &str,
     resource: &str,
     coverage_required: bool,
-) -> AuthorizationDecision {
+) -> Result<AuthorizationDecision, crate::error::ControlPlaneError> {
     let parsed = match SubscriptionResource::parse(resource) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -192,7 +213,7 @@ async fn evaluate_subscription(
                 error = %error,
                 "grant decision: deny (malformed subscription resource)"
             );
-            return AuthorizationDecision::Deny;
+            return Ok(AuthorizationDecision::Deny);
         }
     };
     let bound = first_applicable_binding(
@@ -202,27 +223,23 @@ async fn evaluate_subscription(
         action,
         parsed.consumer_domain(),
     )
-    .await;
-    // platform-admin operates subscriptions without a subscriber binding;
-    // the covering-entitlement requirement below is unaffected.
+    .await?;
     if bound != AuthorizationDecision::Allow && !principal.is_platform_admin() {
-        return bound;
+        return Ok(bound);
     }
     if !coverage_required || parsed.consumer_domain() == parsed.producer_domain() {
-        return AuthorizationDecision::Allow;
+        return Ok(AuthorizationDecision::Allow);
     }
     coverage_decision(entitlements, principal, action, resource, &parsed).await
 }
 
-/// The entitlement half of a create/enable decision; every failure mode is a
-/// denial (fail closed).
 async fn coverage_decision(
     entitlements: &impl EntitlementLookup,
     principal: &TrustedPrincipal,
     action: &str,
     resource: &str,
     parsed: &SubscriptionResource,
-) -> AuthorizationDecision {
+) -> Result<AuthorizationDecision, crate::error::ControlPlaneError> {
     match entitlements
         .has_covering_entitlement(
             parsed.consumer_domain(),
@@ -231,7 +248,7 @@ async fn coverage_decision(
         )
         .await
     {
-        Ok(true) => AuthorizationDecision::Allow,
+        Ok(true) => Ok(AuthorizationDecision::Allow),
         Ok(false) => {
             warn!(
                 action,
@@ -240,41 +257,43 @@ async fn coverage_decision(
                 principal_id = %principal.principal_id(),
                 "grant decision: deny (no covering entitlement)"
             );
-            AuthorizationDecision::Deny
+            Ok(AuthorizationDecision::Deny)
         }
         Err(error) => {
             warn!(
                 action,
                 resource,
                 error = %error,
-                "grant decision: deny (entitlement store error, fail closed)"
+                "grant decision: entitlement store read failed"
             );
-            AuthorizationDecision::Deny
+            Err(crate::error::ControlPlaneError::EntitlementReadFailed {
+                consumer_domain: parsed.consumer_domain().to_string(),
+            })
         }
     }
 }
 
-/// The additive union: the first applicable binding allows; a store error or
-/// an exhausted candidate list denies.
 async fn first_applicable_binding(
     lookup: &impl BindingLookup,
     principal: &TrustedPrincipal,
     role: ResourceRole,
     action: &str,
     resource: &str,
-) -> AuthorizationDecision {
+) -> Result<AuthorizationDecision, crate::error::ControlPlaneError> {
     for candidate in candidate_principals(principal) {
         match lookup.has_binding(&candidate, role, resource).await {
-            Ok(true) => return AuthorizationDecision::Allow,
+            Ok(true) => return Ok(AuthorizationDecision::Allow),
             Ok(false) => {}
-            Err(e) => {
+            Err(error) => {
                 warn!(
                     action,
                     resource,
-                    error = %e,
-                    "grant decision: deny (binding store error, fail closed)"
+                    error = %error,
+                    "grant decision: binding store read failed"
                 );
-                return AuthorizationDecision::Deny;
+                return Err(crate::error::ControlPlaneError::EntitlementReadFailed {
+                    consumer_domain: resource.to_string(),
+                });
             }
         }
     }
@@ -285,11 +304,9 @@ async fn first_applicable_binding(
         principal_id = %principal.principal_id(),
         "grant decision: deny (no applicable binding)"
     );
-    AuthorizationDecision::Deny
+    Ok(AuthorizationDecision::Deny)
 }
 
-/// The DynamoDB-backed production engine. Binding decisions are strongly
-/// consistent point reads per candidate principal, and coverage decisions a
 /// strongly consistent query on the consumer partition; the administration
 /// GSIs never feed an allow decision.
 pub struct DynamoGrantEngine {
@@ -303,6 +320,16 @@ impl DynamoGrantEngine {
             store,
             entitlement_store,
         }
+    }
+
+    /// Authorizes an update command without hiding store failures as denials.
+    pub async fn authorize_checked(
+        &self,
+        principal: &TrustedPrincipal,
+        action: &str,
+        resource: &str,
+    ) -> Result<AuthorizationDecision, crate::error::ControlPlaneError> {
+        evaluate_checked(self, self, principal, action, resource).await
     }
 }
 
