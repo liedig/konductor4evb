@@ -123,7 +123,7 @@ When an authorization store read or a coverage read fails during a state command
 
 ### Requirement: Subscription command queue admission policy
 
-`SubscriptionsQueue` and its DLQ SHALL deny `sqs:SendMessage` except to the API Gateway SQS role, matched by role and assumed-role ARNs. That role's trust SHALL allow API Gateway only with `aws:SourceAccount` for the platform account. The queue SHALL use a 180-second visibility timeout and keep three receives before dead-lettering. Replay SHALL be a new `POST /subscriptions/state` request, not DLQ redrive.
+`SubscriptionsQueue` and its DLQ SHALL deny `sqs:SendMessage` except to the API Gateway SQS role, matched by role and assumed-role ARNs. That role's trust SHALL allow only API Gateway, with no `aws:SourceAccount` or `aws:SourceArn` condition. The queue SHALL use a 180-second visibility timeout and keep three receives before dead-lettering. Replay SHALL be a new `POST /subscriptions/state` request, not DLQ redrive.
 
 #### Scenario: Non-API sender is denied
 

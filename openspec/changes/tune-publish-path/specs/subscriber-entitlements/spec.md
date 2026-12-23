@@ -17,6 +17,12 @@ Revocation SHALL take effect for new decisions synchronously with entitlement de
 - **WHEN** an entitlement is revoked while a candidate's event stream is FAILED or PENDING and an environment's rule is enabled
 - **THEN** the worker SHALL disable that rule
 - **AND THEN** it SHALL NOT enable any rule on a stream that is not ACTIVE
+- **AND THEN** it SHALL NOT enable the rule of a FAILED environment
+
+#### Scenario: Retry reapplies the disable when intent is already stored
+
+- **WHEN** a revocation record is redelivered after disabled desired state was committed but its rule call failed
+- **THEN** the worker SHALL call `DisableRule` again even though disabled intent is already stored
 
 #### Scenario: Alternative grant cancels disablement
 

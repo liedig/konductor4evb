@@ -105,8 +105,12 @@ Eight decisions, in the order the design reached them.
    (the user chose routing).
 7. **Restrict queue senders to the API role, and accept the residual outage
    window.** A queue policy on `SubscriptionsQueue` and `SubscriptionsDlq`
-   denies `sqs:SendMessage` to every principal except `KonductorApiSqsRole`,
-   whose trust policy gains `aws:SourceAccount`. Console and CLI DLQ redrive is
+   denies `sqs:SendMessage` to every principal except `KonductorApiSqsRole`.
+   That role's trust policy allows only API Gateway and carries no
+   `aws:SourceAccount` or `aws:SourceArn` condition: API Gateway does not
+   send these keys when it assumes integration credentials, so such a
+   condition would fail every queued request (the user dropped it on
+   2026-12-23 after a review found the AWS guidance). Console and CLI DLQ redrive is
    denied; replay is a resend through `POST /subscriptions/state`, which gets a
    new honest acceptance time. The window in which a fail-closed disable cannot
    finish while EventBridge or DynamoDB is unavailable is accepted: the handler
