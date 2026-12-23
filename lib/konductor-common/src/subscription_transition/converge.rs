@@ -500,6 +500,44 @@ mod tests {
         }
     }
 
+    struct StubRematerializer {
+        reply: Result<MaterializeStatus, ()>,
+        requests: std::sync::Mutex<Vec<RematerializeRequest>>,
+        timeouts: std::sync::Mutex<Vec<Duration>>,
+    }
+
+    impl StubRematerializer {
+        fn status(status: MaterializeStatus) -> Self {
+            Self {
+                reply: Ok(status),
+                requests: std::sync::Mutex::new(Vec::new()),
+                timeouts: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn failure() -> Self {
+            Self {
+                reply: Err(()),
+                requests: std::sync::Mutex::new(Vec::new()),
+                timeouts: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Rematerializer for StubRematerializer {
+        async fn rematerialize(
+            &self,
+            request: RematerializeRequest,
+            timeout: Duration,
+        ) -> Result<MaterializeStatus, ControlPlaneError> {
+            self.timeouts.lock().unwrap().push(timeout);
+            self.requests.lock().unwrap().push(request);
+            self.reply.map_err(|()| ControlPlaneError::RematerializationFailed {
+                environment: "dev".to_string(),
+            })
+        }
+    }
+
     fn stream(status: StreamStatus, enabled: bool) -> EventStream {
         EventStream {
             producer_domain: "orders".to_string(),
@@ -1062,6 +1100,225 @@ mod tests {
         assert_eq!(outcome, TransitionOutcome::Converged { enabled: false });
     }
 
+    #[tokio::test]
+    async fn failed_environment_rematerializes_disabled_then_enables_after_fresh_reads() {
+        let failed = stream(StreamStatus::Failed, false);
+        let active = stream(StreamStatus::Active, true);
+        let first_get = get_stream(&failed);
+        let first_coverage = coverage(true);
+        let update = commit();
+        let second_get = get_stream(&active);
+        let second_coverage = coverage(true);
+        let enable_rule = enable();
+        let third_get = get_stream(&active);
+        let third_coverage = coverage(true);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[
+                &first_get, &first_coverage, &update, &second_get, &second_coverage,
+                &third_get, &third_coverage,
+            ]
+        );
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[&enable_rule]);
+        let rematerializer = StubRematerializer::status(MaterializeStatus::Succeeded);
+
+        let outcome = reconcile_update(
+            &context(&ddb, &eventbridge, &failed),
+            &rematerializer,
+            true,
+            accepted(),
+            &|| Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, TransitionOutcome::Converged { enabled: true });
+        let requests = rematerializer.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].enabled);
+        assert_eq!(requests[0].trigger_id, "message-1");
+        assert!(requests[0].deadline_epoch_ms > Utc::now().timestamp_millis());
+        assert_eq!(rematerializer.timeouts.lock().unwrap().as_slice(), &[Duration::from_secs(44)]);
+        assert_eq!(enable_rule.num_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn rematerialization_to_awaiting_returns_rematerialized_without_rule_call() {
+        let failed = stream(StreamStatus::Failed, false);
+        let awaiting = stream(StreamStatus::AwaitingPromotion, false);
+        let first_get = get_stream(&failed);
+        let first_coverage = coverage(true);
+        let update = commit();
+        let second_get = get_stream(&awaiting);
+        let second_coverage = coverage(true);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&first_get, &first_coverage, &update, &second_get, &second_coverage]
+        );
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+        let rematerializer = StubRematerializer::status(MaterializeStatus::Awaiting);
+
+        let outcome = reconcile_update(
+            &context(&ddb, &eventbridge, &failed),
+            &rematerializer,
+            true,
+            accepted(),
+            &|| Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            TransitionOutcome::Rematerialized {
+                status: crate::subscription_transition::RematerializedStatus::AwaitingPromotion,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn already_enabled_failed_environment_still_rematerializes() {
+        let mut failed = stream(StreamStatus::Failed, true);
+        failed.state_command_at = Some(HashMap::from([("dev".to_string(), 100)]));
+        let awaiting = stream(StreamStatus::AwaitingPromotion, true);
+        let first_get = get_stream(&failed);
+        let first_coverage = coverage(true);
+        let second_get = get_stream(&awaiting);
+        let second_coverage = coverage(true);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&first_get, &first_coverage, &second_get, &second_coverage]
+        );
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+        let rematerializer = StubRematerializer::status(MaterializeStatus::Awaiting);
+
+        let outcome = reconcile_update(
+            &context(&ddb, &eventbridge, &failed),
+            &rematerializer,
+            true,
+            accepted(),
+            &|| Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(outcome, TransitionOutcome::Rematerialized { .. }));
+        assert_eq!(rematerializer.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invoke_failure_is_retryable_without_a_rule_call() {
+        let failed = stream(StreamStatus::Failed, false);
+        let get = get_stream(&failed);
+        let covered = coverage(true);
+        let update = commit();
+        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered, &update]);
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+        let rematerializer = StubRematerializer::failure();
+
+        let result = reconcile_update(
+            &context(&ddb, &eventbridge, &failed),
+            &rematerializer,
+            true,
+            accepted(),
+            &|| Duration::from_secs(60),
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(RetryableFailure(ControlPlaneError::RematerializationFailed { environment }))
+                if environment == "dev"
+        ));
+    }
+
+    #[tokio::test]
+    async fn rematerialization_invoke_requires_nineteen_seconds() {
+        let failed = stream(StreamStatus::Failed, false);
+        let get = get_stream(&failed);
+        let covered = coverage(true);
+        let update = commit();
+        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered, &update]);
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+        let rematerializer = StubRematerializer::status(MaterializeStatus::Succeeded);
+
+        let result = reconcile_update(
+            &context(&ddb, &eventbridge, &failed),
+            &rematerializer,
+            true,
+            accepted(),
+            &|| Duration::from_secs(18),
+        )
+        .await;
+
+        assert!(matches!(result, Err(RetryableFailure(ControlPlaneError::DeadlineExceeded { .. }))));
+        assert!(rematerializer.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn coverage_lost_during_rematerialization_converges_disabled_without_enable() {
+        let failed = stream(StreamStatus::Failed, false);
+        let active = stream(StreamStatus::Active, true);
+        let first_get = get_stream(&failed);
+        let first_coverage = coverage(true);
+        let update = commit();
+        let second_get = get_stream(&active);
+        let second_coverage = coverage(false);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&first_get, &first_coverage, &update, &second_get, &second_coverage]
+        );
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+        let rematerializer = StubRematerializer::status(MaterializeStatus::Succeeded);
+
+        let outcome = reconcile_update(
+            &context(&ddb, &eventbridge, &failed),
+            &rematerializer,
+            true,
+            accepted(),
+            &|| Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, TransitionOutcome::Converged { enabled: false });
+    }
+
+    #[tokio::test]
+    async fn unknown_stored_status_after_rematerialization_is_retryable() {
+        let failed = stream(StreamStatus::Failed, false);
+        let pending = stream(StreamStatus::Pending, false);
+        let first_get = get_stream(&failed);
+        let first_coverage = coverage(true);
+        let update = commit();
+        let second_get = get_stream(&pending);
+        let second_coverage = coverage(true);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&first_get, &first_coverage, &update, &second_get, &second_coverage]
+        );
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+        let rematerializer = StubRematerializer::status(MaterializeStatus::Succeeded);
+
+        let result = reconcile_update(
+            &context(&ddb, &eventbridge, &failed),
+            &rematerializer,
+            true,
+            accepted(),
+            &|| Duration::from_secs(60),
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(RetryableFailure(ControlPlaneError::RematerializationFailed { .. }))
+        ));
+    }
     #[test]
     fn producer_role_has_stable_log_strings() {
         assert_eq!(Producer::Update.as_str(), "update");
