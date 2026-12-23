@@ -1627,6 +1627,62 @@ mod tests {
         assert!(events.lock().unwrap().is_empty());
     }
     #[tokio::test]
+    async fn sweep_disable_failure_fails_the_candidate() {
+        let item = active_stream_item();
+        let stream = konductor_common::streams_db::item_to_stream(&item).unwrap();
+        let (read, update, _state) = stateful_stream_rules(item);
+        let entitlements = entitlements_rule(true);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::MatchAny,
+            &[&read, &entitlements, &update]
+        );
+        let describe = mock!(aws_sdk_eventbridge::Client::describe_rule).then_output(|| {
+            aws_sdk_eventbridge::operation::describe_rule::DescribeRuleOutput::builder()
+                .state(aws_sdk_eventbridge::types::RuleState::Enabled)
+                .build()
+        });
+        let disable = mock!(aws_sdk_eventbridge::Client::disable_rule).then_error(|| {
+            aws_sdk_eventbridge::operation::disable_rule::DisableRuleError::InternalException(
+                aws_sdk_eventbridge::types::error::InternalException::builder().build(),
+            )
+        });
+        let eventbridge = mock_client!(
+            aws_sdk_eventbridge,
+            RuleMode::MatchAny,
+            &[&describe, &disable]
+        );
+        let context = konductor_common::subscription_transition::TransitionContext {
+            ddb: &ddb,
+            eventbridge: &eventbridge,
+            streams_table: "streams",
+            entitlements_table: "entitlements",
+            organization: "acme",
+            stream: &stream,
+            environment: "prod",
+            trigger_id: "sweep-request",
+            revocation_id: None,
+            entitlement_id: None,
+            principal_id: None,
+            authentication_mechanism: None,
+        };
+
+        let result = konductor_common::subscription_transition::reconcile_sweep(&context, &|| {
+            Duration::from_secs(60)
+        })
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(
+                konductor_common::subscription_transition::SweepFailure::CandidateFailed(
+                    ControlPlaneError::EventBridge(_)
+                )
+            )
+        ));
+        assert_eq!(disable.num_calls(), 1);
+    }
+    #[tokio::test]
     async fn mismatched_consumer_domain_is_rejected_deterministically() {
         set_env();
         let put_events = put_events_rule();
