@@ -1,5 +1,7 @@
 use std::fmt;
 
+use anyhow::Result;
+
 use serde_json::{json, Value};
 
 use konductor_common::subscription_transition::{
@@ -20,6 +22,43 @@ pub fn environment_outcome(outcome: TransitionOutcome) -> Option<Value> {
         }
         TransitionOutcome::Superseded { .. } | TransitionOutcome::NotEntitled { .. } => None,
     }
+}
+
+pub async fn emit_failed(
+    eventbridge: &aws_sdk_eventbridge::Client,
+    bus: &str,
+    subscription_id: &str,
+    reason: String,
+) -> Result<()> {
+    crate::outcome::emit(
+        eventbridge,
+        bus,
+        "UpdateSubscriptionFailed",
+        json!({
+            "subscriptionId": subscription_id,
+            "reason": reason,
+            "failedAt": chrono::Utc::now().to_rfc3339(),
+        }),
+    )
+    .await
+}
+
+pub async fn emit_succeeded(
+    eventbridge: &aws_sdk_eventbridge::Client,
+    bus: &str,
+    subscription_id: &str,
+    environments: serde_json::Map<String, Value>,
+) -> Result<()> {
+    crate::outcome::emit(
+        eventbridge,
+        bus,
+        "UpdateSubscriptionSucceeded",
+        json!({
+            "subscriptionId": subscription_id,
+            "environments": environments,
+        }),
+    )
+    .await
 }
 
 pub enum UpdateFailureReason<'a> {
@@ -51,9 +90,7 @@ impl fmt::Display for UpdateFailureReason<'_> {
 
 #[cfg(test)]
 mod tests {
-    use konductor_common::subscription_transition::{
-        RematerializedStatus, TransitionOutcome,
-    };
+    use konductor_common::subscription_transition::{RematerializedStatus, TransitionOutcome};
     use serde_json::json;
 
     use super::{environment_outcome, UpdateFailureReason};

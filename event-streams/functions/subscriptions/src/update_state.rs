@@ -1,11 +1,10 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::env;
 
 use crate::handler::Clients;
-use crate::outcome;
 use crate::validate::{self, DomainLookup};
 use konductor_common::error::ControlPlaneError;
 use konductor_common::grant_engine::{actions, DynamoGrantEngine};
@@ -66,19 +65,8 @@ pub async fn handle(
         env::var("MATERIALIZE_FUNCTION_ARN").context("MATERIALIZE_FUNCTION_ARN not set")?;
 
     let body = &message.body;
-    let subscription_id = body.subscription_id.clone();
-    let emit_failed = |reason: String| {
-        outcome::emit(
-            &clients.eb,
-            &cp_bus,
-            "UpdateSubscriptionFailed",
-            json!({
-                "subscriptionId": subscription_id,
-                "reason": reason,
-                "failedAt": chrono::Utc::now().to_rfc3339(),
-            }),
-        )
-    };
+    let emit_failed =
+        |reason: String| report::emit_failed(&clients.eb, &cp_bus, &body.subscription_id, reason);
 
     let command_time = match command_time(record) {
         Ok(command_time) => command_time,
@@ -115,66 +103,32 @@ pub async fn handle(
             StreamLookup::Failed(reason) => return emit_failed(reason).await,
         };
 
-    let rematerializer = LambdaRematerializer::new(
-        &clients.lambda,
+    let runner = UpdateRunner {
+        clients,
+        stream: &stream,
+        principal,
+        message_id,
+        remaining,
+        streams_table: &streams_table,
+        entitlements_table: &entitlements_table,
+        organization: &organization,
         function_arn,
-        domain.owner_account_id.clone(),
-    );
-    let mut env_outcomes = serde_json::Map::new();
-    let mut not_entitled = false;
-    for (env_name, desired) in &body.environments {
-        let mechanism = principal.authentication_mechanism();
-        let context = TransitionContext {
-            ddb: &clients.ddb,
-            eventbridge: &clients.eb,
-            streams_table: &streams_table,
-            entitlements_table: &entitlements_table,
-            organization: &organization,
-            stream: &stream,
-            environment: env_name,
-            trigger_id: message_id,
-            revocation_id: None,
-            entitlement_id: None,
-            principal_id: Some(principal.principal_id()),
-            authentication_mechanism: Some(match mechanism {
-                konductor_common::principal::AuthenticationMechanism::Oauth => "oauth",
-                konductor_common::principal::AuthenticationMechanism::Iam => "iam",
-            }),
-        };
-        let outcome = match reconcile_update(
-            &context,
-            &rematerializer,
-            desired.enabled,
-            command_time,
-            remaining,
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                let max_receive_count = command::configured_max_receive_count()?;
-                if command::is_final_receive(record, max_receive_count) {
-                    emit_failed(UpdateFailureReason::RetriesExhausted.to_string()).await?;
-                }
-                return Err(error.0.into());
+        consumer_account_id: domain.owner_account_id.clone(),
+    };
+    let outcomes = match runner.run(body, command_time).await {
+        Ok(outcomes) => outcomes,
+        Err(error) => {
+            let max_receive_count = command::configured_max_receive_count()?;
+            if command::is_final_receive(record, max_receive_count) {
+                emit_failed(UpdateFailureReason::RetriesExhausted.to_string()).await?;
             }
-        };
-        if let TransitionOutcome::Superseded { enabled } = outcome {
-            tracing::info!(
-                message_id,
-                environment = env_name,
-                enabled,
-                "omitting superseded environment from update outcome"
-            );
+            return Err(error);
         }
-        not_entitled |= matches!(outcome, TransitionOutcome::NotEntitled { .. });
-        if let Some(value) = environment_outcome(outcome) {
-            env_outcomes.insert(env_name.clone(), value);
-        }
-    }
+    };
+    let env_outcomes = outcomes.values;
 
     if env_outcomes.is_empty() {
-        let reason = if not_entitled {
+        let reason = if outcomes.not_entitled {
             UpdateFailureReason::NotEntitled {
                 consumer: &id.consumer_domain,
                 detail_type: &id.detail_type,
@@ -185,16 +139,85 @@ pub async fn handle(
         return emit_failed(reason.to_string()).await;
     }
 
-    outcome::emit(
-        &clients.eb,
-        &cp_bus,
-        "UpdateSubscriptionSucceeded",
-        json!({
-            "subscriptionId": body.subscription_id,
-            "environments": env_outcomes,
-        }),
-    )
-    .await
+    report::emit_succeeded(&clients.eb, &cp_bus, &body.subscription_id, env_outcomes).await
+}
+
+struct UpdateRunner<'a> {
+    clients: &'a Clients,
+    stream: &'a EventStream,
+    principal: &'a TrustedPrincipal,
+    message_id: &'a str,
+    remaining: RemainingTime<'a>,
+    streams_table: &'a str,
+    entitlements_table: &'a str,
+    organization: &'a str,
+    function_arn: String,
+    consumer_account_id: String,
+}
+
+struct EnvironmentOutcomes {
+    values: serde_json::Map<String, Value>,
+    not_entitled: bool,
+}
+
+impl UpdateRunner<'_> {
+    async fn run(
+        &self,
+        body: &UpdateStateBody,
+        command_time: konductor_common::subscription_transition::CommandTime,
+    ) -> Result<EnvironmentOutcomes> {
+        let rematerializer = LambdaRematerializer::new(
+            &self.clients.lambda,
+            self.function_arn.clone(),
+            self.consumer_account_id.clone(),
+        );
+        let mut values = serde_json::Map::new();
+        let mut not_entitled = false;
+        for (environment, desired) in &body.environments {
+            let context = TransitionContext {
+                ddb: &self.clients.ddb,
+                eventbridge: &self.clients.eb,
+                streams_table: self.streams_table,
+                entitlements_table: self.entitlements_table,
+                organization: self.organization,
+                stream: self.stream,
+                environment,
+                trigger_id: self.message_id,
+                revocation_id: None,
+                entitlement_id: None,
+                principal_id: Some(self.principal.principal_id()),
+                authentication_mechanism: Some(match self.principal.authentication_mechanism() {
+                    konductor_common::principal::AuthenticationMechanism::Oauth => "oauth",
+                    konductor_common::principal::AuthenticationMechanism::Iam => "iam",
+                }),
+            };
+            let outcome = reconcile_update(
+                &context,
+                &rematerializer,
+                desired.enabled,
+                command_time,
+                self.remaining,
+            )
+            .await
+            .map_err(|error| anyhow::Error::new(error.0))?;
+            if let TransitionOutcome::Superseded { enabled } = outcome {
+                tracing::info!(
+                    self.message_id,
+                    environment,
+                    enabled,
+                    "omitting superseded environment from update outcome"
+                );
+            }
+            not_entitled |= matches!(outcome, TransitionOutcome::NotEntitled { .. });
+            if let Some(value) = environment_outcome(outcome) {
+                values.insert(environment.clone(), value);
+            }
+        }
+        Ok(EnvironmentOutcomes {
+            values,
+            not_entitled,
+        })
+    }
 }
 
 async fn authorize_transitions(
@@ -290,6 +313,8 @@ async fn load_validated_stream(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
