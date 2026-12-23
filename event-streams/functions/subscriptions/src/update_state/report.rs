@@ -1,5 +1,27 @@
 use std::fmt;
 
+use serde_json::{json, Value};
+
+use konductor_common::subscription_transition::{
+    MaterializeStatus, RematerializedStatus, TransitionOutcome,
+};
+
+pub fn environment_outcome(outcome: TransitionOutcome) -> Option<Value> {
+    match outcome {
+        TransitionOutcome::Converged { enabled } | TransitionOutcome::Recorded { enabled } => {
+            Some(json!({"enabled": enabled}))
+        }
+        TransitionOutcome::Rematerialized { status } => {
+            let status = match status {
+                RematerializedStatus::AwaitingPromotion => MaterializeStatus::Awaiting,
+                RematerializedStatus::Failed => MaterializeStatus::Failed,
+            };
+            Some(json!({"enabled": true, "materialization": status.as_str()}))
+        }
+        TransitionOutcome::Superseded { .. } | TransitionOutcome::NotEntitled { .. } => None,
+    }
+}
+
 pub enum UpdateFailureReason<'a> {
     Superseded,
     NotEntitled {
