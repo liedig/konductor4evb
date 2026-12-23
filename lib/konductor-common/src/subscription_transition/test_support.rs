@@ -305,7 +305,13 @@ fn condition_matches(item: &Value, request: &Value) -> bool {
     {
         let older = match (fence["N"].as_str(), values[":time"]["N"].as_str()) {
             (Some(stored), Some(command)) => {
-                stored.parse::<i64>().unwrap() < command.parse::<i64>().unwrap()
+                let stored = stored.parse::<i64>().unwrap();
+                let command = command.parse::<i64>().unwrap();
+                if condition.contains("stateCommandAt.#env <= :time") {
+                    stored <= command
+                } else {
+                    stored < command
+                }
             }
             _ => false,
         };

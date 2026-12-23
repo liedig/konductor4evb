@@ -2351,6 +2351,7 @@ dependencies = [
  "aws-sdk-sns",
  "aws-smithy-mocks",
  "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "chrono",
  "jsonschema",
  "serde",
