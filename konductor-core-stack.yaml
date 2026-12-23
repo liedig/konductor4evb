@@ -1097,9 +1097,6 @@ Resources:
             Principal:
               Service: apigateway.amazonaws.com
             Action: sts:AssumeRole
-            Condition:
-              StringEquals:
-                aws:SourceAccount: !Ref AWS::AccountId
 
   KonductorApiSqsPolicy:
     Type: AWS::IAM::Policy
