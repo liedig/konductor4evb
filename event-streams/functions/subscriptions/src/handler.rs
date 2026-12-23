@@ -116,6 +116,7 @@ async fn process_record(clients: &Clients, record: &Value, message_id: &str) -> 
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
     use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
     use aws_sdk_dynamodb::operation::put_item::PutItemOutput;
@@ -149,6 +150,7 @@ mod tests {
         std::env::set_var("ORGANIZATION", "acme");
         std::env::set_var("BINDINGS_TABLE", "bindings");
         std::env::set_var("ENTITLEMENTS_TABLE", "entitlements");
+        std::env::set_var("SUBSCRIPTIONS_MAX_RECEIVE_COUNT", "3");
         std::env::set_var(
             "ACTIVATE_SUBSCRIPTION_STATE_MACHINE_ARN",
             "arn:aws:states:us-east-1:123:stateMachine:activate",
@@ -188,14 +190,24 @@ mod tests {
     }
 
     fn sqs_event(records: Vec<Value>) -> LambdaEvent<Value> {
-        LambdaEvent::new(json!({ "Records": records }), LambdaContext::default())
+        let mut context = LambdaContext::default();
+        context.deadline = (Utc::now() + chrono::Duration::seconds(30)).timestamp_millis() as u64;
+        LambdaEvent::new(json!({ "Records": records }), context)
     }
 
-    fn record(id: &str, attrs: Value, body: Value) -> Value {
+    fn record(id: &str, mut attrs: Value, body: Value) -> Value {
+        attrs["RequestTimeEpoch"] = json!({
+            "dataType": "String",
+            "stringValue": "1700000000000"
+        });
         json!({
             "messageId": id,
             "body": body.to_string(),
-            "messageAttributes": attrs
+            "messageAttributes": attrs,
+            "attributes": {
+                "SentTimestamp": "1700000001000",
+                "ApproximateReceiveCount": "1"
+            }
         })
     }
 
@@ -388,6 +400,24 @@ mod tests {
     fn put_events_rule() -> Rule {
         mock!(aws_sdk_eventbridge::Client::put_events)
             .then_output(|| PutEventsOutput::builder().build())
+    }
+
+    fn capture_put_events() -> (Rule, Arc<Mutex<Vec<Value>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let rule = mock!(aws_sdk_eventbridge::Client::put_events)
+            .match_requests(move |request| {
+                let details = request
+                    .entries()
+                    .iter()
+                    .filter_map(|entry| entry.detail())
+                    .map(|detail| serde_json::from_str(detail).unwrap())
+                    .collect::<Vec<Value>>();
+                captured.lock().unwrap().extend(details);
+                true
+            })
+            .then_output(|| PutEventsOutput::builder().build());
+        (rule, events)
     }
 
     fn start_execution_rule() -> Rule {
@@ -590,6 +620,41 @@ mod tests {
 
         assert_eq!(result["batchItemFailures"], json!([]));
         assert_eq!(start.num_calls(), 1);
+    }
+
+
+    #[tokio::test]
+    async fn invalid_update_command_time_emits_failed_without_a_write() {
+        set_env();
+        let (put_events, events) = capture_put_events();
+        let update = update_rule();
+        let enable = mock!(aws_sdk_eventbridge::Client::enable_rule)
+            .then_output(|| EnableRuleOutput::builder().build());
+        let c = clients(&[&update], &[&put_events, &enable], &[]);
+        let body = json!({
+            "body": {
+                "subscriptionId": "checkout.orders.OrderNotification",
+                "consumerDomain": "checkout",
+                "environments": { "prod": { "enabled": true } }
+            }
+        });
+        let mut rec = record(
+            "msg-invalid-time",
+            iam_envelope("POST", "/subscriptions/state"),
+            body,
+        );
+        rec["messageAttributes"]["RequestTimeEpoch"]["stringValue"] = json!("1700000006001");
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(result["batchItemFailures"], json!([]));
+        assert_eq!(update.num_calls(), 0);
+        assert_eq!(enable.num_calls(), 0);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["subscriptionId"], "checkout.orders.OrderNotification");
+        assert_eq!(events[0]["reason"], "invalid command time");
+        assert!(events[0]["failedAt"].is_string());
     }
 
     #[tokio::test]
