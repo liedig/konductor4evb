@@ -38,10 +38,10 @@ The index summarizes the classification and rationale for each write path.
 | `send-approval-request-notification` | STAY |—(risk noted) |
 | Outcome/notification email handlers (5) | ENVELOPE-DRIVEN | Not applicable |
 | `subscriptions/subscribe.rs` | MIGRATE | `stream-subscription-outcomes` |
-| `subscriptions/update_state.rs` | STAY | Not applicable |
+| `subscriptions/update_state.rs` | STAY (confirmed 2026-12-22, `pr17-review-wave4/T2`: fenced commit and convergence) | V34, V44, V68, V78, outcome-event request correlation |
 | `subscriptions/unsubscribe.rs` | STAY | `fix-unsubscribe-execution-idempotency` |
-| `materialize-subscription-env` | ENVELOPE-DRIVEN | Not applicable |
-| `subscription-extender` | ENVELOPE-DRIVEN | Not applicable |
+| `materialize-subscription-env` | ENVELOPE-DRIVEN (confirmed 2026-12-22, `pr17-review-wave4/T2`: conditional merge preserves stored intent) | V44, V68, materialize compensation, repin race |
+| `subscription-extender` | ENVELOPE-DRIVEN (confirmed 2026-12-22, `pr17-review-wave4/T2`: merge variants and stale-enabled correction) | V44, materialize compensation, repin race |
 | `publish-events` | ENVELOPE-DRIVEN (confirmed 2026-11-02, `tune-publish-path`: batching, throttle recovery, liveness cache) | Not applicable |
 | `publish-events-admission` | STAY (confirmed 2026-11-02, `tune-publish-path`: liveness cache and pre-warm are read-only) | Not applicable |
 | `schema-admin` | STAY | Not applicable |
@@ -54,8 +54,8 @@ The index summarizes the classification and rationale for each write path.
 | `system-event-notifier` | ENVELOPE-DRIVEN | Not applicable |
 | `system-event-router` marker stamp | STAY | Not applicable |
 | `system-topic-manager` | ENVELOPE-DRIVEN | Not applicable |
-| `entitlement-revocation-worker` | ENVELOPE-DRIVEN | Not applicable |
-| `entitlement-coverage-sweep` | STAY | Not applicable |
+| `entitlement-revocation-worker` | ENVELOPE-DRIVEN (confirmed 2026-12-22, `pr17-review-wave4/T2`: envelope retry and bounded reconciliation) | V21, V24, V34, V44, V68, V78 |
+| `entitlement-coverage-sweep` | STAY (confirmed 2026-12-22, `pr17-review-wave4/T2`: scheduled drift and rule repair) | V6, V25, V28, V34, V44, V68 |
 | `grant-benchmark` | STAY (non-production) | Not applicable |
 
 ## Records by topic
