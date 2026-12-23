@@ -350,7 +350,6 @@ mod tests {
                     error_detail: None,
                 },
             )]),
-            state_command_at: None,
             upgrade_events: snapshots.map(|s| HashMap::from([("prod".to_string(), s)])),
             request_id: None,
             created_at: at(),

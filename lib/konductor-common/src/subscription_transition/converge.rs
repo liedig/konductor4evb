@@ -808,7 +808,6 @@ mod tests {
                     error_detail: None,
                 },
             )]),
-            state_command_at: None,
             upgrade_events: None,
             request_id: None,
             created_at: Utc::now(),
@@ -841,6 +840,24 @@ mod tests {
 
     fn get_stream(stream: &EventStream) -> Rule {
         let item = stream_to_item(stream);
+        mock!(aws_sdk_dynamodb::Client::get_item)
+            .match_requests(|request| request.consistent_read() == Some(true))
+            .then_output(move || {
+                GetItemOutput::builder()
+                    .set_item(Some(item.clone()))
+                    .build()
+            })
+    }
+
+    fn get_stream_with_command_at(stream: &EventStream, command_at: i64) -> Rule {
+        let mut item = stream_to_item(stream);
+        item.insert(
+            "stateCommandAt".to_string(),
+            aws_sdk_dynamodb::types::AttributeValue::M(HashMap::from([(
+                "dev".to_string(),
+                aws_sdk_dynamodb::types::AttributeValue::N(command_at.to_string()),
+            )])),
+        );
         mock!(aws_sdk_dynamodb::Client::get_item)
             .match_requests(|request| request.consistent_read() == Some(true))
             .then_output(move || {
@@ -965,9 +982,8 @@ mod tests {
 
     #[tokio::test]
     async fn older_command_is_superseded_but_reapplies_stored_rule_state() {
-        let mut stream = stream(StreamStatus::Active, true);
-        stream.state_command_at = Some(HashMap::from([("dev".to_string(), 200)]));
-        let first_get = get_stream(&stream);
+        let stream = stream(StreamStatus::Active, true);
+        let first_get = get_stream_with_command_at(&stream, 200);
         let first_coverage = coverage(true);
         let enable_rule = enable();
         let second_get = get_stream(&stream);
@@ -995,9 +1011,8 @@ mod tests {
 
     #[tokio::test]
     async fn equal_time_same_value_redelivery_reapplies_without_a_commit() {
-        let mut stream = stream(StreamStatus::Active, true);
-        stream.state_command_at = Some(HashMap::from([("dev".to_string(), 100)]));
-        let first_get = get_stream(&stream);
+        let stream = stream(StreamStatus::Active, true);
+        let first_get = get_stream_with_command_at(&stream, 100);
         let first_coverage = coverage(true);
         let enable_rule = enable();
         let second_get = get_stream(&stream);
@@ -1542,9 +1557,8 @@ mod tests {
 
     #[tokio::test]
     async fn equal_time_with_a_different_value_is_superseded() {
-        let mut stream = stream(StreamStatus::Active, true);
-        stream.state_command_at = Some(HashMap::from([("dev".to_string(), 100)]));
-        let first_get = get_stream(&stream);
+        let stream = stream(StreamStatus::Active, true);
+        let first_get = get_stream_with_command_at(&stream, 100);
         let first_coverage = coverage(true);
         let enable_rule = enable();
         let second_get = get_stream(&stream);
@@ -1608,9 +1622,8 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_command_is_superseded_by_any_stored_fence() {
-        let mut stream = stream(StreamStatus::Active, true);
-        stream.state_command_at = Some(HashMap::from([("dev".to_string(), 1)]));
-        let first_get = get_stream(&stream);
+        let stream = stream(StreamStatus::Active, true);
+        let first_get = get_stream_with_command_at(&stream, 1);
         let first_coverage = coverage(true);
         let enable_rule = enable();
         let second_get = get_stream(&stream);
@@ -1987,10 +2000,9 @@ mod tests {
 
     #[tokio::test]
     async fn already_enabled_failed_environment_still_rematerializes() {
-        let mut failed = stream(StreamStatus::Failed, true);
-        failed.state_command_at = Some(HashMap::from([("dev".to_string(), 100)]));
+        let failed = stream(StreamStatus::Failed, true);
         let awaiting = stream(StreamStatus::AwaitingPromotion, true);
-        let first_get = get_stream(&failed);
+        let first_get = get_stream_with_command_at(&failed, 100);
         let first_coverage = coverage(true);
         let second_get = get_stream(&awaiting);
         let second_coverage = coverage(true);

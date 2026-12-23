@@ -82,10 +82,6 @@ pub struct EventStream {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<String>,
     pub environments: HashMap<String, EnvStream>,
-    /// Latest accepted update-command time per environment, kept outside
-    /// `environments.<env>` so whole-entry materialization cannot erase it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_command_at: Option<HashMap<String, i64>>,
     /// Latest committed upgrade phase per environment, kept outside
     /// `environments.<env>` so per-env repair writes cannot erase it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

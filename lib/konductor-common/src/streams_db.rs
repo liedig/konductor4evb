@@ -82,17 +82,6 @@ pub fn stream_to_item(stream: &EventStream) -> HashMap<String, AttributeValue> {
         .map(|(env, es)| (env.clone(), env_stream_to_attr(es)))
         .collect();
     item.insert("environments".to_string(), AttributeValue::M(envs));
-    if let Some(state_command_at) = &stream.state_command_at {
-        item.insert(
-            "stateCommandAt".to_string(),
-            AttributeValue::M(
-                state_command_at
-                    .iter()
-                    .map(|(environment, value)| (environment.clone(), n(*value)))
-                    .collect(),
-            ),
-        );
-    }
     if let Some(upgrade_events) = &stream.upgrade_events {
         let snapshots: HashMap<String, AttributeValue> = upgrade_events
             .iter()
@@ -157,18 +146,6 @@ pub fn item_to_stream(item: &HashMap<String, AttributeValue>) -> Option<EventStr
                 .collect()
         });
 
-    let state_command_at = item
-        .get("stateCommandAt")
-        .and_then(|value| value.as_m().ok())
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|(environment, value)| {
-                    Some((environment.clone(), value.as_n().ok()?.parse().ok()?))
-                })
-                .collect()
-        });
-
     Some(EventStream {
         producer_domain: get_s(item, PK)?,
         consumer_domain: get_s(item, "consumerDomain")?,
@@ -178,7 +155,6 @@ pub fn item_to_stream(item: &HashMap<String, AttributeValue>) -> Option<EventStr
         status: get_s(item, "status")?.parse().ok()?,
         error_detail: get_s(item, "errorDetail"),
         environments,
-        state_command_at,
         upgrade_events,
         request_id: get_s(item, "requestId"),
         created_at: get_dt(item, "createdAt")?,
@@ -576,7 +552,6 @@ mod tests {
             status: StreamStatus::Pending,
             error_detail: None,
             environments,
-            state_command_at: None,
             upgrade_events: None,
             request_id: Some("req-123".to_string()),
             created_at: "2026-07-15T00:00:00Z".parse().unwrap(),
@@ -626,23 +601,6 @@ mod tests {
 
             assert_eq!(stream_to_item(&restored), expected);
         }
-    }
-
-    #[test]
-    fn state_command_fence_round_trips_at_the_item_top_level() {
-        let mut stream = sample_stream();
-        stream.state_command_at = Some(HashMap::from([("dev".to_string(), 1_700_000_001_000)]));
-        let item = stream_to_item(&stream);
-        assert!(item["stateCommandAt"].as_m().unwrap().contains_key("dev"));
-        assert!(item["environments"].as_m().unwrap()["dev"]
-            .as_m()
-            .unwrap()
-            .get("stateCommandAt")
-            .is_none());
-        assert_eq!(
-            item_to_stream(&item).unwrap().state_command_at,
-            stream.state_command_at
-        );
     }
 
     #[test]

@@ -208,7 +208,6 @@ fn build_pending_stream(
         status: StreamStatus::Pending,
         error_detail: None,
         environments: env_map,
-        state_command_at: None,
         upgrade_events: None,
         request_id: Some(request_id.to_string()),
         created_at: now,

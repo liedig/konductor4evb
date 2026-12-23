@@ -149,7 +149,6 @@ fn stream_with(snapshot: Option<&UpgradeEventSnapshot>, pinned: Option<i64>) -> 
                 error_detail: None,
             },
         )]),
-        state_command_at: None,
         upgrade_events: snapshot.map(|s| HashMap::from([("prod".to_string(), s.clone())])),
         request_id: None,
         created_at: at(),
