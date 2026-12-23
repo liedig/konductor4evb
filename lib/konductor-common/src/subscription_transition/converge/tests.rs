@@ -185,7 +185,7 @@ fn accepted() -> CommandTime {
     CommandTime::Accepted(StateCommandTime::from_epoch_ms(100))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn awaiting_environment_records_flag_and_whole_map_fence_without_rule_call() {
     let stream = stream(StreamStatus::AwaitingPromotion, false);
     let mut fixture = DynamoFixture::new(&stream);
@@ -194,6 +194,9 @@ async fn awaiting_environment_records_flag_and_whole_map_fence_without_rule_call
     let _update = fixture.commit();
     let ddb = fixture.client();
     let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+    let buffer = LogBuffer::default();
+    let _log_lock = LOG_LOCK.lock().await;
+    let _guard = tracing::subscriber::set_default(log_subscriber(&buffer));
 
     let outcome = reconcile_update(
         &context(&ddb, &eventbridge, &stream),
@@ -214,6 +217,7 @@ async fn awaiting_environment_records_flag_and_whole_map_fence_without_rule_call
     let condition = _update["ConditionExpression"].as_str().unwrap();
     assert!(condition.contains("updatedAt = :version"));
     assert!(condition.contains("attribute_not_exists(stateCommandAt)"));
+    assert!(logged_outcomes(&buffer).contains(&"recorded".to_string()));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -442,6 +446,7 @@ async fn failed_fail_closed_disable_returns_fail_closed_incomplete() {
         .unwrap();
     assert_eq!(line["fields"]["commandAt"], 100);
     assert_eq!(line["fields"]["commandAtSource"], "request");
+    assert!(logged_outcomes(&buffer).contains(&"fail_closed_disable_failed".to_string()));
 }
 
 #[tokio::test]
@@ -655,6 +660,35 @@ async fn slow_reread_after_own_enable_disables_with_twenty_one_seconds_left() {
 }
 
 #[tokio::test]
+async fn missing_environment_is_a_read_error_not_a_deadline() {
+    let stream = stream(StreamStatus::Active, false);
+    let mut fixture = DynamoFixture::new(&stream);
+    let mut item = stream_to_item(&stream);
+    item.insert(
+        "environments".to_string(),
+        aws_sdk_dynamodb::types::AttributeValue::M(HashMap::new()),
+    );
+    let _get = fixture.get_item(item);
+    let _covered = fixture.coverage(true);
+    let ddb = fixture.client();
+    let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+
+    let result = reconcile_update(
+        &context(&ddb, &eventbridge, &stream),
+        &NoRematerializer,
+        false,
+        accepted(),
+        &|| Duration::from_secs(60),
+    )
+    .await;
+
+    assert!(matches!(
+        result,
+        Err(RetryableFailure(ControlPlaneError::StreamReadFailed { .. }))
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn missing_rule_on_disable_is_converged() {
     let stream = stream(StreamStatus::Active, false);
     let mut fixture = DynamoFixture::new(&stream);
@@ -668,6 +702,9 @@ async fn missing_rule_on_disable_is_converged() {
     });
     let ddb = fixture.client();
     let eventbridge = mock_client!(aws_sdk_eventbridge, &[&disable_rule]);
+    let buffer = LogBuffer::default();
+    let _log_lock = LOG_LOCK.lock().await;
+    let _guard = tracing::subscriber::set_default(log_subscriber(&buffer));
 
     let outcome = reconcile_update(
         &context(&ddb, &eventbridge, &stream),
@@ -680,6 +717,7 @@ async fn missing_rule_on_disable_is_converged() {
     .unwrap();
 
     assert_eq!(outcome, TransitionOutcome::Converged { enabled: false });
+    assert!(logged_outcomes(&buffer).contains(&"rule_missing".to_string()));
 }
 
 #[tokio::test(flavor = "current_thread")]
