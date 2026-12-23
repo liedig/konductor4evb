@@ -1,3 +1,32 @@
+use std::fmt;
+
+pub enum UpdateFailureReason<'a> {
+    Superseded,
+    NotEntitled {
+        consumer: &'a str,
+        detail_type: &'a str,
+    },
+    RetriesExhausted,
+    InvalidCommandTime,
+}
+
+impl fmt::Display for UpdateFailureReason<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Superseded => formatter.write_str("superseded by a newer state change"),
+            Self::NotEntitled {
+                consumer,
+                detail_type,
+            } => write!(
+                formatter,
+                "no covering entitlement for consumer '{consumer}' on '{detail_type}'"
+            ),
+            Self::RetriesExhausted => formatter.write_str("retries exhausted"),
+            Self::InvalidCommandTime => formatter.write_str("invalid command time"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::UpdateFailureReason;
