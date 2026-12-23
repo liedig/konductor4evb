@@ -1,4 +1,5 @@
 pub mod command_time;
+pub mod converge;
 pub mod rematerialize;
 pub mod sdk;
 
