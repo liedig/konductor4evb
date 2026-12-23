@@ -8,6 +8,7 @@ use konductor_common::dynamodb::{get_s, s};
 use konductor_common::envelope::rule_name;
 use konductor_common::streams::{EventStream, StreamStatus};
 use konductor_common::streams_db::query_streams_by_schema;
+use konductor_common::subscription_transition::MaterializeStatus;
 
 pub struct Clients {
     pub ddb: aws_sdk_dynamodb::Client,
@@ -148,12 +149,12 @@ async fn extend(clients: &Clients, settings: &Settings, detail: &PromotionDetail
 
         let outcome =
             invoke_materialize(clients, settings, stream, detail, &account, &name, enabled).await?;
-        match outcome.status.as_str() {
-            "SUCCEEDED" => {
+        match outcome.status.parse::<MaterializeStatus>() {
+            Ok(MaterializeStatus::Succeeded) => {
                 emit_extended(clients, settings, stream, detail, &outcome).await;
                 extended += 1;
             }
-            "AWAITING" => {
+            Ok(MaterializeStatus::Awaiting) => {
                 // The promotion event raced the registry read; the entry stays
                 // awaiting and the next publish to this environment re-extends.
                 tracing::warn!(
@@ -605,6 +606,30 @@ mod tests {
         assert_eq!(summary["failed"], 1);
     }
 
+    #[tokio::test]
+    async fn unknown_materialize_status_counts_as_failed() {
+        set_env();
+        let active = stream(
+            StreamStatus::Active,
+            vec![("staging", StreamStatus::AwaitingPromotion, true)],
+        );
+        let query = streams_query_rule(vec![active]);
+        let domain = domain_rule();
+        let outcome = json!({
+            "status": "UNKNOWN",
+            "environment": "staging",
+            "enabled": true,
+            "ruleName": "checkout-OrderNotification"
+        });
+        let invoke = invoke_rule("staging", true, outcome);
+        let clients = clients(&[&query, &domain], &[&invoke], &[], &[]);
+
+        let summary = handle(&clients, promotion_event("staging")).await.unwrap();
+
+        assert_eq!(summary["extended"], 0);
+        assert_eq!(summary["failed"], 1);
+        assert_eq!(summary["skipped"], 0);
+    }
     #[tokio::test]
     async fn invocation_failure_fails_the_event_for_retry() {
         set_env();
