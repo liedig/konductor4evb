@@ -711,6 +711,73 @@ async fn revocation_coverage_failure_disables_without_committing() {
 }
 
 #[tokio::test]
+async fn revocation_coverage_failure_skips_disable_below_four_seconds() {
+    let stream = stream(StreamStatus::Active, true);
+    let mut fixture = DynamoFixture::new(&stream);
+    let _get = fixture.get_stream(&stream);
+    let _read_error = fixture.coverage_error();
+    let ddb = fixture.client();
+    let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+
+    let result = reconcile_revocation(&context(&ddb, &eventbridge, &stream), &|| {
+        Duration::from_secs(3)
+    })
+    .await;
+
+    assert!(matches!(
+        result,
+        Err(RetryableFailure(
+            ControlPlaneError::EntitlementReadFailed { .. }
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn revocation_never_enables_an_environment_on_a_failed_stream() {
+    let mut stream = stream(StreamStatus::Active, true);
+    stream.status = StreamStatus::Failed;
+    let mut fixture = DynamoFixture::new(&stream);
+    let _first_get = fixture.get_stream(&stream);
+    let _first_coverage = fixture.coverage(true);
+    let disable_rule = disable();
+    let _second_get = fixture.get_stream(&stream);
+    let _second_coverage = fixture.coverage(true);
+    let ddb = fixture.client();
+    let eventbridge = mock_client!(aws_sdk_eventbridge, &[&disable_rule]);
+
+    let outcome = reconcile_revocation(&context(&ddb, &eventbridge, &stream), &|| {
+        Duration::from_secs(60)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(outcome, TransitionOutcome::Converged { enabled: false });
+    assert_eq!(disable_rule.num_calls(), 1);
+}
+
+#[tokio::test]
+async fn sweep_deadline_exceeded_aborts_the_run() {
+    let stream = stream(StreamStatus::Active, false);
+    let mut fixture = DynamoFixture::new(&stream);
+    let _get = fixture.get_stream(&stream);
+    let _covered = fixture.coverage(true);
+    let ddb = fixture.client();
+    let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+
+    let result = reconcile_sweep(&context(&ddb, &eventbridge, &stream), &|| {
+        Duration::from_secs(15)
+    })
+    .await;
+
+    assert!(matches!(
+        result,
+        Err(SweepFailure::AbortRun(
+            ControlPlaneError::DeadlineExceeded { .. }
+        ))
+    ));
+}
+
+#[tokio::test]
 async fn sweep_with_no_drift_describes_without_calling_a_rule_mutator() {
     let stream = stream(StreamStatus::Active, true);
     let mut fixture = DynamoFixture::new(&stream);

@@ -114,14 +114,7 @@ mod tests {
 
     #[test]
     fn transition_retry_delay_uses_full_jitter_from_20ms_with_a_500ms_cap() {
-        let delay = |jitter: &dyn JitterSource, attempt| {
-            retry_delay_with(
-                jitter,
-                attempt,
-                Duration::from_millis(20),
-                Duration::from_millis(500),
-            )
-        };
+        let delay = |jitter: &dyn JitterSource, attempt| transition_retry_delay(jitter, attempt);
         assert_eq!(delay(&ZeroJitter, 1), Duration::ZERO);
         assert_eq!(delay(&MaxJitter, 1), Duration::from_millis(20));
         assert_eq!(delay(&MaxJitter, 2), Duration::from_millis(40));
