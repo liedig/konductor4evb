@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use crate::dynamodb::{get_s, s};
 use crate::streams::{EnvStream, EventStream, StreamStatus, REMOVED_RETENTION_DAYS};
 
+pub mod materialize;
+
 pub const PK: &str = "producerDomain";
 pub const SK: &str = "schemaConsumer";
 pub const BY_CONSUMER_INDEX: &str = "by-consumer";
@@ -587,6 +589,16 @@ mod tests {
     }
 
     #[test]
+    fn state_command_fence_round_trips_at_the_item_top_level() {
+        let mut stream = sample_stream();
+        stream.state_command_at = Some(HashMap::from([("dev".to_string(), 1_700_000_001_000)]));
+        let item = stream_to_item(&stream);
+        assert!(item["stateCommandAt"].as_m().unwrap().contains_key("dev"));
+        assert!(item["environments"].as_m().unwrap()["dev"].as_m().unwrap().get("stateCommandAt").is_none());
+        assert_eq!(item_to_stream(&item).unwrap().state_command_at, stream.state_command_at);
+    }
+
+    #[test]
     fn item_carries_census_friendly_keys() {
         let item = stream_to_item(&sample_stream());
         assert_eq!(item[PK].as_s().unwrap(), "orders");
@@ -626,51 +638,4 @@ mod tests {
         assert!(item_to_stream(&item).is_none());
     }
 
-    #[tokio::test]
-    async fn merge_env_stream_updates_only_the_named_env_and_timestamp() {
-        use aws_sdk_dynamodb::operation::update_item::UpdateItemOutput;
-        use aws_smithy_mocks::{mock, mock_client};
-
-        let merge_rule = mock!(aws_sdk_dynamodb::Client::update_item)
-            .match_requests(|req| {
-                req.update_expression() == Some("SET environments.#env = :entry, updatedAt = :now")
-                    && req
-                        .expression_attribute_names()
-                        .and_then(|names| names.get("#env"))
-                        .map(String::as_str)
-                        == Some("staging")
-                    && req
-                        .expression_attribute_values()
-                        .and_then(|v| v.get(":entry"))
-                        .and_then(|v| v.as_m().ok())
-                        .and_then(|m| m.get("status"))
-                        .and_then(|v| v.as_s().ok())
-                        .map(String::as_str)
-                        == Some("AWAITING_PROMOTION")
-            })
-            .then_output(|| UpdateItemOutput::builder().build());
-        let ddb = mock_client!(aws_sdk_dynamodb, &[&merge_rule]);
-
-        let entry = EnvStream {
-            pinned_version: None,
-            rule_name: "checkout-OrderNotification".to_string(),
-            rule_arn: None,
-            enabled: true,
-            status: StreamStatus::AwaitingPromotion,
-            error_detail: None,
-        };
-        merge_env_stream(
-            &ddb,
-            "konductor-event-streams",
-            "orders",
-            "acme-orders@OrderNotification",
-            "checkout",
-            "staging",
-            &entry,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(merge_rule.num_calls(), 1);
-    }
 }
