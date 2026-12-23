@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use lambda_runtime::{Error, LambdaEvent};
 use serde_json::{json, Value};
 use std::env;
+use std::time::Duration;
 
 use crate::subscribe;
 use crate::unsubscribe;
@@ -32,6 +33,12 @@ impl Clients {
 }
 
 pub async fn handle(clients: &Clients, event: LambdaEvent<Value>) -> Result<Value, Error> {
+    let deadline_ms = event.context.deadline;
+    let remaining = || {
+        Duration::from_millis(
+            deadline_ms.saturating_sub(chrono::Utc::now().timestamp_millis().max(0) as u64),
+        )
+    };
     let records = event
         .payload
         .get("Records")
@@ -46,7 +53,7 @@ pub async fn handle(clients: &Clients, event: LambdaEvent<Value>) -> Result<Valu
             continue;
         };
 
-        if let Err(e) = process_record(clients, record, message_id).await {
+        if let Err(e) = process_record(clients, record, message_id, &remaining).await {
             tracing::error!(error = %e, message_id, "record processing failed; reporting for retry");
             batch_item_failures.push(json!({ "itemIdentifier": message_id }));
         }
@@ -55,7 +62,12 @@ pub async fn handle(clients: &Clients, event: LambdaEvent<Value>) -> Result<Valu
     Ok(json!({ "batchItemFailures": batch_item_failures }))
 }
 
-async fn process_record(clients: &Clients, record: &Value, message_id: &str) -> Result<()> {
+async fn process_record(
+    clients: &Clients,
+    record: &Value,
+    message_id: &str,
+    remaining: konductor_common::subscription_transition::RemainingTime<'_>,
+) -> Result<()> {
     let http_method = record
         .get("messageAttributes")
         .and_then(|a| a.get("HttpMethod"))
@@ -96,7 +108,16 @@ async fn process_record(clients: &Clients, record: &Value, message_id: &str) -> 
         ("POST", "/subscriptions/state") => {
             let message: update_state::UpdateStateMessage =
                 serde_json::from_str(body_str).context("invalid UpdateStateMessage")?;
-            update_state::handle(clients, &authorizer, &message, &principal).await
+            update_state::handle(
+                clients,
+                &authorizer,
+                record,
+                &message,
+                &principal,
+                message_id,
+                remaining,
+            )
+            .await
         }
         ("DELETE", "/subscriptions/{subscriptionId}") => {
             let message: unsubscribe::UnsubscribeMessage =
@@ -622,7 +643,6 @@ mod tests {
         assert_eq!(start.num_calls(), 1);
     }
 
-
     #[tokio::test]
     async fn invalid_update_command_time_emits_failed_without_a_write() {
         set_env();
@@ -652,7 +672,10 @@ mod tests {
         assert_eq!(enable.num_calls(), 0);
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["subscriptionId"], "checkout.orders.OrderNotification");
+        assert_eq!(
+            events[0]["subscriptionId"],
+            "checkout.orders.OrderNotification"
+        );
         assert_eq!(events[0]["reason"], "invalid command time");
         assert!(events[0]["failedAt"].is_string());
     }

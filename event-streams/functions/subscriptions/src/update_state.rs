@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -6,16 +6,23 @@ use std::env;
 
 use crate::handler::Clients;
 use crate::outcome;
-use crate::validate::{self, DomainLookup, DomainRecord};
-use konductor_common::entitlement_store::EntitlementStore;
-use konductor_common::grant_engine::{actions, covers};
-use konductor_common::principal::{ResourceAuthorizer, TrustedPrincipal};
+use crate::validate::{self, DomainLookup};
+use konductor_common::error::ControlPlaneError;
+use konductor_common::grant_engine::{actions, DynamoGrantEngine};
+use konductor_common::principal::TrustedPrincipal;
 use konductor_common::streams::{EventStream, StreamStatus, SubscriptionId};
 use konductor_common::streams_db;
 use konductor_common::subscription_resource::SubscriptionResource;
+use konductor_common::subscription_transition::{
+    command_time, reconcile_update, RemainingTime, TransitionContext, TransitionOutcome,
+};
 
 pub mod command;
+mod rematerialize;
 mod report;
+
+use rematerialize::LambdaRematerializer;
+use report::{environment_outcome, UpdateFailureReason};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,25 +44,29 @@ pub struct EnvDesiredState {
 }
 
 enum StreamLookup {
-    Ready(Box<EventStream>, DomainRecord),
+    Ready(Box<EventStream>, validate::DomainRecord),
     Failed(String),
 }
 
 pub async fn handle(
     clients: &Clients,
-    authorizer: &impl ResourceAuthorizer,
+    authorizer: &DynamoGrantEngine,
+    record: &Value,
     message: &UpdateStateMessage,
     principal: &TrustedPrincipal,
+    message_id: &str,
+    remaining: RemainingTime<'_>,
 ) -> Result<()> {
     let cp_bus = env::var("KONDUKTOR_EVENT_BUS").context("KONDUKTOR_EVENT_BUS not set")?;
     let streams_table = env::var("EVENT_STREAMS_TABLE").context("EVENT_STREAMS_TABLE not set")?;
     let entitlements_table =
         env::var("ENTITLEMENTS_TABLE").context("ENTITLEMENTS_TABLE not set")?;
     let organization = env::var("ORGANIZATION").context("ORGANIZATION not set")?;
+    let function_arn =
+        env::var("MATERIALIZE_FUNCTION_ARN").context("MATERIALIZE_FUNCTION_ARN not set")?;
 
     let body = &message.body;
     let subscription_id = body.subscription_id.clone();
-
     let emit_failed = |reason: String| {
         outcome::emit(
             &clients.eb,
@@ -67,6 +78,19 @@ pub async fn handle(
                 "failedAt": chrono::Utc::now().to_rfc3339(),
             }),
         )
+    };
+
+    let command_time = match command_time(record) {
+        Ok(command_time) => command_time,
+        Err(ControlPlaneError::InvalidCommandTime { reason }) => {
+            tracing::warn!(
+                message_id,
+                reason,
+                "rejecting invalid subscription command time"
+            );
+            return emit_failed(UpdateFailureReason::InvalidCommandTime.to_string()).await;
+        }
+        Err(error) => return Err(error.into()),
     };
 
     let id = match SubscriptionId::parse(&body.subscription_id) {
@@ -81,10 +105,8 @@ pub async fn handle(
         .await;
     }
 
-    // Authorization precedes every existence check so a denied caller learns
-    // nothing about the subscription.
-    if let Err(reason) = authorize_transitions(authorizer, principal, body, &id).await {
-        return emit_failed(reason).await;
+    if !authorize_transitions(authorizer, principal, body, &id).await? {
+        return emit_failed("unauthorized".to_string()).await;
     }
 
     let (stream, domain) =
@@ -93,25 +115,74 @@ pub async fn handle(
             StreamLookup::Failed(reason) => return emit_failed(reason).await,
         };
 
-    if let Err(reason) =
-        recheck_coverage_before_enable(clients, &entitlements_table, body, &id).await
-    {
-        return emit_failed(reason).await;
+    let rematerializer = LambdaRematerializer::new(
+        &clients.lambda,
+        function_arn,
+        domain.owner_account_id.clone(),
+    );
+    let mut env_outcomes = serde_json::Map::new();
+    let mut not_entitled = false;
+    for (env_name, desired) in &body.environments {
+        let mechanism = principal.authentication_mechanism();
+        let context = TransitionContext {
+            ddb: &clients.ddb,
+            eventbridge: &clients.eb,
+            streams_table: &streams_table,
+            entitlements_table: &entitlements_table,
+            organization: &organization,
+            stream: &stream,
+            environment: env_name,
+            trigger_id: message_id,
+            revocation_id: None,
+            entitlement_id: None,
+            principal_id: Some(principal.principal_id()),
+            authentication_mechanism: Some(match mechanism {
+                konductor_common::principal::AuthenticationMechanism::Oauth => "oauth",
+                konductor_common::principal::AuthenticationMechanism::Iam => "iam",
+            }),
+        };
+        let outcome = match reconcile_update(
+            &context,
+            &rematerializer,
+            desired.enabled,
+            command_time,
+            remaining,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let max_receive_count = command::configured_max_receive_count()?;
+                if command::is_final_receive(record, max_receive_count) {
+                    emit_failed(UpdateFailureReason::RetriesExhausted.to_string()).await?;
+                }
+                return Err(error.0.into());
+            }
+        };
+        if let TransitionOutcome::Superseded { enabled } = outcome {
+            tracing::info!(
+                message_id,
+                environment = env_name,
+                enabled,
+                "omitting superseded environment from update outcome"
+            );
+        }
+        not_entitled |= matches!(outcome, TransitionOutcome::NotEntitled { .. });
+        if let Some(value) = environment_outcome(outcome) {
+            env_outcomes.insert(env_name.clone(), value);
+        }
     }
 
-    let mut env_outcomes = serde_json::Map::new();
-    for (env_name, desired) in &body.environments {
-        let result = reconcile_env(
-            clients,
-            &organization,
-            &streams_table,
-            &stream,
-            &domain,
-            env_name,
-            desired.enabled,
-        )
-        .await?;
-        env_outcomes.insert(env_name.clone(), result);
+    if env_outcomes.is_empty() {
+        let reason = if not_entitled {
+            UpdateFailureReason::NotEntitled {
+                consumer: &id.consumer_domain,
+                detail_type: &id.detail_type,
+            }
+        } else {
+            UpdateFailureReason::Superseded
+        };
+        return emit_failed(reason.to_string()).await;
     }
 
     outcome::emit(
@@ -126,172 +197,37 @@ pub async fn handle(
     .await
 }
 
-/// Desired-state reconciliation per environment. Materialized entries flip
-/// native rule state; entries awaiting promotion (or still pending) only
-/// record the desired flag — there is no rule to flip, and promotion
-/// materialization honors the flag. Enabling a FAILED entry re-invokes
-/// materialization, which re-resolves the version, re-checks coverage, and
-/// merges the fresh entry itself; disabling a FAILED entry only records the
-/// flag (a partially created rule with no target delivers nothing).
-async fn reconcile_env(
-    clients: &Clients,
-    organization: &str,
-    streams_table: &str,
-    stream: &EventStream,
-    domain: &DomainRecord,
-    env_name: &str,
-    enabled: bool,
-) -> Result<Value> {
-    let entry = stream
-        .environments
-        .get(env_name)
-        .ok_or_else(|| anyhow!("unknown environment '{env_name}'"))?;
-
-    if entry.status == StreamStatus::Failed && enabled {
-        let outcome = rematerialize(clients, stream, domain, env_name, &entry.rule_name).await?;
-        let status = outcome
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("FAILED");
-        return Ok(json!({ "enabled": true, "materialization": status }));
-    }
-
-    if entry.status == StreamStatus::Active {
-        apply_rule_state(clients, organization, env_name, stream, enabled).await?;
-    }
-    streams_db::set_stream_env_enabled(&clients.ddb, streams_table, stream, env_name, enabled)
-        .await?;
-    Ok(json!({ "enabled": enabled }))
-}
-
-/// The repair path for a transient per-env failure: re-run the same
-/// per-env materialization unit the activation workflow runs. The function
-/// merges the resulting entry (including `enabled: true`) itself.
-async fn rematerialize(
-    clients: &Clients,
-    stream: &EventStream,
-    domain: &DomainRecord,
-    env_name: &str,
-    rule_name: &str,
-) -> Result<Value> {
-    let function_arn =
-        env::var("MATERIALIZE_FUNCTION_ARN").context("MATERIALIZE_FUNCTION_ARN not set")?;
-    let payload = json!({
-        "producerDomain": stream.producer_domain,
-        "consumerDomain": stream.consumer_domain,
-        "consumerAccountId": domain.owner_account_id,
-        "source": stream.source,
-        "detailType": stream.detail_type,
-        "schemaName": stream.schema_name,
-        "ruleName": rule_name,
-        "environment": env_name,
-        "enabled": true,
-    });
-    let response = clients
-        .lambda
-        .invoke()
-        .function_name(&function_arn)
-        .payload(aws_sdk_lambda::primitives::Blob::new(serde_json::to_vec(
-            &payload,
-        )?))
-        .send()
-        .await
-        .context("failed to invoke materialize-subscription-env")?;
-    if let Some(error) = response.function_error() {
-        return Err(anyhow!("materialize-subscription-env errored: {error}"));
-    }
-    let bytes = response.payload().map(|b| b.as_ref()).unwrap_or(b"{}");
-    serde_json::from_slice(bytes).context("materialize-subscription-env returned no outcome")
-}
-
-async fn allowed(
-    authorizer: &impl ResourceAuthorizer,
-    principal: &TrustedPrincipal,
-    action: &str,
-    resource: &str,
-) -> bool {
-    let decision = authorizer.authorize(principal, action, resource).await;
-    if !decision.is_allowed() {
-        tracing::warn!(
-            action,
-            resource,
-            "subscription state-change authorization denied"
-        );
-    }
-    decision.is_allowed()
-}
-
-/// Enabling any environment requires `subscription:enable` (binding plus
-/// covering entitlement, engine-side); disabling requires
-/// `subscription:disable` (binding only).
 async fn authorize_transitions(
-    authorizer: &impl ResourceAuthorizer,
+    authorizer: &DynamoGrantEngine,
     principal: &TrustedPrincipal,
     body: &UpdateStateBody,
     id: &SubscriptionId,
-) -> std::result::Result<(), String> {
+) -> Result<bool> {
     let resource =
-        SubscriptionResource::new(&id.consumer_domain, &id.producer_domain, &id.detail_type)
-            .map_err(|e| e.to_string())?
+        SubscriptionResource::new(&id.consumer_domain, &id.producer_domain, &id.detail_type)?
             .to_string();
+    let enabling = body.environments.values().any(|desired| desired.enabled);
+    let disabling = body.environments.values().any(|desired| !desired.enabled);
 
-    let enabling = body.environments.values().any(|d| d.enabled);
-    let disabling = body.environments.values().any(|d| !d.enabled);
-
-    if enabling
-        && !allowed(
-            authorizer,
-            principal,
-            actions::SUBSCRIPTION_ENABLE,
-            &resource,
-        )
-        .await
-    {
-        return Err("unauthorized".to_string());
-    }
-    if disabling
-        && !allowed(
-            authorizer,
-            principal,
-            actions::SUBSCRIPTION_DISABLE,
-            &resource,
-        )
-        .await
-    {
-        return Err("unauthorized".to_string());
-    }
-    Ok(())
-}
-
-/// Final coverage re-check immediately before any rule flips to ENABLED:
-/// narrows the revoke-between-authorize-and-enable race. Fail-closed on store
-/// errors. Self-subscriptions need no entitlement and skip the check.
-async fn recheck_coverage_before_enable(
-    clients: &Clients,
-    entitlements_table: &str,
-    body: &UpdateStateBody,
-    id: &SubscriptionId,
-) -> std::result::Result<(), String> {
-    let enabling = body.environments.values().any(|d| d.enabled);
-    if !enabling || id.consumer_domain == id.producer_domain {
-        return Ok(());
-    }
-    let store = EntitlementStore::new(clients.ddb.clone(), entitlements_table);
-    let covered = match store.entitlements_for_consumer(&id.consumer_domain).await {
-        Ok(current) => covers(&current, &id.producer_domain, &id.detail_type),
-        Err(e) => {
-            tracing::warn!(error = %e, "entitlement re-check failed closed");
-            false
+    for (required, action) in [
+        (enabling, actions::SUBSCRIPTION_ENABLE),
+        (disabling, actions::SUBSCRIPTION_DISABLE),
+    ] {
+        if required {
+            let decision = authorizer
+                .authorize_checked(principal, action, &resource)
+                .await?;
+            if !decision.is_allowed() {
+                tracing::warn!(
+                    action,
+                    resource,
+                    "subscription state-change authorization denied"
+                );
+                return Ok(false);
+            }
         }
-    };
-    if covered {
-        Ok(())
-    } else {
-        Err(format!(
-            "no covering entitlement for consumer '{}' on '{}'",
-            id.consumer_domain, id.detail_type
-        ))
     }
+    Ok(true)
 }
 
 async fn load_validated_stream(
@@ -350,48 +286,6 @@ async fn load_validated_stream(
     }
 
     Ok(StreamLookup::Ready(Box::new(stream), domain))
-}
-
-/// Enablement is materialized as native rule state — an atomic flip, no
-/// teardown; the contract (pinned version) is untouched.
-async fn apply_rule_state(
-    clients: &Clients,
-    organization: &str,
-    env_name: &str,
-    stream: &EventStream,
-    enabled: bool,
-) -> Result<()> {
-    let Some(env_stream) = stream.environments.get(env_name) else {
-        return Ok(());
-    };
-    let bus_name = format!(
-        "{organization}-{env_name}-{}-event-bus",
-        stream.producer_domain
-    );
-
-    let result = if enabled {
-        clients
-            .eb
-            .enable_rule()
-            .name(&env_stream.rule_name)
-            .event_bus_name(&bus_name)
-            .send()
-            .await
-            .map(|_| ())
-            .map_err(|e| e.into_service_error().to_string())
-    } else {
-        clients
-            .eb
-            .disable_rule()
-            .name(&env_stream.rule_name)
-            .event_bus_name(&bus_name)
-            .send()
-            .await
-            .map(|_| ())
-            .map_err(|e| e.into_service_error().to_string())
-    };
-
-    result.map_err(|e| konductor_common::error::ControlPlaneError::EventBridge(e).into())
 }
 
 #[cfg(test)]
