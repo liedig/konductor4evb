@@ -1777,25 +1777,21 @@ fn subscription_command_queue_policy_denies_every_sender_except_the_api_role() {
 }
 
 #[test]
-fn subscription_api_role_trusts_only_api_gateway_in_this_account() {
+fn subscription_api_role_trusts_only_api_gateway_without_source_conditions() {
     let doc = core_template();
     let role = resource(&doc, "KonductorApiSqsRole");
     let statements = seq(at(at(props(role), "AssumeRolePolicyDocument"), "Statement"));
     assert_eq!(statements.len(), 1);
     let statement = &statements[0];
     assert_eq!(text(at(statement, "Effect")), "Allow");
+    let principal = mapping(at(statement, "Principal"));
+    assert_eq!(principal.len(), 1);
     assert_eq!(
         text(at(at(statement, "Principal"), "Service")),
         "apigateway.amazonaws.com"
     );
     assert_eq!(text(at(statement, "Action")), "sts:AssumeRole");
-    assert_eq!(
-        text(at(
-            at(at(statement, "Condition"), "StringEquals"),
-            "aws:SourceAccount"
-        )),
-        "AWS::AccountId"
-    );
+    assert!(mapping(statement).get("Condition").is_none());
 }
 
 #[test]
