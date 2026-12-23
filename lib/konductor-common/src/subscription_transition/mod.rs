@@ -121,21 +121,15 @@ pub async fn reconcile_sweep(
     ctx: &TransitionContext<'_>,
     remaining: RemainingTime<'_>,
 ) -> Result<TransitionOutcome, SweepFailure> {
-    converge::reconcile(
-        ctx,
-        Producer::Sweep,
-        None,
-        &NoRematerialization,
-        remaining,
-    )
-    .await
-    .map_err(|error| match error {
-        ControlPlaneError::EntitlementReadFailed { .. }
-        | ControlPlaneError::StreamReadFailed { .. }
-        | ControlPlaneError::DeadlineExceeded { .. }
-        | ControlPlaneError::FailClosedIncomplete { .. } => SweepFailure::AbortRun(error),
-        _ => SweepFailure::CandidateFailed(error),
-    })
+    converge::reconcile(ctx, Producer::Sweep, None, &NoRematerialization, remaining)
+        .await
+        .map_err(|error| match error {
+            ControlPlaneError::EntitlementReadFailed { .. }
+            | ControlPlaneError::StreamReadFailed { .. }
+            | ControlPlaneError::DeadlineExceeded { .. }
+            | ControlPlaneError::FailClosedIncomplete { .. } => SweepFailure::AbortRun(error),
+            _ => SweepFailure::CandidateFailed(error),
+        })
 }
 
 struct NoRematerialization;

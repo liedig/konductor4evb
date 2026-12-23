@@ -10,8 +10,8 @@ use crate::streams::{EventStream, StreamStatus};
 use crate::streams_db::{item_to_stream, PK, SK};
 
 use super::command_time::CommandTime;
-use super::coverage::Coverage;
 use super::converge::{Producer, UpdateIntent};
+use super::coverage::Coverage;
 use super::TransitionContext;
 
 pub(super) struct Snapshot {
@@ -63,11 +63,12 @@ pub(super) async fn read_snapshot(
         match item.get("stateCommandAt") {
             None => None,
             Some(value) => {
-                let entries = value.as_m().map_err(|_| {
-                    ControlPlaneError::MalformedCommandFence {
-                        environment: ctx.environment.to_string(),
-                    }
-                })?;
+                let entries =
+                    value
+                        .as_m()
+                        .map_err(|_| ControlPlaneError::MalformedCommandFence {
+                            environment: ctx.environment.to_string(),
+                        })?;
                 entries
                     .get(ctx.environment)
                     .map(|value| {
@@ -108,7 +109,12 @@ fn superseded(
     }
 }
 
-fn already_desired(command: CommandTime, stored: Option<i64>, current: bool, requested: bool) -> bool {
+fn already_desired(
+    command: CommandTime,
+    stored: Option<i64>,
+    current: bool,
+    requested: bool,
+) -> bool {
     matches!(command, CommandTime::Accepted(time) if stored == Some(time.epoch_ms()) && current == requested)
 }
 

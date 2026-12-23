@@ -236,12 +236,11 @@ mod tests {
 
     #[tokio::test]
     async fn materialization_merge_stops_after_a_second_condition_failure() {
-        let rule = mock!(aws_sdk_dynamodb::Client::update_item)
-            .then_error(|| {
-                UpdateItemError::ConditionalCheckFailedException(
-                    ConditionalCheckFailedException::builder().build(),
-                )
-            });
+        let rule = mock!(aws_sdk_dynamodb::Client::update_item).then_error(|| {
+            UpdateItemError::ConditionalCheckFailedException(
+                ConditionalCheckFailedException::builder().build(),
+            )
+        });
         let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::MatchAny, &[&rule]);
 
         assert!(merge(&ddb).await.is_err());

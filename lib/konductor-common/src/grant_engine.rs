@@ -652,7 +652,9 @@ mod tests {
         .unwrap();
         let binding_item = crate::grant_store::binding_to_item(&binding);
         let binding_rule = mock!(aws_sdk_dynamodb::Client::get_item).then_output(move || {
-            GetItemOutput::builder().set_item(Some(binding_item.clone())).build()
+            GetItemOutput::builder()
+                .set_item(Some(binding_item.clone()))
+                .build()
         });
         let entitlement_rule = mock!(aws_sdk_dynamodb::Client::query).then_error(|| {
             QueryError::ResourceNotFoundException(ResourceNotFoundException::builder().build())

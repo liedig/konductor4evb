@@ -98,8 +98,14 @@ mod tests {
         ] {
             assert_eq!(status.as_str(), wire);
             assert_eq!(wire.parse::<MaterializeStatus>(), Ok(status));
-            assert_eq!(serde_json::to_string(&status).unwrap(), format!("\"{wire}\""));
-            assert_eq!(serde_json::from_str::<MaterializeStatus>(&format!("\"{wire}\"")).unwrap(), status);
+            assert_eq!(
+                serde_json::to_string(&status).unwrap(),
+                format!("\"{wire}\"")
+            );
+            assert_eq!(
+                serde_json::from_str::<MaterializeStatus>(&format!("\"{wire}\"")).unwrap(),
+                status
+            );
         }
         assert!("UNKNOWN".parse::<MaterializeStatus>().is_err());
         assert!(serde_json::from_str::<MaterializeStatus>("\"UNKNOWN\"").is_err());
@@ -112,8 +118,12 @@ mod tests {
             TransitionOutcome::Recorded { enabled: true }
         );
         assert_eq!(
-            TransitionOutcome::Rematerialized { status: RematerializedStatus::Failed },
-            TransitionOutcome::Rematerialized { status: RematerializedStatus::Failed }
+            TransitionOutcome::Rematerialized {
+                status: RematerializedStatus::Failed
+            },
+            TransitionOutcome::Rematerialized {
+                status: RematerializedStatus::Failed
+            }
         );
     }
 }

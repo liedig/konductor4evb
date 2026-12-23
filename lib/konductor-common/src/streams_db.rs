@@ -615,8 +615,15 @@ mod tests {
         stream.state_command_at = Some(HashMap::from([("dev".to_string(), 1_700_000_001_000)]));
         let item = stream_to_item(&stream);
         assert!(item["stateCommandAt"].as_m().unwrap().contains_key("dev"));
-        assert!(item["environments"].as_m().unwrap()["dev"].as_m().unwrap().get("stateCommandAt").is_none());
-        assert_eq!(item_to_stream(&item).unwrap().state_command_at, stream.state_command_at);
+        assert!(item["environments"].as_m().unwrap()["dev"]
+            .as_m()
+            .unwrap()
+            .get("stateCommandAt")
+            .is_none());
+        assert_eq!(
+            item_to_stream(&item).unwrap().state_command_at,
+            stream.state_command_at
+        );
     }
 
     #[test]
@@ -658,5 +665,4 @@ mod tests {
         item.remove("schemaName");
         assert!(item_to_stream(&item).is_none());
     }
-
 }

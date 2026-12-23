@@ -27,13 +27,11 @@ pub(super) async fn read_coverage(
         .map_err(|_| ControlPlaneError::EntitlementReadFailed {
             consumer_domain: stream.consumer_domain.clone(),
         })?;
-    Ok(if covers(
-        &entitlements,
-        &stream.producer_domain,
-        &stream.detail_type,
-    ) {
-        Coverage::Covered
-    } else {
-        Coverage::Uncovered
-    })
+    Ok(
+        if covers(&entitlements, &stream.producer_domain, &stream.detail_type) {
+            Coverage::Covered
+        } else {
+            Coverage::Uncovered
+        },
+    )
 }

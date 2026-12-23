@@ -137,7 +137,10 @@ mod tests {
             record(Some("1700000001000"), None),
             record(Some("1700000001000"), Some("not-a-number")),
             record(Some("1700000006501"), Some("1700000001500")),
-            record(Some(i64::MAX.to_string().as_str()), Some(i64::MAX.to_string().as_str())),
+            record(
+                Some(i64::MAX.to_string().as_str()),
+                Some(i64::MAX.to_string().as_str()),
+            ),
         ] {
             assert!(matches!(
                 command_time(&record),

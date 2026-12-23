@@ -31,7 +31,10 @@ mod tests {
         let timeout = transition_timeout_config();
         assert_eq!(retry.mode(), RetryMode::Standard);
         assert_eq!(timeout.operation_timeout(), Some(Duration::from_secs(3)));
-        assert_eq!(timeout.operation_attempt_timeout(), Some(Duration::from_secs(1)));
+        assert_eq!(
+            timeout.operation_attempt_timeout(),
+            Some(Duration::from_secs(1))
+        );
     }
 
     #[derive(Debug, Clone)]
@@ -41,7 +44,9 @@ mod tests {
 
     impl StalledHttpClient {
         fn new() -> Self {
-            Self { inner: aws_smithy_mocks::create_mock_http_client() }
+            Self {
+                inner: aws_smithy_mocks::create_mock_http_client(),
+            }
         }
     }
 
@@ -95,7 +100,13 @@ mod tests {
             .await;
         assert!(result.is_err());
         let elapsed = started.elapsed();
-        assert!(elapsed >= Duration::from_secs(3), "returned before the operation timeout: {elapsed:?}");
-        assert!(elapsed < Duration::from_secs(4), "waited beyond the operation timeout: {elapsed:?}");
+        assert!(
+            elapsed >= Duration::from_secs(3),
+            "returned before the operation timeout: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "waited beyond the operation timeout: {elapsed:?}"
+        );
     }
 }

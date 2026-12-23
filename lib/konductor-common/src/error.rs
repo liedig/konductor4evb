@@ -106,7 +106,9 @@ pub enum ControlPlaneError {
     #[error("failed to read authorization coverage for consumer domain {consumer_domain}")]
     EntitlementReadFailed { consumer_domain: String },
 
-    #[error("failed to read stream {producer_domain}/{schema_name} for consumer {consumer_domain}")]
+    #[error(
+        "failed to read stream {producer_domain}/{schema_name} for consumer {consumer_domain}"
+    )]
     StreamReadFailed {
         producer_domain: String,
         schema_name: String,
