@@ -7,6 +7,7 @@ use konductor_common::entitlement_store::EntitlementStore;
 use konductor_common::grant_engine::covers;
 use konductor_common::streams::{EnvStream, StreamStatus};
 use konductor_common::streams_db::merge_env_stream;
+use konductor_common::subscription_transition::sdk::transition_timeout_config;
 
 use crate::config::Config;
 use crate::outcome::{Outcome, StepError};
@@ -22,9 +23,17 @@ pub struct Clients {
 impl Clients {
     pub fn new(config: &aws_config::SdkConfig) -> Self {
         Self {
-            ddb: aws_sdk_dynamodb::Client::new(config),
+            ddb: aws_sdk_dynamodb::Client::from_conf(
+                aws_sdk_dynamodb::config::Builder::from(config)
+                    .timeout_config(transition_timeout_config())
+                    .build(),
+            ),
             schemas: aws_sdk_schemas::Client::new(config),
-            eventbridge: aws_sdk_eventbridge::Client::new(config),
+            eventbridge: aws_sdk_eventbridge::Client::from_conf(
+                aws_sdk_eventbridge::config::Builder::from(config)
+                    .timeout_config(transition_timeout_config())
+                    .build(),
+            ),
             cloudwatch: aws_sdk_cloudwatch::Client::new(config),
         }
     }
@@ -55,6 +64,10 @@ pub struct MaterializeInput {
     pub(crate) environment: String,
     pub(crate) enabled: bool,
     #[serde(default)]
+    pub(crate) trigger_id: Option<String>,
+    #[serde(default)]
+    pub(crate) deadline_epoch_ms: Option<i64>,
+    #[serde(default)]
     pub(crate) mode: MaterializeMode,
     /// Explicit pattern versions for `mode: repin` (created modes resolve the
     /// pin from the registry instead).
@@ -74,6 +87,9 @@ pub struct MaterializeInput {
 pub async fn handle(clients: &Clients, event: Value) -> Result<Value, Error> {
     let input: MaterializeInput =
         serde_json::from_value(event).context("invalid materialization input")?;
+    if let Some(trigger_id) = &input.trigger_id {
+        tracing::info!(%trigger_id, "materializing subscription environment");
+    }
     let config = Config::from_env()?;
     let outcome = match input.mode {
         MaterializeMode::Create => materialize(clients, &config, &input).await?,
@@ -129,8 +145,12 @@ async fn materialize(
         }
     }
 
+    if deadline_passed(input) {
+        return Ok(deadline_outcome(input));
+    }
+
     let bus = config.producer_bus(input);
-    let rule_arn = match put_rule(clients, &bus, input, pinned).await {
+    let rule_arn = match put_rule(clients, &bus, input, pinned, input.enabled).await {
         Ok(arn) => arn,
         Err(cause) => {
             let entry = failed_entry(input, "CreateSubscriptionRule", &cause);
@@ -235,6 +255,7 @@ async fn put_rule(
     bus: &str,
     input: &MaterializeInput,
     pinned: i64,
+    enabled: bool,
 ) -> std::result::Result<String, String> {
     use aws_sdk_eventbridge::types::RuleState;
     let pattern = serde_json::json!({
@@ -243,7 +264,7 @@ async fn put_rule(
         "detail": { "metadata": { "schemaVersion": [pinned, pinned + 1] } },
     })
     .to_string();
-    let state = if input.enabled {
+    let state = if enabled {
         RuleState::Enabled
     } else {
         RuleState::Disabled
@@ -386,7 +407,7 @@ async fn finish(
         StreamStatus::AwaitingPromotion => "AWAITING",
         _ => "FAILED",
     };
-    let outcome = Outcome {
+    let mut outcome = Outcome {
         status,
         environment: input.environment.clone(),
         enabled: input.enabled,
@@ -395,7 +416,10 @@ async fn finish(
         rule_arn: entry.rule_arn.clone(),
         error,
     };
-    merge_env_stream(
+    if deadline_passed(input) {
+        return Ok(deadline_outcome(input));
+    }
+    let stored_enabled = match merge_env_stream(
         &clients.ddb,
         &config.streams_table,
         &input.producer_domain,
@@ -404,8 +428,48 @@ async fn finish(
         &input.environment,
         &entry,
     )
-    .await?;
+    .await
+    {
+        Ok(stored_enabled) => stored_enabled,
+        Err(error) => {
+            outcome.status = "FAILED";
+            outcome.error = step_error("MergeStreamEntry", format!("{error:#}"));
+            return Ok(outcome);
+        }
+    };
+    if stored_enabled == Some(false) && input.enabled && entry.status == StreamStatus::Active {
+        let pinned = entry
+            .pinned_version
+            .context("active materialization has no pinned version")?;
+        if let Err(cause) =
+            put_rule(clients, &config.producer_bus(input), input, pinned, false).await
+        {
+            outcome.status = "FAILED";
+            outcome.error = step_error("CorrectSubscriptionRuleState", cause);
+        }
+    }
     Ok(outcome)
+}
+
+fn deadline_passed(input: &MaterializeInput) -> bool {
+    input
+        .deadline_epoch_ms
+        .is_some_and(|deadline| chrono::Utc::now().timestamp_millis() > deadline)
+}
+
+fn deadline_outcome(input: &MaterializeInput) -> Outcome {
+    Outcome {
+        status: "FAILED",
+        environment: input.environment.clone(),
+        enabled: input.enabled,
+        rule_name: input.rule_name.clone(),
+        pinned_version: None,
+        rule_arn: None,
+        error: step_error(
+            "DeadlineExceeded",
+            "deadlineEpochMs passed before the next materialization write".to_string(),
+        ),
+    }
 }
 
 #[cfg(test)]
