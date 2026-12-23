@@ -1,25 +1,25 @@
-//! Hourly reconciliation sweep: scans active subscriptions, re-evaluates
-//! each against the consumer domain's current entitlements, and disables any
-//! uncovered Konductor-managed rules via the worker's disable path.
-//!
-//! Unlike the revocation worker — which fails closed per candidate because a
-//! revocation already happened — the sweep must fail *safe*: an entitlement
-//! store error aborts the run rather than disabling subscriptions en masse
-//! on a transient read failure. Drift is bounded by the next hourly run.
+//! Hourly reconciliation sweep over every cross-domain stream that has not
+//! been removed, using the shared transition reconciler for each rule.
 
-use std::collections::HashMap;
+mod summary;
+
 use std::env;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context};
 use lambda_runtime::{Error, LambdaEvent};
 use serde_json::Value;
 
-use entitlement_revocation_worker::revoke::{disable_stream_environments, RevocationContext};
-use konductor_common::entitlement::Entitlement;
-use konductor_common::entitlement_store::EntitlementStore;
-use konductor_common::grant_engine::covers;
 use konductor_common::streams::{EventStream, StreamStatus};
 use konductor_common::streams_db;
+use konductor_common::subscription_transition::sdk::{
+    transition_retry_config, transition_timeout_config,
+};
+use konductor_common::subscription_transition::{
+    reconcile_sweep, RuleRepair, SweepFailure, TransitionContext,
+};
+
+use summary::{RunFailure, SweepStopReason, SweepSummary};
 
 pub struct Clients {
     pub ddb: aws_sdk_dynamodb::Client,
@@ -28,95 +28,171 @@ pub struct Clients {
 
 impl Clients {
     pub fn new(config: &aws_config::SdkConfig) -> Self {
+        let ddb = aws_sdk_dynamodb::config::Builder::from(config)
+            .retry_config(transition_retry_config())
+            .timeout_config(transition_timeout_config())
+            .build();
+        let eb = aws_sdk_eventbridge::config::Builder::from(config)
+            .retry_config(transition_retry_config())
+            .timeout_config(transition_timeout_config())
+            .build();
         Self {
-            ddb: aws_sdk_dynamodb::Client::new(config),
-            eb: aws_sdk_eventbridge::Client::new(config),
+            ddb: aws_sdk_dynamodb::Client::from_conf(ddb),
+            eb: aws_sdk_eventbridge::Client::from_conf(eb),
         }
     }
 }
 
-pub async fn handle(clients: &Clients, _event: LambdaEvent<Value>) -> Result<Value, Error> {
-    let streams_table = env::var("EVENT_STREAMS_TABLE").context("EVENT_STREAMS_TABLE not set")?;
-    let entitlements_table =
-        env::var("ENTITLEMENTS_TABLE").context("ENTITLEMENTS_TABLE not set")?;
-    let organization = env::var("ORGANIZATION").context("ORGANIZATION not set")?;
-
-    let ctx = RevocationContext {
-        ddb: &clients.ddb,
-        eb: &clients.eb,
-        streams_table: &streams_table,
-        entitlements_table: &entitlements_table,
-        organization: &organization,
+pub async fn handle(clients: &Clients, event: LambdaEvent<Value>) -> Result<Value, Error> {
+    let started = Instant::now();
+    let request_id = event.context.request_id;
+    let deadline = event.context.deadline;
+    let mut summary = SweepSummary::default();
+    let result = run_sweep(clients, &request_id, deadline, &mut summary).await;
+    let reason = match &result {
+        Ok(()) => SweepStopReason::after_scan(summary.failed),
+        Err(failure) => failure.reason,
     };
+    summary.log(reason, started.elapsed());
+    match result {
+        Ok(()) if summary.failed > 0 => {
+            Err(anyhow!("{} coverage sweep candidates failed", summary.failed).into())
+        }
+        Ok(()) => Ok(Value::Null),
+        Err(failure) => Err(failure.into()),
+    }
+}
 
-    let mut scanned = 0usize;
-    let mut disabled = 0usize;
-    let mut coverage_cache: HashMap<String, Vec<Entitlement>> = HashMap::new();
+async fn run_sweep(
+    clients: &Clients,
+    request_id: &str,
+    deadline: u64,
+    summary: &mut SweepSummary,
+) -> Result<(), RunFailure> {
+    let streams_table = env::var("EVENT_STREAMS_TABLE")
+        .context("EVENT_STREAMS_TABLE not set")
+        .map_err(RunFailure::scan_failed)?;
+    let entitlements_table = env::var("ENTITLEMENTS_TABLE")
+        .context("ENTITLEMENTS_TABLE not set")
+        .map_err(RunFailure::scan_failed)?;
+    let organization = env::var("ORGANIZATION")
+        .context("ORGANIZATION not set")
+        .map_err(RunFailure::scan_failed)?;
+    let remaining = || {
+        Duration::from_millis(
+            deadline.saturating_sub(chrono::Utc::now().timestamp_millis().max(0) as u64),
+        )
+    };
     let mut cursor = None;
 
     loop {
-        let (page, next) =
-            streams_db::scan_streams_page(&clients.ddb, &streams_table, 200, cursor).await?;
+        let (page, next) = streams_db::scan_streams_page(&clients.ddb, &streams_table, 200, cursor)
+            .await
+            .map_err(RunFailure::scan_failed)?;
         cursor = next;
         for stream in &page {
-            scanned += 1;
+            summary.scanned += 1;
             if !is_sweep_target(stream) {
                 continue;
             }
-            let covered = currently_covered(&ctx, &mut coverage_cache, stream).await?;
-            if covered {
-                continue;
+            let mut stream_drift = 0;
+            for (environment, env_stream) in &stream.environments {
+                if !matches!(
+                    env_stream.status,
+                    StreamStatus::Active | StreamStatus::Failed
+                ) {
+                    continue;
+                }
+                summary.checked += 1;
+                let ctx = TransitionContext {
+                    ddb: &clients.ddb,
+                    eventbridge: &clients.eb,
+                    streams_table: &streams_table,
+                    entitlements_table: &entitlements_table,
+                    organization: &organization,
+                    stream,
+                    environment,
+                    trigger_id: request_id,
+                    revocation_id: None,
+                    entitlement_id: None,
+                    principal_id: None,
+                    authentication_mechanism: None,
+                };
+                match reconcile_sweep(&ctx, &remaining).await {
+                    Ok(report) => {
+                        if report.intent_disabled {
+                            summary.intent_disabled += 1;
+                            stream_drift += 1;
+                        }
+                        if report.rule_missing {
+                            summary.rule_missing += 1;
+                        }
+                        if let Some(repair) = report.repair {
+                            summary.rule_repairs += 1;
+                            log_repair(stream, environment, repair);
+                        }
+                    }
+                    Err(SweepFailure::CandidateFailed(error)) => {
+                        summary.failed += 1;
+                        tracing::error!(
+                            error = %error,
+                            consumer = stream.consumer_domain,
+                            producer = stream.producer_domain,
+                            schema = stream.schema_name,
+                            environment,
+                            "coverage sweep candidate failed"
+                        );
+                    }
+                    Err(SweepFailure::AbortRun(error)) => {
+                        log_drift(stream, stream_drift);
+                        return Err(RunFailure::abort(error));
+                    }
+                }
             }
-            let count = disable_stream_environments(&ctx, stream).await?;
-            disabled += count;
-            tracing::warn!(
-                consumer = stream.consumer_domain,
-                producer = stream.producer_domain,
-                schema = stream.schema_name,
-                disabled = count,
-                "sweep disabled uncovered subscription environments"
-            );
+            log_drift(stream, stream_drift);
         }
         if cursor.is_none() {
             break;
         }
     }
-
-    tracing::info!(scanned, disabled, "coverage sweep complete");
-    Ok(Value::Null)
+    Ok(())
 }
 
 fn is_sweep_target(stream: &EventStream) -> bool {
-    stream.status == StreamStatus::Active && stream.consumer_domain != stream.producer_domain
+    stream.status != StreamStatus::Removed && stream.consumer_domain != stream.producer_domain
 }
 
-/// Coverage for one stream, caching each consumer domain's entitlements for
-/// the run. Store errors abort the sweep (fail-safe), unlike the worker's
-/// per-candidate fail-closed posture.
-async fn currently_covered(
-    ctx: &RevocationContext<'_>,
-    cache: &mut HashMap<String, Vec<Entitlement>>,
-    stream: &EventStream,
-) -> Result<bool> {
-    if !cache.contains_key(&stream.consumer_domain) {
-        let store = EntitlementStore::new(ctx.ddb.clone(), ctx.entitlements_table);
-        let current = store
-            .entitlements_for_consumer(&stream.consumer_domain)
-            .await
-            .map_err(|e| anyhow::anyhow!("entitlement read failed; aborting sweep: {e}"))?;
-        cache.insert(stream.consumer_domain.clone(), current);
+fn log_repair(stream: &EventStream, environment: &str, repair: RuleRepair) {
+    tracing::warn!(
+        consumer = stream.consumer_domain,
+        producer = stream.producer_domain,
+        schema = stream.schema_name,
+        environment,
+        actual_enabled = repair.actual_enabled,
+        effective_enabled = repair.effective_enabled,
+        stored_enabled = repair.stored_enabled,
+        coverage = ?repair.coverage,
+        "coverage sweep repaired rule"
+    );
+}
+
+fn log_drift(stream: &EventStream, drift: u64) {
+    if drift == 0 {
+        return;
     }
-    let current = &cache[&stream.consumer_domain];
-    Ok(covers(
-        current,
-        &stream.producer_domain,
-        &stream.detail_type,
-    ))
+    tracing::warn!(
+        consumer = stream.consumer_domain,
+        producer = stream.producer_domain,
+        schema = stream.schema_name,
+        disabled = drift,
+        "sweep disabled uncovered subscription environments"
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     use aws_sdk_dynamodb::error::ErrorMetadata;
