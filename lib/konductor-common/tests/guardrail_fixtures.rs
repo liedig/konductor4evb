@@ -101,6 +101,7 @@ struct FixtureRow {
     rationale: &'static str,
 }
 
+#[allow(clippy::too_many_lines)]
 fn fixtures() -> Vec<FixtureRow> {
     use Expected::{Allowed, Denied};
     use PrincipalKind::{

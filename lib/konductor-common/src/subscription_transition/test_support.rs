@@ -35,7 +35,6 @@ impl CallCounter {
 #[derive(Debug)]
 enum GetResponse {
     Item(Value),
-    Missing,
     Error,
 }
 
@@ -135,15 +134,6 @@ impl DynamoFixture {
         self.get_counter.clone()
     }
 
-    pub(crate) fn get_missing(&mut self) -> CallCounter {
-        self.state
-            .lock()
-            .unwrap()
-            .gets
-            .push_back(GetResponse::Missing);
-        self.get_counter.clone()
-    }
-
     pub(crate) fn coverage(&mut self, covered: bool) -> CallCounter {
         let items = covered.then(|| {
             vec![item_to_json(&entitlement_to_item(&Entitlement {
@@ -187,10 +177,6 @@ impl DynamoFixture {
 
     pub(crate) fn stored_json(&self) -> Value {
         self.state.lock().unwrap().item.clone()
-    }
-
-    pub(crate) fn set_stored_json(&mut self, item: Value) {
-        self.state.lock().unwrap().item = item;
     }
 
     pub(crate) fn stored_fence(&self) -> Option<i64> {
@@ -238,7 +224,6 @@ impl FixtureConnector {
                 self.get_counter.increment();
                 match state.gets.pop_front() {
                     Some(GetResponse::Item(item)) => success(json!({ "Item": item })),
-                    Some(GetResponse::Missing) => success(json!({})),
                     Some(GetResponse::Error) => error(500, "InternalServerError"),
                     None => success(json!({ "Item": state.item })),
                 }
