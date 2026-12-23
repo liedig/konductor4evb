@@ -830,6 +830,7 @@ mod tests {
             status: StreamStatus::Active,
             error_detail: None,
             environments: std::collections::HashMap::new(),
+            state_command_at: None,
             upgrade_events: Some(std::collections::HashMap::from([(
                 "staging".to_string(),
                 snapshot,

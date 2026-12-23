@@ -377,6 +377,7 @@ mod tests {
                 .into_iter()
                 .map(|(name, status, enabled)| (name.to_string(), env_entry(status, enabled)))
                 .collect(),
+            state_command_at: None,
             upgrade_events: None,
             request_id: None,
             created_at: chrono::Utc::now(),

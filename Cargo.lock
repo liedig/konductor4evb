@@ -2350,6 +2350,7 @@ dependencies = [
  "aws-sdk-eventbridge",
  "aws-sdk-sns",
  "aws-smithy-mocks",
+ "aws-smithy-runtime-api",
  "chrono",
  "jsonschema",
  "serde",
@@ -2359,6 +2360,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "urlencoding",
  "uuid",
 ]
