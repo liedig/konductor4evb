@@ -1,47 +1,165 @@
+import re
 from pathlib import Path
 
 
 REPO = Path(__file__).resolve().parents[2]
 RUNBOOK = REPO / "docs/operations/entitlement-revocation.md"
+ALARMS = {
+    "SubscriptionsDlqDepthAlarm": ("command exhausted", "#replay-a-failed-subscription-command"),
+    "EntitlementRevocationDlqDepthAlarm": ("revocation record", "#redrive-the-revocation-dlq"),
+    "EntitlementRevocationWorkerErrorsAlarm": ("worker invocation failed", "#revocation-worker-failures"),
+    "EntitlementStreamConsumerIteratorAgeAlarm": ("records are accumulating", "#revocation-worker-failures"),
+    "EntitlementCoverageSweepDriftAlarm": ("disabled stored intent", "#coverage-sweep-failures"),
+    "EntitlementCoverageSweepErrorsAlarm": ("sweep returned an error", "#coverage-sweep-failures"),
+    "EntitlementCoverageSweepMissedRunAlarm": ("two hours", "#rerun-the-sweep"),
+    "EntitlementCoverageSweepDurationAlarm": ("200 seconds", "#rerun-the-sweep"),
+    "EntitlementCoverageSweepRuleRepairsAlarm": ("changed at least one", "#find-a-late-rule-caller"),
+}
 
 
 def read(relative_path):
     return (REPO / relative_path).read_text()
 
 
-def test_revocation_runbook_covers_protocol_failure_recovery_and_alarms():
+def section(text, heading):
+    headings = list(re.finditer(r"^(#{1,6}) +(.+?) *$", text, re.MULTILINE))
+    for index, match in enumerate(headings):
+        title = re.sub(r" +\{#[^}]+\}$", "", match.group(2))
+        if title != heading:
+            continue
+        level = len(match.group(1))
+        end = len(text)
+        for following in headings[index + 1 :]:
+            if len(following.group(1)) <= level:
+                end = following.start()
+                break
+        return text[match.end() : end]
+    raise AssertionError(f"missing section: {heading}")
+
+
+def runbook_section(heading):
+    return section(RUNBOOK.read_text(), heading)
+
+
+def test_every_alarm_has_an_explicit_logical_id_section_and_first_response():
     text = RUNBOOK.read_text()
+    alarm_map = section(text, "Alarm map")
+    parsed = dict(
+        re.findall(r"^### +([A-Za-z0-9]+) +\{#([a-z0-9]+)\} *$", alarm_map, re.MULTILINE)
+    )
 
-    for alarm in (
-        "SubscriptionsDlqDepthAlarm",
-        "EntitlementRevocationDlqDepthAlarm",
-        "EntitlementRevocationWorkerErrorsAlarm",
-        "EntitlementStreamConsumerIteratorAgeAlarm",
-        "EntitlementCoverageSweepDriftAlarm",
-        "EntitlementCoverageSweepErrorsAlarm",
-        "EntitlementCoverageSweepMissedRunAlarm",
-        "EntitlementCoverageSweepDurationAlarm",
-        "EntitlementCoverageSweepRuleRepairsAlarm",
-    ):
-        assert alarm in text
+    assert set(parsed) == set(ALARMS)
+    for alarm, (meaning, procedure_link) in ALARMS.items():
+        assert parsed[alarm] == alarm.lower()
+        alarm_section = section(alarm_map, alarm)
+        assert meaning in alarm_section
+        assert procedure_link in alarm_section
 
-    for required_guidance in (
-        "POST /subscriptions/state",
-        "never redrive `SubscriptionsDlq`",
-        "Entitlement store outage",
-        "FailClosedIncomplete",
-        "CloudTrail",
-        "stateCommandAt",
-        "audit note",
-        "drain `SubscriptionsQueue`",
-        "older code ignores the fence",
-        "rerun the sweep",
-        "Platform operators",
-        "escalate",
+
+def test_access_and_notification_sections_cover_ownership_and_real_state_changes():
+    access = runbook_section("Access, ownership, and escalation")
+    assert "Platform operators" in access
+    assert "Escalate" in access
+
+    notification = runbook_section("Verify alarm notifications after deployment")
+    for expected in (
+        "check the alarm's current state",
+        "actions fire only on a state change",
+        "--state-value ALARM",
+        "--state-value OK",
+        "AlarmActions",
         "OKActions",
-        "revocation DLQ",
     ):
-        assert required_guidance in text
+        assert expected in notification
+
+
+def test_update_failure_section_maps_each_protocol_failure_to_recovery():
+    failures = runbook_section("Subscription update failures")
+    for expected in (
+        "superseded by a newer state change",
+        "no covering entitlement",
+        "invalid command time",
+        "retries exhausted",
+        "FailClosedIncomplete",
+        "materialization",
+        "MalformedCommandFence",
+        "#clear-a-bad-command-fence-entry",
+    ):
+        assert expected in failures
+
+
+def test_replay_section_uses_the_nested_api_body_and_never_redrives():
+    replay = runbook_section("Replay a failed subscription command")
+    assert "POST /subscriptions/state" in replay
+    assert "never redrive `SubscriptionsDlq`" in replay
+    assert "value of the DLQ message's `body` field as the request body" in replay
+    assert "new acceptance-time fence" in replay
+
+
+def test_entitlement_outage_distinguishes_worker_and_sweep_fail_closed_behavior():
+    outage = runbook_section("Entitlement store outage")
+    for expected in (
+        "worker SHALL disable",
+        "without committing",
+        "sweep SHALL abort",
+        "entitlement_read_failed",
+        "no write and no enable",
+        "only a rule that the same sweep run had just enabled",
+        "FailClosedIncomplete",
+    ):
+        assert expected in outage
+
+
+def test_revocation_redrive_section_restores_only_the_revocation_queue():
+    redrive = runbook_section("Redrive the revocation DLQ")
+    assert "different from the subscriptions DLQ" in redrive
+    assert "aws sqs start-message-move-task" in redrive
+    assert "EntitlementRevocationDlq" in redrive
+    assert "EntitlementRevocationQueue" in redrive
+
+
+def test_sweep_sections_cover_missing_rule_counts_and_manual_rerun():
+    failures = runbook_section("Coverage sweep failures")
+    assert "increments `ruleMissing` in both cases" in failures
+    assert "fails the candidate only when effective state is enabled" in failures
+
+    rerun = runbook_section("Rerun the sweep")
+    assert "Do not start a second sweep" in rerun
+    assert "aws lambda invoke" in rerun
+    assert "--invocation-type Event" in rerun
+    assert "scanComplete=true" in rerun
+    assert "outcome=ok" in rerun
+
+
+def test_cloudtrail_section_searches_the_platform_account_and_core_region():
+    cloudtrail = runbook_section("Find a late rule caller")
+    for expected in (
+        "CloudTrail management events",
+        "Konductor platform account",
+        "core stack's Region",
+        "same-named bus in the domain account is a different resource",
+        "EnableRule",
+        "DisableRule",
+        "PutRule",
+    ):
+        assert expected in cloudtrail
+
+
+def test_fence_repair_and_deploy_sections_preserve_audit_and_drain_limits():
+    repair = runbook_section("Clear a bad command-fence entry")
+    assert "audit note" in repair
+    assert "REMOVE stateCommandAt.#env" in repair
+    assert "strongly consistent `GetItem`" in repair
+
+    deploy = runbook_section("Deploy, rollback, and roll-forward")
+    for expected in (
+        "drain `SubscriptionsQueue`",
+        "subscribe, unsubscribe, and state-update messages",
+        "visible and in-flight message counts are zero",
+        "older code ignores the fence",
+        "draining alone does not remove the accepted stale-command overwrite window",
+    ):
+        assert expected in deploy
 
 
 def test_revocation_runbook_and_design_are_linked_from_documentation_indexes():
@@ -56,15 +174,16 @@ def test_revocation_runbook_and_design_are_linked_from_documentation_indexes():
     assert "architecture/revocation-transition-protocol/design.md" in navigation
 
 
-def test_update_subscription_event_payloads_document_transition_outcomes():
-    lifecycle = read("docs/reference/lifecycle-events.md")
-    payloads = lifecycle.split("### Subscription state update payloads", 1)[1]
-    payloads = payloads.split("\n## ", 1)[0]
+def test_update_subscription_event_payload_section_documents_transition_outcomes():
+    payloads = section(
+        read("docs/reference/lifecycle-events.md"), "Subscription state update payloads"
+    )
 
     for event in ("UpdateSubscriptionSucceeded", "UpdateSubscriptionFailed"):
         assert event in payloads
     for expected in (
         "effective state",
+        "Superseded environments are omitted",
         "superseded by a newer state change",
         "no covering entitlement",
         "retries exhausted",
@@ -75,6 +194,7 @@ def test_update_subscription_event_payloads_document_transition_outcomes():
         "FAILED",
     ):
         assert expected in payloads
+    assert "included as enabled" not in payloads
 
 
 def test_transition_side_effect_records_use_the_standard_shape():
@@ -112,6 +232,8 @@ def test_transition_side_effect_records_use_the_standard_shape():
     assert "DLQ is terminal" in update
     materialize = subscriptions.split("## `materialize-subscription-env`", 1)[1].split("\n## ", 1)[0]
     assert "ENVELOPE-DRIVEN" in materialize
+    assert "PutRule` sets the same rule DISABLED" in materialize
+    assert "fail-closed" not in materialize
     extender = subscriptions.split("## `subscription-extender`", 1)[1].split("\n## ", 1)[0]
     assert "AWAITING_PROMOTION" in extender
     assert "attribute_not_exists" in extender
@@ -131,6 +253,33 @@ def test_transition_side_effect_records_use_the_standard_shape():
     ):
         row = next(line for line in index.splitlines() if line.startswith(f"| {call_site} "))
         assert classification in row
+        if call_site == "`subscriptions/update_state.rs`":
+            assert "outcome-event request correlation" in row
+
+
+def test_openspec_requirements_fit_strict_length_and_keep_named_scenarios():
+    for relative_path in (
+        "openspec/changes/tune-publish-path/specs/async-command-processing/spec.md",
+        "openspec/changes/tune-publish-path/specs/subscriber-entitlements/spec.md",
+    ):
+        text = read(relative_path)
+        requirements = list(re.finditer(r"^### Requirement: .+$", text, re.MULTILINE))
+        for index, requirement in enumerate(requirements):
+            end = requirements[index + 1].start() if index + 1 < len(requirements) else len(text)
+            body = text[requirement.end() : end].split("#### Scenario:", 1)[0]
+            assert len(body.strip()) <= 500, requirement.group(0)
+
+    entitlements = read("openspec/changes/tune-publish-path/specs/subscriber-entitlements/spec.md")
+    assert "#### Scenario: Reconciliation sweep disables uncovered drift" in entitlements
+
+
+def test_decision_uses_committed_design_and_plain_architect_working_record_references():
+    decision = read("docs/decisions/revocation-transition-protocol.md")
+    assert "[design](../architecture/revocation-transition-protocol/design.md)" in decision
+    assert not re.search(r"\]\([^)]*\.architect/", decision)
+    for line in decision.splitlines():
+        if ".architect/" in line:
+            assert "working record" in line
 
 
 def test_changelog_summarizes_transition_protocol_and_contract_changes():
