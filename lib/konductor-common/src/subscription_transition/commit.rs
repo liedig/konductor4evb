@@ -253,3 +253,234 @@ async fn write_commit(
 pub(super) fn has_rule(status: StreamStatus) -> bool {
     matches!(status, StreamStatus::Active | StreamStatus::Failed)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use aws_sdk_dynamodb::types::AttributeValue;
+    use aws_smithy_mocks::mock_client;
+    use chrono::Utc;
+
+    use crate::streams::{EnvStream, EventStream, StreamStatus};
+    use crate::streams_db::{item_to_stream, stream_to_item};
+    use crate::subscription_transition::test_support::DynamoFixture;
+    use crate::subscription_transition::{CommandTime, StateCommandTime, TransitionContext};
+
+    use super::{write_commit, Snapshot};
+
+    fn stream(status: StreamStatus) -> EventStream {
+        EventStream {
+            producer_domain: "orders".to_string(),
+            consumer_domain: "checkout".to_string(),
+            source: "acme-orders".to_string(),
+            detail_type: "OrderCreated".to_string(),
+            schema_name: "acme-orders@OrderCreated".to_string(),
+            status,
+            error_detail: None,
+            environments: HashMap::from([(
+                "dev".to_string(),
+                EnvStream {
+                    pinned_version: Some(1),
+                    rule_name: "checkout-OrderCreated".to_string(),
+                    rule_arn: None,
+                    enabled: false,
+                    status: StreamStatus::Active,
+                    error_detail: None,
+                },
+            )]),
+            upgrade_events: None,
+            request_id: None,
+            created_at: Utc::now(),
+            updated_at: "2026-12-23T02:00:00Z".parse().unwrap(),
+            removed_at: None,
+            expires_at: None,
+        }
+    }
+
+    fn context<'a>(
+        ddb: &'a aws_sdk_dynamodb::Client,
+        eventbridge: &'a aws_sdk_eventbridge::Client,
+        stream: &'a EventStream,
+    ) -> TransitionContext<'a> {
+        TransitionContext {
+            ddb,
+            eventbridge,
+            streams_table: "streams",
+            entitlements_table: "entitlements",
+            organization: "acme",
+            stream,
+            environment: "dev",
+            trigger_id: "message-1",
+            revocation_id: None,
+            entitlement_id: None,
+            principal_id: Some("principal-1"),
+            authentication_mechanism: Some("oauth"),
+        }
+    }
+
+    fn snapshot(item: &HashMap<String, AttributeValue>, decode_fence: bool) -> Snapshot {
+        let stored_updated_at = item["updatedAt"].as_s().unwrap().clone();
+        let command_map_exists = item.contains_key("stateCommandAt");
+        let stored_command_at = decode_fence
+            .then(|| {
+                item.get("stateCommandAt")?
+                    .as_m()
+                    .ok()?
+                    .get("dev")?
+                    .as_n()
+                    .ok()?
+                    .parse()
+                    .ok()
+            })
+            .flatten();
+        Snapshot {
+            stream: item_to_stream(item).unwrap(),
+            stored_updated_at,
+            stored_command_at,
+            command_map_exists,
+        }
+    }
+
+    fn accepted() -> CommandTime {
+        CommandTime::Accepted(StateCommandTime::from_epoch_ms(100))
+    }
+
+    fn with_fence(stream: &EventStream, fence: i64) -> HashMap<String, AttributeValue> {
+        let mut item = stream_to_item(stream);
+        item.insert(
+            "stateCommandAt".to_string(),
+            AttributeValue::M(HashMap::from([(
+                "dev".to_string(),
+                AttributeValue::N(fence.to_string()),
+            )])),
+        );
+        item
+    }
+
+    #[tokio::test]
+    async fn stateful_commit_uses_exact_step_functions_updated_at() {
+        let stream = stream(StreamStatus::AwaitingPromotion);
+        let stored_version = "2026-12-23T02:00:00.000Z";
+        let mut item = stream_to_item(&stream);
+        item.insert(
+            "updatedAt".to_string(),
+            AttributeValue::S(stored_version.to_string()),
+        );
+        let snapshot = snapshot(&item, true);
+        let fixture = DynamoFixture::from_item(item);
+        let ddb = fixture.client();
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+
+        write_commit(
+            &context(&ddb, &eventbridge, &stream),
+            &snapshot,
+            false,
+            Some(accepted()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            fixture.update_body(0)["ExpressionAttributeValues"][":version"]["S"],
+            stored_version
+        );
+        assert_eq!(fixture.stored_fence(), Some(100));
+    }
+
+    #[tokio::test]
+    async fn equal_fence_cannot_pass_conditional_commit() {
+        let stream = stream(StreamStatus::Active);
+        let item = with_fence(&stream, 100);
+        let snapshot = snapshot(&item, true);
+        let fixture = DynamoFixture::from_item(item);
+        let ddb = fixture.client();
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+
+        let result = write_commit(
+            &context(&ddb, &eventbridge, &stream),
+            &snapshot,
+            true,
+            Some(accepted()),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(
+            !fixture.stored_json()["environments"]["M"]["dev"]["M"]["enabled"]["BOOL"]
+                .as_bool()
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_commit_rejects_a_stored_version_race() {
+        let stream = stream(StreamStatus::Active);
+        let stale = stream_to_item(&stream);
+        let snapshot = snapshot(&stale, false);
+        let mut current = stale;
+        current.insert(
+            "updatedAt".to_string(),
+            AttributeValue::S("2026-12-23T02:00:00.001Z".to_string()),
+        );
+        let fixture = DynamoFixture::from_item(current);
+        let ddb = fixture.client();
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+
+        let result = write_commit(
+            &context(&ddb, &eventbridge, &stream),
+            &snapshot,
+            false,
+            None,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            fixture.stored_json()["updatedAt"]["S"],
+            "2026-12-23T02:00:00.001Z"
+        );
+    }
+
+    #[tokio::test]
+    async fn whole_map_commit_cannot_overwrite_a_concurrent_fence() {
+        let stream = stream(StreamStatus::Active);
+        let stale = stream_to_item(&stream);
+        let snapshot = snapshot(&stale, true);
+        let fixture = DynamoFixture::from_item(with_fence(&stream, 200));
+        let ddb = fixture.client();
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+
+        let result = write_commit(
+            &context(&ddb, &eventbridge, &stream),
+            &snapshot,
+            true,
+            Some(accepted()),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(fixture.stored_fence(), Some(200));
+    }
+
+    #[tokio::test]
+    async fn worker_commit_leaves_the_command_fence_unchanged() {
+        let stream = stream(StreamStatus::Active);
+        let item = with_fence(&stream, 200);
+        let snapshot = snapshot(&item, false);
+        let fixture = DynamoFixture::from_item(item);
+        let ddb = fixture.client();
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+
+        write_commit(
+            &context(&ddb, &eventbridge, &stream),
+            &snapshot,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fixture.stored_fence(), Some(200));
+    }
+}

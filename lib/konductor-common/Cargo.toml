@@ -29,6 +29,7 @@ aws-sdk-eventbridge = { workspace = true, features = ["test-util"] }
 aws-sdk-sns = { workspace = true, features = ["test-util"] }
 aws-smithy-mocks = { workspace = true }
 aws-smithy-runtime-api = { workspace = true }
+aws-smithy-types = "1"
 serde_yaml = "0.9"
 tracing-subscriber = { workspace = true }
 

@@ -1,6 +1,8 @@
 mod commit;
 mod converge;
 mod coverage;
+#[cfg(test)]
+mod test_support;
 
 pub mod command_time;
 pub mod rematerialize;
