@@ -26,8 +26,9 @@ use konductor_common::system_events::{
 };
 
 use crate::config::Config;
-use crate::handler::{sdk_cause, Clients, MaterializeInput};
-use crate::outcome::{Outcome, StepError};
+use crate::create::sdk_cause;
+use crate::handler::{Clients, MaterializeInput};
+use crate::outcome::{RepinOutcome, StepError};
 
 /// The operation facts a re-pin workflow enumerates per subscription entry.
 /// Absent when system-event emission is disabled or for legacy in-flight
@@ -51,7 +52,7 @@ pub(crate) async fn repin(
     clients: &Clients,
     config: &Config,
     input: &MaterializeInput,
-) -> Result<Outcome> {
+) -> Result<RepinOutcome> {
     if input.versions.is_empty() {
         anyhow::bail!("mode: repin requires a non-empty versions list");
     }
@@ -405,8 +406,8 @@ fn outcome(
     status: &'static str,
     pinned_version: Option<i64>,
     error: Option<(&'static str, String)>,
-) -> Outcome {
-    Outcome {
+) -> RepinOutcome {
+    RepinOutcome {
         status,
         environment: input.environment.clone(),
         enabled: input.enabled,
