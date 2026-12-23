@@ -684,9 +684,9 @@ mod tests {
     use crate::streams::{EnvStream, EventStream, StreamStatus};
     use crate::streams_db::stream_to_item;
     use crate::subscription_transition::{
-        reconcile_revocation, reconcile_sweep, reconcile_update, CommandTime, RematerializeRequest,
-        Rematerializer, RetryableFailure, StateCommandTime, SweepFailure, TransitionContext,
-        TransitionOutcome,
+        reconcile_revocation, reconcile_revocation_with_coverage, reconcile_sweep,
+        reconcile_update, CommandTime, RematerializeRequest, Rematerializer, RetryableFailure,
+        StateCommandTime, SweepFailure, TransitionContext, TransitionOutcome,
     };
 
     use super::Producer;
@@ -1586,7 +1586,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(outcome, TransitionOutcome::Converged { enabled: true });
+        assert_eq!(outcome.outcome, TransitionOutcome::Converged { enabled: true });
+        assert!(!outcome.rule_missing);
+        assert!(!outcome.intent_disabled);
+        assert!(outcome.repair.is_none());
         assert_eq!(describe.num_calls(), 1);
     }
 
@@ -1614,7 +1617,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(outcome, TransitionOutcome::Converged { enabled: false });
+        assert_eq!(outcome.outcome, TransitionOutcome::Converged { enabled: false });
+        assert!(outcome.rule_missing);
+        assert!(!outcome.intent_disabled);
+        assert!(outcome.repair.is_none());
         assert!(logged_outcomes(&buffer).contains(&"rule_missing".to_string()));
     }
 
@@ -1824,6 +1830,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revocation_uses_initial_coverage_and_still_rereads_after_rule_calls() {
+        let enabled = stream(StreamStatus::Active, true);
+        let mut disabled = enabled.clone();
+        disabled.environments.get_mut("dev").unwrap().enabled = false;
+        let first_get = get_stream(&enabled);
+        let update = commit();
+        let disable_rule = disable();
+        let second_get = get_stream(&disabled);
+        let fresh_coverage = coverage(false);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[&first_get, &update, &second_get, &fresh_coverage]
+        );
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[&disable_rule]);
+
+        let outcome = reconcile_revocation_with_coverage(
+            &context(&ddb, &eventbridge, &enabled),
+            super::Coverage::Uncovered,
+            &|| Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, TransitionOutcome::Converged { enabled: false });
+        assert_eq!(fresh_coverage.num_calls(), 1);
+    }
+
+    #[tokio::test]
     async fn attempt_exhaustion_after_an_own_enable_fails_closed() {
         let enabled = stream(StreamStatus::Active, true);
         let mut disabled = enabled.clone();
@@ -1911,6 +1946,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sweep_reports_disabled_intent_and_rule_repair() {
+        let enabled = stream(StreamStatus::Active, true);
+        let mut disabled = enabled.clone();
+        disabled.environments.get_mut("dev").unwrap().enabled = false;
+        let first_get = get_stream(&enabled);
+        let first_coverage = coverage(false);
+        let update = commit();
+        let describe = mock!(aws_sdk_eventbridge::Client::describe_rule).then_output(|| {
+            DescribeRuleOutput::builder()
+                .state(RuleState::Enabled)
+                .build()
+        });
+        let disable_rule = disable();
+        let second_get = get_stream(&disabled);
+        let second_coverage = coverage(false);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::Sequential,
+            &[
+                &first_get,
+                &first_coverage,
+                &update,
+                &second_get,
+                &second_coverage
+            ]
+        );
+        let eventbridge = mock_client!(
+            aws_sdk_eventbridge,
+            RuleMode::Sequential,
+            &[&describe, &disable_rule]
+        );
+
+        let report = reconcile_sweep(&context(&ddb, &eventbridge, &enabled), &|| {
+            Duration::from_secs(60)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(report.outcome, TransitionOutcome::Converged { enabled: false });
+        assert!(report.intent_disabled);
+        assert!(!report.rule_missing);
+        let repair = report.repair.unwrap();
+        assert!(repair.actual_enabled);
+        assert!(!repair.effective_enabled);
+        assert!(!repair.stored_enabled);
+        assert_eq!(repair.coverage, super::Coverage::Uncovered);
+    }
+
+    #[tokio::test]
     async fn sweep_missing_enabled_rule_fails_the_candidate() {
         let stream = stream(StreamStatus::Active, true);
         let get = get_stream(&stream);
@@ -1931,8 +2015,8 @@ mod tests {
         assert!(matches!(
             result,
             Err(SweepFailure::CandidateFailed(
-                ControlPlaneError::EventBridge(_)
-            ))
+                ControlPlaneError::RuleMissing { environment }
+            )) if environment == "dev"
         ));
     }
 
