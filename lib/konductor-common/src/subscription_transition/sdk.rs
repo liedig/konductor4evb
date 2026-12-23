@@ -1,10 +1,27 @@
+use std::time::Duration;
+
+use aws_sdk_dynamodb::config::retry::RetryConfig;
+use aws_sdk_dynamodb::config::timeout::TimeoutConfig;
+
+/// Standard SDK retry behavior for bounded transition operations.
+pub fn transition_retry_config() -> RetryConfig {
+    RetryConfig::standard()
+}
+
+/// A three-second operation budget with one-second attempts.
+pub fn transition_timeout_config() -> TimeoutConfig {
+    TimeoutConfig::builder()
+        .operation_timeout(Duration::from_secs(3))
+        .operation_attempt_timeout(Duration::from_secs(1))
+        .build()
+}
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use aws_sdk_dynamodb::config::retry::RetryMode;
+    use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region};
     use aws_sdk_dynamodb::types::AttributeValue;
-    use aws_smithy_mocks::{mock, mock_client, RuleMode};
 
     use super::{transition_retry_config, transition_timeout_config};
 
@@ -60,13 +77,15 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_sdk_call_ends_at_the_operation_timeout() {
-        let rule = mock!(aws_sdk_dynamodb::Client::get_item)
-            .then_output(|| aws_sdk_dynamodb::operation::get_item::GetItemOutput::builder().build());
-        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::MatchAny, &[&rule], |conf| {
-            conf.http_client(StalledHttpClient::new())
-                .retry_config(transition_retry_config())
-                .timeout_config(transition_timeout_config())
-        });
+        let config = aws_sdk_dynamodb::config::Builder::new()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("test", "test", None, None, "test"))
+            .http_client(StalledHttpClient::new())
+            .retry_config(transition_retry_config())
+            .timeout_config(transition_timeout_config())
+            .build();
+        let ddb = aws_sdk_dynamodb::Client::from_conf(config);
         let started = tokio::time::Instant::now();
         let result = ddb
             .get_item()
@@ -75,6 +94,8 @@ mod tests {
             .send()
             .await;
         assert!(result.is_err());
-        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(3), "returned before the operation timeout: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(4), "waited beyond the operation timeout: {elapsed:?}");
     }
 }

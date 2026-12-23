@@ -35,8 +35,18 @@ impl JitterSource for UuidJitter {
 /// Full-jitter delay before in-invocation retry `attempt` (1-based):
 /// uniform within `[0, min(1s, 100ms * 2^(attempt-1))]`.
 pub fn retry_delay(jitter: &dyn JitterSource, attempt: u32) -> Duration {
+    retry_delay_with(jitter, attempt, RETRY_BASE, RETRY_CAP)
+}
+
+/// Full-jitter exponential delay with caller-selected base and cap.
+pub fn retry_delay_with(
+    jitter: &dyn JitterSource,
+    attempt: u32,
+    base: Duration,
+    cap: Duration,
+) -> Duration {
     let shift = attempt.saturating_sub(1).min(13);
-    let budget = RETRY_BASE.saturating_mul(1 << shift).min(RETRY_CAP);
+    let budget = base.saturating_mul(1 << shift).min(cap);
     jitter.up_to(budget)
 }
 
