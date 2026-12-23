@@ -619,7 +619,7 @@ Resources:
       VisibilityTimeout: 180
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt SubscriptionsDlq.Arn
-        maxReceiveCount: 3
+        maxReceiveCount: &SubscriptionsMaxReceiveCount 3
 
   SubscriptionsQueueAdmissionOnlyPolicy:
     Type: AWS::SQS::QueuePolicy
@@ -2036,6 +2036,7 @@ Resources:
           MATERIALIZE_FUNCTION_ARN: !GetAtt MaterializeSubscriptionEnvFunction.Arn
           BINDINGS_TABLE: !Ref AuthorizationBindingsTable
           ENTITLEMENTS_TABLE: !Ref AuthorizationEntitlementsTable
+          SUBSCRIPTIONS_MAX_RECEIVE_COUNT: *SubscriptionsMaxReceiveCount
       Policies:
         - !Ref BindingsTableReadPolicy
         - !Ref EntitlementsTableReadPolicy
@@ -3627,6 +3628,7 @@ Resources:
             # and never touches consumer-side integration rules.
             - Effect: Allow
               Action:
+                - events:EnableRule
                 - events:DisableRule
               Resource: !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/${Organization}-*"
             - Effect: Allow
@@ -3675,11 +3677,13 @@ Resources:
           Statement:
             - Effect: Allow
               Action:
+                - dynamodb:GetItem
                 - dynamodb:Scan
                 - dynamodb:UpdateItem
               Resource: !GetAtt EventStreamsTable.Arn
             - Effect: Allow
               Action:
+                - events:EnableRule
                 - events:DisableRule
                 - events:DescribeRule
               Resource: !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/${Organization}-*"
