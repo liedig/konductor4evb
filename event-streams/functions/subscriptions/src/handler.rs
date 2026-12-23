@@ -1143,6 +1143,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn final_receive_authorization_store_error_emits_retries_exhausted_once() {
+        let _env_guard = set_env().await;
+        let store_error = mock!(aws_sdk_dynamodb::Client::get_item)
+            .match_requests(|req| req.table_name() == Some("bindings"))
+            .then_error(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemError::ResourceNotFoundException(
+                    ResourceNotFoundException::builder().build(),
+                )
+            });
+        let (put_events, events) = capture_put_events();
+        let c = clients(&[&store_error], &[&put_events], &[]);
+        let mut rec = record(
+            "msg-final-auth-store-error",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+        rec["attributes"]["ApproximateReceiveCount"] = json!("3");
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(
+            result["batchItemFailures"],
+            json!([{"itemIdentifier": "msg-final-auth-store-error"}])
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["reason"], "retries exhausted");
+    }
+    #[tokio::test]
     async fn coverage_read_failure_before_a_rule_call_returns_the_record() {
         let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
