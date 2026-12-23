@@ -16,7 +16,9 @@ use serde_json::{json, Value};
 use tokio::sync::{Notify, Semaphore};
 
 use super::{handle, process_batch, Clients, InvocationDeadline};
-use crate::revoke::{is_revocation_target, process_revocation, RevocationContext, RevocationMessage};
+use crate::revoke::{
+    is_revocation_target, process_revocation, RevocationContext, RevocationMessage,
+};
 use konductor_common::entitlement::{Entitlement, ScopePattern};
 use konductor_common::entitlement_store::entitlement_to_item;
 use konductor_common::streams::{EnvStream, EventStream, StreamStatus};
@@ -154,7 +156,9 @@ impl CoverageSequence {
                         _ => Vec::new(),
                     };
                     rule.then_output(move || {
-                        QueryOutput::builder().set_items(Some(items.clone())).build()
+                        QueryOutput::builder()
+                            .set_items(Some(items.clone()))
+                            .build()
                     })
                 }
             };
@@ -177,7 +181,7 @@ fn is_coverage_request(
 #[derive(Clone)]
 enum ReadInterruption {
     Error(usize),
-    Replace(usize, EventStream),
+    Replace(usize, Box<EventStream>),
 }
 
 #[derive(Clone)]
@@ -201,13 +205,15 @@ impl StoredStream {
         }
     }
 
-    fn key_matches(req: &aws_sdk_dynamodb::operation::get_item::GetItemInput, stream: &EventStream) -> bool {
+    fn key_matches(
+        req: &aws_sdk_dynamodb::operation::get_item::GetItemInput,
+        stream: &EventStream,
+    ) -> bool {
         req.key()
             .and_then(|values| values.get("schemaConsumer"))
             .and_then(|value| value.as_s().ok())
             .is_some_and(|value| {
-                *value
-                    == EventStream::sort_key(&stream.schema_name, &stream.consumer_domain)
+                *value == EventStream::sort_key(&stream.schema_name, &stream.consumer_domain)
             })
     }
 
@@ -219,8 +225,7 @@ impl StoredStream {
             .and_then(|values| values.get("schemaConsumer"))
             .and_then(|value| value.as_s().ok())
             .is_some_and(|value| {
-                *value
-                    == EventStream::sort_key(&stream.schema_name, &stream.consumer_domain)
+                *value == EventStream::sort_key(&stream.schema_name, &stream.consumer_domain)
             })
     }
 
@@ -253,7 +258,9 @@ impl StoredStream {
                     rules.push(tracking.then_output(move || {
                         let replacement_item = stream_to_item(&replacement);
                         *item.lock().unwrap() = replacement_item.clone();
-                        GetItemOutput::builder().set_item(Some(replacement_item)).build()
+                        GetItemOutput::builder()
+                            .set_item(Some(replacement_item))
+                            .build()
                     }));
                 }
             }
@@ -333,16 +340,14 @@ impl EventCounters {
         let enables = self.enables.clone();
         let disables = self.disables.clone();
         vec![
-            mock!(aws_sdk_eventbridge::Client::enable_rule)
-                .then_output(move || {
-                    enables.fetch_add(1, Ordering::SeqCst);
-                    EnableRuleOutput::builder().build()
-                }),
-            mock!(aws_sdk_eventbridge::Client::disable_rule)
-                .then_output(move || {
-                    disables.fetch_add(1, Ordering::SeqCst);
-                    DisableRuleOutput::builder().build()
-                }),
+            mock!(aws_sdk_eventbridge::Client::enable_rule).then_output(move || {
+                enables.fetch_add(1, Ordering::SeqCst);
+                EnableRuleOutput::builder().build()
+            }),
+            mock!(aws_sdk_eventbridge::Client::disable_rule).then_output(move || {
+                disables.fetch_add(1, Ordering::SeqCst);
+                DisableRuleOutput::builder().build()
+            }),
         ]
     }
 
@@ -385,7 +390,11 @@ impl Harness {
                     .and_then(|value| value.as_s().ok())
                     .is_some_and(|value| value == "orders")
             })
-            .then_output(move || QueryOutput::builder().set_items(Some(items.clone())).build());
+            .then_output(move || {
+                QueryOutput::builder()
+                    .set_items(Some(items.clone()))
+                    .build()
+            });
         let coverage = CoverageSequence::new();
         let events = EventCounters::default();
         let mut ddb_rules = vec![query];
@@ -623,11 +632,7 @@ async fn fail_closed_disable_is_skipped_with_less_than_four_seconds_remaining() 
 async fn initial_stream_read_failure_is_retryable_without_rule_calls() {
     let target = active_stream(&[("prod", true)]);
     let stored = StoredStream::new(&target, Some(ReadInterruption::Error(1)));
-    let harness = Harness::from_stored(
-        vec![target],
-        vec![stored],
-        vec![CoverageReply::Uncovered],
-    );
+    let harness = Harness::from_stored(vec![target], vec![stored], vec![CoverageReply::Uncovered]);
 
     let result = harness.run().await;
 
@@ -641,11 +646,7 @@ async fn initial_stream_read_failure_is_retryable_without_rule_calls() {
 async fn stream_read_failure_after_disable_fails_the_record() {
     let target = active_stream(&[("prod", true)]);
     let stored = StoredStream::new(&target, Some(ReadInterruption::Error(2)));
-    let harness = Harness::from_stored(
-        vec![target],
-        vec![stored],
-        vec![CoverageReply::Uncovered],
-    );
+    let harness = Harness::from_stored(vec![target], vec![stored], vec![CoverageReply::Uncovered]);
 
     let result = harness.run().await;
 
@@ -658,17 +659,21 @@ async fn stream_read_failure_after_disable_fails_the_record() {
 async fn read_failure_after_enable_disables_and_other_candidates_finish() {
     let target = active_stream(&[("a", true), ("b", true)]);
     let stored = StoredStream::new(&target, Some(ReadInterruption::Error(2)));
-    let harness = Harness::from_stored(
-        vec![target],
-        vec![stored],
-        vec![CoverageReply::Covered],
-    );
+    let harness = Harness::from_stored(vec![target], vec![stored], vec![CoverageReply::Covered]);
 
     let result = harness.run().await;
 
     assert!(failed(&result));
-    assert_eq!(harness.events.enables(), 2, "the second candidate still enables");
-    assert_eq!(harness.events.disables(), 1, "the first candidate fails closed");
+    assert_eq!(
+        harness.events.enables(),
+        2,
+        "the second candidate still enables"
+    );
+    assert_eq!(
+        harness.events.disables(),
+        1,
+        "the first candidate fails closed"
+    );
 }
 
 #[tokio::test]
@@ -683,7 +688,11 @@ async fn one_candidates_disable_failure_does_not_stop_the_other() {
     let result = harness.run().await;
 
     assert!(failed(&result));
-    assert_eq!(harness.events.disables(), 1, "the other candidate is reconciled");
+    assert_eq!(
+        harness.events.disables(),
+        1,
+        "the other candidate is reconciled"
+    );
     assert_eq!(harness.streams[0].update_count(), 2);
     assert!(!harness.streams[0].enabled("a"));
     assert!(!harness.streams[0].enabled("b"));
@@ -693,7 +702,7 @@ async fn one_candidates_disable_failure_does_not_stop_the_other() {
 async fn post_call_disagreement_converges_to_newer_stored_state() {
     let target = active_stream(&[("prod", true)]);
     let newer = active_stream(&[("prod", true)]);
-    let stored = StoredStream::new(&target, Some(ReadInterruption::Replace(2, newer)));
+    let stored = StoredStream::new(&target, Some(ReadInterruption::Replace(2, Box::new(newer))));
     let harness = Harness::from_stored(
         vec![target],
         vec![stored],
@@ -787,7 +796,11 @@ async fn prefix_revocation_narrows_candidates_by_schema_prefix() {
 #[test]
 fn target_filter_accepts_every_non_removed_cross_domain_stream() {
     let message: RevocationMessage = serde_json::from_value(message("orders")).unwrap();
-    for status in [StreamStatus::Active, StreamStatus::Pending, StreamStatus::Failed] {
+    for status in [
+        StreamStatus::Active,
+        StreamStatus::Pending,
+        StreamStatus::Failed,
+    ] {
         assert!(is_revocation_target(&stream(status, &[]), &message));
     }
     assert!(!is_revocation_target(
@@ -863,9 +876,7 @@ async fn more_than_four_records_wait_for_a_slot() {
         )
         .await
     });
-    controls
-        .wait_for(&controls.started, 4)
-        .await;
+    controls.wait_for(&controls.started, 4).await;
     tokio::time::sleep(Duration::from_millis(30)).await;
 
     assert_eq!(controls.started.load(Ordering::SeqCst), 4);
@@ -900,9 +911,7 @@ async fn unrelated_producers_progress_while_one_record_is_held() {
         )
         .await
     });
-    controls
-        .wait_for(&controls.completed, 1)
-        .await;
+    controls.wait_for(&controls.completed, 1).await;
 
     assert_eq!(controls.completed.load(Ordering::SeqCst), 1);
     assert!(!run.is_finished());
