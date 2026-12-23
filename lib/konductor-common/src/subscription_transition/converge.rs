@@ -606,6 +606,26 @@ mod tests {
         }
     }
 
+    fn log_subscriber(buffer: &LogBuffer) -> impl tracing::Subscriber {
+        let buffer = buffer.clone();
+        tracing_subscriber::fmt()
+            .json()
+            .with_ansi(false)
+            .with_writer(move || buffer.clone())
+            .finish()
+    }
+
+    fn logged_outcomes(buffer: &LogBuffer) -> Vec<String> {
+        let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        output
+            .lines()
+            .map(|line| {
+                let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                line["fields"]["outcome"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
     struct NoRematerializer;
 
     impl Rematerializer for NoRematerializer {
@@ -788,6 +808,30 @@ mod tests {
 
         assert_eq!(outcome, TransitionOutcome::Recorded { enabled: false });
         assert_eq!(update.num_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn not_entitled_commit_logs_named_outcome() {
+        let stream = stream(StreamStatus::AwaitingPromotion, false);
+        let get = get_stream(&stream);
+        let uncovered = coverage(false);
+        let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &uncovered]);
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+        let buffer = LogBuffer::default();
+        let _guard = tracing::subscriber::set_default(log_subscriber(&buffer));
+
+        let outcome = reconcile_update(
+            &context(&ddb, &eventbridge, &stream),
+            &NoRematerializer,
+            true,
+            accepted(),
+            &|| Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, TransitionOutcome::NotEntitled { enabled: false });
+        assert!(logged_outcomes(&buffer).contains(&"not_entitled".to_string()));
     }
 
     #[tokio::test]
@@ -1163,6 +1207,8 @@ mod tests {
         let disable_rule = disable();
         let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &read_error]);
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[&disable_rule]);
+        let buffer = LogBuffer::default();
+        let _guard = tracing::subscriber::set_default(log_subscriber(&buffer));
 
         let result = reconcile_revocation(
             &context(&ddb, &eventbridge, &stream),
@@ -1172,6 +1218,7 @@ mod tests {
 
         assert!(matches!(result, Err(RetryableFailure(ControlPlaneError::EntitlementReadFailed { .. }))));
         assert_eq!(disable_rule.num_calls(), 1);
+        assert!(logged_outcomes(&buffer).contains(&"fail_closed_disabled".to_string()));
     }
 
     #[tokio::test]
@@ -1207,6 +1254,8 @@ mod tests {
         });
         let ddb = mock_client!(aws_sdk_dynamodb, RuleMode::Sequential, &[&get, &covered]);
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[&describe]);
+        let buffer = LogBuffer::default();
+        let _guard = tracing::subscriber::set_default(log_subscriber(&buffer));
 
         let outcome = reconcile_sweep(
             &context(&ddb, &eventbridge, &stream),
@@ -1216,6 +1265,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(outcome, TransitionOutcome::Converged { enabled: false });
+        assert!(logged_outcomes(&buffer).contains(&"rule_missing".to_string()));
     }
 
     #[tokio::test]
@@ -1613,6 +1663,8 @@ mod tests {
         );
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
         let rematerializer = StubRematerializer::status(MaterializeStatus::Awaiting);
+        let buffer = LogBuffer::default();
+        let _guard = tracing::subscriber::set_default(log_subscriber(&buffer));
 
         let outcome = reconcile_update(
             &context(&ddb, &eventbridge, &failed),
@@ -1630,6 +1682,7 @@ mod tests {
                 status: crate::subscription_transition::RematerializedStatus::AwaitingPromotion,
             }
         );
+        assert!(logged_outcomes(&buffer).contains(&"rematerialized".to_string()));
     }
 
     #[tokio::test]
