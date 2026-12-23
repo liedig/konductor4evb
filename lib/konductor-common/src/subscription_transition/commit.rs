@@ -271,9 +271,10 @@ mod tests {
     use crate::streams::{EnvStream, EventStream, StreamStatus};
     use crate::streams_db::{item_to_stream, stream_to_item};
     use crate::subscription_transition::test_support::DynamoFixture;
+    use crate::subscription_transition::converge::{Producer, UpdateIntent};
     use crate::subscription_transition::{CommandTime, StateCommandTime, TransitionContext};
 
-    use super::{write_commit, Snapshot};
+    use super::{read_snapshot, write_commit, Snapshot};
 
     fn stream(status: StreamStatus) -> EventStream {
         EventStream {
@@ -352,6 +353,31 @@ mod tests {
         CommandTime::Accepted(StateCommandTime::from_epoch_ms(100))
     }
 
+    async fn assert_commit_visible(
+        ctx: &TransitionContext<'_>,
+        enabled: bool,
+        stored_command_at: Option<i64>,
+    ) {
+        let stored = read_snapshot(
+            ctx,
+            Producer::Update,
+            Some(UpdateIntent {
+                requested: enabled,
+                command_time: accepted(),
+            }),
+            0,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stored.stream.environments["dev"].enabled,
+            enabled,
+            "the production read must observe the committed enabled value"
+        );
+        assert_eq!(stored.stored_command_at, stored_command_at);
+    }
+
     fn with_fence(stream: &EventStream, fence: i64) -> HashMap<String, AttributeValue> {
         let mut item = stream_to_item(stream);
         item.insert(
@@ -378,20 +404,68 @@ mod tests {
         let ddb = fixture.client();
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
 
-        write_commit(
-            &context(&ddb, &eventbridge, &stream),
-            &snapshot,
-            false,
-            Some(accepted()),
-        )
-        .await
-        .unwrap();
+        let context = context(&ddb, &eventbridge, &stream);
+        write_commit(&context, &snapshot, true, Some(accepted()))
+            .await
+            .unwrap();
 
         assert_eq!(
             fixture.update_body(0)["ExpressionAttributeValues"][":version"]["S"],
             stored_version
         );
         assert_eq!(fixture.stored_fence(), Some(100));
+        assert_eq!(
+            fixture.stored_json()["environments"]["M"]["dev"]["M"]["enabled"]["BOOL"],
+            true,
+            "enabled=true must be written at the real DynamoDB map path"
+        );
+        assert_commit_visible(&context, true, Some(100)).await;
+        assert_eq!(
+            fixture.stored_json()["updatedAt"]["S"],
+            fixture.update_body(0)["ExpressionAttributeValues"][":now"]["S"]
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_fence_commit_round_trips_through_the_production_read() {
+        let stream = stream(StreamStatus::Active);
+        let item = with_fence(&stream, 50);
+        let snapshot = snapshot(&item, true);
+        let fixture = DynamoFixture::from_item(item);
+        let ddb = fixture.client();
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+        let context = context(&ddb, &eventbridge, &stream);
+
+        write_commit(&context, &snapshot, true, Some(accepted()))
+            .await
+            .unwrap();
+
+        assert_commit_visible(&context, true, Some(100)).await;
+        assert_eq!(
+            fixture.stored_json()["updatedAt"]["S"],
+            fixture.update_body(0)["ExpressionAttributeValues"][":now"]["S"]
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_commit_round_trips_through_the_production_read() {
+        let stream = stream(StreamStatus::Active);
+        let item = stream_to_item(&stream);
+        let snapshot = snapshot(&item, true);
+        let fixture = DynamoFixture::from_item(item);
+        let ddb = fixture.client();
+        let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
+        let context = context(&ddb, &eventbridge, &stream);
+
+        write_commit(&context, &snapshot, true, Some(CommandTime::Legacy))
+            .await
+            .unwrap();
+
+        assert_commit_visible(&context, true, None).await;
+        assert_eq!(
+            fixture.stored_json()["updatedAt"]["S"],
+            fixture.update_body(0)["ExpressionAttributeValues"][":now"]["S"]
+        );
     }
 
     #[tokio::test]
@@ -478,15 +552,17 @@ mod tests {
         let ddb = fixture.client();
         let eventbridge = mock_client!(aws_sdk_eventbridge, &[]);
 
-        write_commit(
-            &context(&ddb, &eventbridge, &stream),
-            &snapshot,
-            false,
-            None,
-        )
-        .await
-        .unwrap();
+        let context = context(&ddb, &eventbridge, &stream);
+        write_commit(&context, &snapshot, false, None)
+            .await
+            .unwrap();
 
         assert_eq!(fixture.stored_fence(), Some(200));
+        assert_commit_visible(&context, false, Some(200)).await;
+        assert_eq!(fixture.stored_fence(), Some(200));
+        assert_eq!(
+            fixture.stored_json()["updatedAt"]["S"],
+            fixture.update_body(0)["ExpressionAttributeValues"][":now"]["S"]
+        );
     }
 }
