@@ -389,6 +389,7 @@ mod tests {
             status: StreamStatus::Active,
             error_detail: None,
             environments: HashMap::new(),
+            state_command_at: None,
             upgrade_events: None,
             request_id: None,
             created_at: Utc.timestamp_millis_opt(1785400000000).unwrap(),

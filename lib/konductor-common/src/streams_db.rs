@@ -82,6 +82,17 @@ pub fn stream_to_item(stream: &EventStream) -> HashMap<String, AttributeValue> {
         .map(|(env, es)| (env.clone(), env_stream_to_attr(es)))
         .collect();
     item.insert("environments".to_string(), AttributeValue::M(envs));
+    if let Some(state_command_at) = &stream.state_command_at {
+        item.insert(
+            "stateCommandAt".to_string(),
+            AttributeValue::M(
+                state_command_at
+                    .iter()
+                    .map(|(environment, value)| (environment.clone(), n(*value)))
+                    .collect(),
+            ),
+        );
+    }
     if let Some(upgrade_events) = &stream.upgrade_events {
         let snapshots: HashMap<String, AttributeValue> = upgrade_events
             .iter()
@@ -146,6 +157,18 @@ pub fn item_to_stream(item: &HashMap<String, AttributeValue>) -> Option<EventStr
                 .collect()
         });
 
+    let state_command_at = item
+        .get("stateCommandAt")
+        .and_then(|value| value.as_m().ok())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|(environment, value)| {
+                    Some((environment.clone(), value.as_n().ok()?.parse().ok()?))
+                })
+                .collect()
+        });
+
     Some(EventStream {
         producer_domain: get_s(item, PK)?,
         consumer_domain: get_s(item, "consumerDomain")?,
@@ -155,6 +178,7 @@ pub fn item_to_stream(item: &HashMap<String, AttributeValue>) -> Option<EventStr
         status: get_s(item, "status")?.parse().ok()?,
         error_detail: get_s(item, "errorDetail"),
         environments,
+        state_command_at,
         upgrade_events,
         request_id: get_s(item, "requestId"),
         created_at: get_dt(item, "createdAt")?,
@@ -178,10 +202,8 @@ pub async fn put_stream(
     Ok(())
 }
 
-/// Presence-scoped per-env merge: writes only `environments.<env>` plus
-/// `updatedAt`, so environments materialized concurrently by separate
-/// workflow map iterations never clobber each other. The entry replaces the
-/// whole sub-map, clearing any stale `errorDetail` on success.
+/// Merges one materialized environment, preserving `enabled` on an existing
+/// entry and returning that stored value for stale-rule correction.
 pub async fn merge_env_stream(
     ddb: &aws_sdk_dynamodb::Client,
     table: &str,
@@ -190,19 +212,17 @@ pub async fn merge_env_stream(
     consumer_domain: &str,
     environment: &str,
     entry: &EnvStream,
-) -> Result<()> {
-    ddb.update_item()
-        .table_name(table)
-        .key(PK, s(producer_domain))
-        .key(SK, s(&EventStream::sort_key(schema_name, consumer_domain)))
-        .update_expression("SET environments.#env = :entry, updatedAt = :now")
-        .expression_attribute_names("#env", environment)
-        .expression_attribute_values(":entry", env_stream_to_attr(entry))
-        .expression_attribute_values(":now", s(&Utc::now().to_rfc3339()))
-        .send()
-        .await
-        .context("failed to merge per-environment stream entry")?;
-    Ok(())
+) -> Result<Option<bool>> {
+    materialize::merge_env_stream(
+        ddb,
+        table,
+        producer_domain,
+        schema_name,
+        consumer_domain,
+        environment,
+        entry,
+    )
+    .await
 }
 
 pub async fn get_stream(
@@ -556,6 +576,7 @@ mod tests {
             status: StreamStatus::Pending,
             error_detail: None,
             environments,
+            state_command_at: None,
             upgrade_events: None,
             request_id: Some("req-123".to_string()),
             created_at: "2026-07-15T00:00:00Z".parse().unwrap(),
