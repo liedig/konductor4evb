@@ -7,6 +7,11 @@ use crate::error::ControlPlaneError;
 pub struct StateCommandTime(i64);
 
 impl StateCommandTime {
+    /// Builds a fence time from epoch milliseconds.
+    pub fn from_epoch_ms(value: i64) -> Self {
+        Self(value)
+    }
+
     /// Returns the epoch-millisecond representation persisted in the fence.
     pub fn epoch_ms(self) -> i64 {
         self.0

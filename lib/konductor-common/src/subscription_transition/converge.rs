@@ -1,4 +1,462 @@
-#[cfg(test)]
+use std::time::Duration;
+
+use crate::backoff::{retry_delay_with, UuidJitter};
+use crate::error::ControlPlaneError;
+use crate::streams::StreamStatus;
+
+use super::command_time::CommandTime;
+use super::commit::{self, CommitKind, Snapshot};
+use super::coverage::{read_coverage, Coverage};
+use super::{Rematerializer, RemainingTime, TransitionContext, TransitionOutcome};
+
+const MAX_ATTEMPTS: u32 = 8;
+const RESERVED_SLICE: Duration = Duration::from_secs(16);
+const ENABLE_LOOP_HEADROOM: Duration = Duration::from_secs(22);
+const FAIL_CLOSED_HEADROOM: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Producer {
+    Update,
+    Revocation,
+    Sweep,
+}
+
+impl Producer {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Update => "update",
+            Self::Revocation => "revocation",
+            Self::Sweep => "sweep",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct UpdateIntent {
+    pub requested: bool,
+    pub command_time: CommandTime,
+}
+
+fn command_time(update: Option<UpdateIntent>) -> Option<CommandTime> {
+    update.map(|intent| intent.command_time)
+}
+
+fn log_outcome(
+    ctx: &TransitionContext<'_>,
+    producer: Producer,
+    attempt: u32,
+    outcome: &'static str,
+    update: Option<UpdateIntent>,
+    snapshot: Option<&Snapshot>,
+) {
+    let command = command_time(update);
+    tracing::info!(
+        producer_role = producer.as_str(),
+        consumer = %ctx.stream.consumer_domain,
+        producer = %ctx.stream.producer_domain,
+        schema = %ctx.stream.schema_name,
+        environment = ctx.environment,
+        attempt,
+        outcome,
+        trigger = ctx.trigger_id,
+        revocation_id = ctx.revocation_id,
+        entitlement_id = ctx.entitlement_id,
+        principal_id = ctx.principal_id,
+        authentication_mechanism = ctx.authentication_mechanism,
+        commandAt = command.and_then(CommandTime::accepted).map(|time| time.epoch_ms()),
+        commandAtSource = command.map(CommandTime::source),
+        storedCommandAt = snapshot.and_then(|current| current.stored_command_at),
+        storedValue = snapshot.and_then(|current| {
+            current.stream.environments.get(ctx.environment).map(|env| env.enabled)
+        }),
+        "subscription transition"
+    );
+}
+
+fn log_fail_closed(
+    ctx: &TransitionContext<'_>,
+    producer: Producer,
+    attempt: u32,
+    error: &ControlPlaneError,
+) {
+    tracing::error!(
+        producer_role = producer.as_str(),
+        consumer = %ctx.stream.consumer_domain,
+        producer = %ctx.stream.producer_domain,
+        schema = %ctx.stream.schema_name,
+        environment = ctx.environment,
+        attempt,
+        outcome = "fail_closed_incomplete",
+        trigger = ctx.trigger_id,
+        revocation_id = ctx.revocation_id,
+        entitlement_id = ctx.entitlement_id,
+        principal_id = ctx.principal_id,
+        authentication_mechanism = ctx.authentication_mechanism,
+        error = %error,
+        "subscription transition"
+    );
+}
+
+fn deadline(ctx: &TransitionContext<'_>) -> ControlPlaneError {
+    ControlPlaneError::DeadlineExceeded {
+        environment: ctx.environment.to_string(),
+    }
+}
+
+fn conflict(ctx: &TransitionContext<'_>, attempts: u32) -> ControlPlaneError {
+    ControlPlaneError::SubscriptionTransitionConflict {
+        environment: ctx.environment.to_string(),
+        attempts,
+    }
+}
+
+async fn backoff(attempt: u32) {
+    tokio::time::sleep(retry_delay_with(
+        &UuidJitter,
+        attempt,
+        Duration::from_millis(20),
+        Duration::from_millis(500),
+    ))
+    .await;
+}
+
+fn set_committed_value(
+    snapshot: &mut Snapshot,
+    environment: &str,
+    kind: CommitKind,
+    update: Option<UpdateIntent>,
+) {
+    if kind != CommitKind::Committed {
+        return;
+    }
+    if let Some(entry) = snapshot.stream.environments.get_mut(environment) {
+        entry.enabled = update.map_or(false, |intent| intent.requested);
+    }
+}
+
+fn effective_state(
+    ctx: &TransitionContext<'_>,
+    producer: Producer,
+    snapshot: &Snapshot,
+    coverage: Coverage,
+) -> bool {
+    let Some(environment) = snapshot.stream.environments.get(ctx.environment) else {
+        return false;
+    };
+    if coverage == Coverage::Uncovered
+        || (producer != Producer::Update && snapshot.stream.status != StreamStatus::Active)
+    {
+        return false;
+    }
+    if environment.status == StreamStatus::Failed {
+        return false;
+    }
+    environment.enabled
+}
+
+fn successful_outcome(kind: CommitKind, enabled: bool) -> TransitionOutcome {
+    match kind {
+        CommitKind::Superseded => TransitionOutcome::Superseded { enabled },
+        CommitKind::NotEntitled => TransitionOutcome::NotEntitled { enabled },
+        CommitKind::Committed | CommitKind::AlreadyDesired => {
+            TransitionOutcome::Converged { enabled }
+        }
+    }
+}
+
+enum RuleCallError {
+    Missing,
+    Failed(ControlPlaneError),
+}
+
+async fn disable_rule(
+    ctx: &TransitionContext<'_>,
+    rule_name: &str,
+) -> Result<(), RuleCallError> {
+    let bus = format!(
+        "{}-{}-{}-event-bus",
+        ctx.organization, ctx.environment, ctx.stream.producer_domain
+    );
+    ctx.eventbridge
+        .disable_rule()
+        .name(rule_name)
+        .event_bus_name(bus)
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            if error.as_service_error().is_some_and(|error| {
+                matches!(
+                    error,
+                    aws_sdk_eventbridge::operation::disable_rule::DisableRuleError::ResourceNotFoundException(_)
+                )
+            }) {
+                RuleCallError::Missing
+            } else {
+                RuleCallError::Failed(ControlPlaneError::EventBridge(format!("{error:?}")))
+            }
+        })
+}
+
+async fn fail_closed_disable(
+    ctx: &TransitionContext<'_>,
+    rule_name: &str,
+    producer: Producer,
+    attempt: u32,
+) -> Result<(), ControlPlaneError> {
+    match disable_rule(ctx, rule_name).await {
+        Ok(()) | Err(RuleCallError::Missing) => Ok(()),
+        Err(RuleCallError::Failed(_)) => {
+            let error = ControlPlaneError::FailClosedIncomplete {
+                environment: ctx.environment.to_string(),
+            };
+            log_fail_closed(ctx, producer, attempt, &error);
+            Err(error)
+        }
+    }
+}
+
+async fn enable_rule(ctx: &TransitionContext<'_>, rule_name: &str) -> Result<(), ControlPlaneError> {
+    let bus = format!(
+        "{}-{}-{}-event-bus",
+        ctx.organization, ctx.environment, ctx.stream.producer_domain
+    );
+    ctx.eventbridge
+        .enable_rule()
+        .name(rule_name)
+        .event_bus_name(bus)
+        .send()
+        .await
+        .map(|_| ())
+        .map_err(|error| ControlPlaneError::EventBridge(format!("{error:?}")))
+}
+
+async fn describe_rule(
+    ctx: &TransitionContext<'_>,
+    rule_name: &str,
+) -> Result<Option<bool>, ControlPlaneError> {
+    let bus = format!(
+        "{}-{}-{}-event-bus",
+        ctx.organization, ctx.environment, ctx.stream.producer_domain
+    );
+    match ctx
+        .eventbridge
+        .describe_rule()
+        .name(rule_name)
+        .event_bus_name(bus)
+        .send()
+        .await
+    {
+        Ok(output) => Ok(Some(output.state() != Some(&aws_sdk_eventbridge::types::RuleState::Disabled))),
+        Err(error)
+            if error.as_service_error().is_some_and(|error| {
+                matches!(
+                    error,
+                    aws_sdk_eventbridge::operation::describe_rule::DescribeRuleError::ResourceNotFoundException(_)
+                )
+            }) => Ok(None),
+        Err(error) => Err(ControlPlaneError::EventBridge(format!("{error:?}"))),
+    }
+}
+
+async fn recover_after_failure(
+    ctx: &TransitionContext<'_>,
+    rule_name: &str,
+    own_enable: bool,
+    producer: Producer,
+    attempt: u32,
+    error: ControlPlaneError,
+) -> ControlPlaneError {
+    if own_enable {
+        if let Err(fail_closed) = fail_closed_disable(ctx, rule_name, producer, attempt).await {
+            return fail_closed;
+        }
+    }
+    error
+}
+
+async fn converge_rules(
+    ctx: &TransitionContext<'_>,
+    producer: Producer,
+    update: Option<UpdateIntent>,
+    mut snapshot: Snapshot,
+    mut coverage: Coverage,
+    kind: CommitKind,
+    mut attempts: u32,
+    remaining: RemainingTime<'_>,
+) -> Result<TransitionOutcome, ControlPlaneError> {
+    let rule_name = snapshot
+        .stream
+        .environments
+        .get(ctx.environment)
+        .map(|environment| environment.rule_name.clone())
+        .ok_or_else(|| deadline(ctx))?;
+    let mut own_enable = false;
+    loop {
+        let target = effective_state(ctx, producer, &snapshot, coverage);
+        if producer == Producer::Sweep {
+            if remaining() < RESERVED_SLICE {
+                let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, deadline(ctx)).await;
+                return Err(error);
+            }
+            match describe_rule(ctx, &rule_name).await {
+                Ok(None) if !target => return Ok(successful_outcome(kind, false)),
+                Ok(None) => {
+                    let error = ControlPlaneError::EventBridge("rule not found".to_string());
+                    let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
+                    return Err(error);
+                }
+                Ok(Some(actual)) if actual == target => {
+                    return Ok(successful_outcome(kind, target));
+                }
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
+                    return Err(error);
+                }
+            }
+            if target {
+                coverage = match read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await {
+                    Ok(coverage) => coverage,
+                    Err(error) => {
+                        let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
+                        return Err(error);
+                    }
+                };
+                if effective_state(ctx, producer, &snapshot, coverage) != target {
+                    continue;
+                }
+            }
+        }
+
+        if remaining() < RESERVED_SLICE {
+            let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, deadline(ctx)).await;
+            return Err(error);
+        }
+        if target {
+            own_enable = true;
+            if let Err(error) = enable_rule(ctx, &rule_name).await {
+                let error = recover_after_failure(ctx, &rule_name, true, producer, attempts, error).await;
+                return Err(error);
+            }
+        } else {
+            match disable_rule(ctx, &rule_name).await {
+                Ok(()) => {}
+                Err(RuleCallError::Missing) => {
+                    return Ok(successful_outcome(kind, false));
+                }
+                Err(RuleCallError::Failed(error)) => {
+                    let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
+                    return Err(error);
+                }
+            }
+        }
+
+        snapshot = match commit::read_snapshot(ctx, producer == Producer::Update).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
+                return Err(error);
+            }
+        };
+        coverage = match read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await {
+            Ok(coverage) => coverage,
+            Err(error) => {
+                let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
+                return Err(error);
+            }
+        };
+        let effective = effective_state(ctx, producer, &snapshot, coverage);
+        if effective == target {
+            log_outcome(ctx, producer, attempts, "converged", update, None);
+            return Ok(successful_outcome(kind, target));
+        }
+
+        attempts += 1;
+        if attempts >= MAX_ATTEMPTS {
+            let error = conflict(ctx, attempts);
+            let error = recover_after_failure(ctx, &rule_name, own_enable, producer, attempts, error).await;
+            return Err(error);
+        }
+        if own_enable && remaining() < ENABLE_LOOP_HEADROOM {
+            let error = recover_after_failure(ctx, &rule_name, true, producer, attempts, deadline(ctx)).await;
+            return Err(error);
+        }
+        backoff(attempts).await;
+    }
+}
+
+pub(super) async fn reconcile<R: Rematerializer>(
+    ctx: &TransitionContext<'_>,
+    producer: Producer,
+    update: Option<UpdateIntent>,
+    _rematerializer: &R,
+    remaining: RemainingTime<'_>,
+) -> Result<TransitionOutcome, ControlPlaneError> {
+    let mut attempts = 0;
+    let (mut snapshot, coverage, kind) = loop {
+        let snapshot = commit::read_snapshot(ctx, producer == Producer::Update).await?;
+        let coverage = match read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await {
+            Ok(coverage) => coverage,
+            Err(error) if producer == Producer::Revocation => {
+                if let Some(environment) = snapshot.stream.environments.get(ctx.environment) {
+                    if commit::has_rule(environment.status) && remaining() >= FAIL_CLOSED_HEADROOM {
+                        fail_closed_disable(ctx, &environment.rule_name, producer, attempts).await?;
+                    }
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        match commit::commit(ctx, producer, update, &snapshot, coverage).await {
+            Ok(kind) => break (snapshot, coverage, kind),
+            Err(ControlPlaneError::SubscriptionTransitionConflict { .. }) => {
+                attempts += 1;
+                if attempts >= MAX_ATTEMPTS {
+                    return Err(conflict(ctx, attempts));
+                }
+                backoff(attempts).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    log_outcome(
+        ctx,
+        producer,
+        attempts,
+        if kind == CommitKind::Superseded { "superseded" } else { "recorded" },
+        update,
+        Some(&snapshot),
+    );
+    set_committed_value(&mut snapshot, ctx.environment, kind, update);
+    let environment = snapshot
+        .stream
+        .environments
+        .get(ctx.environment)
+        .ok_or_else(|| deadline(ctx))?;
+    if matches!(environment.status, StreamStatus::Pending | StreamStatus::AwaitingPromotion) {
+        if matches!(kind, CommitKind::Committed | CommitKind::AlreadyDesired) {
+            return Ok(TransitionOutcome::Recorded {
+                enabled: environment.enabled,
+            });
+        }
+        return Ok(successful_outcome(kind, environment.enabled));
+    }
+    if !commit::has_rule(environment.status) {
+        return Ok(successful_outcome(kind, environment.enabled));
+    }
+    converge_rules(
+        ctx,
+        producer,
+        update,
+        snapshot,
+        coverage,
+        kind,
+        attempts,
+        remaining,
+    )
+    .await
+}#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,7 +485,8 @@ mod tests {
         SweepFailure, TransitionContext, TransitionOutcome,
     };
 
-    use super::{MaterializeStatus, Producer};
+    use super::Producer;
+    use crate::subscription_transition::MaterializeStatus;
 
     struct NoRematerializer;
 
