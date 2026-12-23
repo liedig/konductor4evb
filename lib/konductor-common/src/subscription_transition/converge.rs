@@ -1123,7 +1123,7 @@ mod tests {
         assert_eq!(disable_rule.num_calls(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn failed_fail_closed_disable_returns_fail_closed_incomplete() {
         let stream = stream(StreamStatus::Active, false);
         let get = get_stream(&stream);
@@ -1145,6 +1145,9 @@ mod tests {
             RuleMode::Sequential,
             &[&enable_rule, &disable_rule]
         );
+        let buffer = LogBuffer::default();
+        let _log_lock = LOG_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = tracing::subscriber::set_default(log_subscriber(&buffer));
 
         let result = reconcile_update(
             &context(&ddb, &eventbridge, &stream),
@@ -1160,6 +1163,14 @@ mod tests {
             Err(RetryableFailure(ControlPlaneError::FailClosedIncomplete { environment }))
                 if environment == "dev"
         ));
+        let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        let line = output
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|line| line["fields"]["outcome"] == "fail_closed_incomplete")
+            .unwrap();
+        assert_eq!(line["fields"]["commandAt"], 100);
+        assert_eq!(line["fields"]["commandAtSource"], "request");
     }
 
     #[tokio::test]
