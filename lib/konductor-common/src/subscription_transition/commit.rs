@@ -270,8 +270,8 @@ mod tests {
 
     use crate::streams::{EnvStream, EventStream, StreamStatus};
     use crate::streams_db::{item_to_stream, stream_to_item};
-    use crate::subscription_transition::test_support::DynamoFixture;
     use crate::subscription_transition::converge::{Producer, UpdateIntent};
+    use crate::subscription_transition::test_support::DynamoFixture;
     use crate::subscription_transition::{CommandTime, StateCommandTime, TransitionContext};
 
     use super::{read_snapshot, write_commit, Snapshot};
@@ -371,8 +371,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            stored.stream.environments["dev"].enabled,
-            enabled,
+            stored.stream.environments["dev"].enabled, enabled,
             "the production read must observe the committed enabled value"
         );
         assert_eq!(stored.stored_command_at, stored_command_at);

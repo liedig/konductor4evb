@@ -343,6 +343,7 @@ async fn post_call_disagreement_converges_to_newer_stored_state() {
     let _first_coverage = fixture.coverage(true);
     let _update = fixture.commit();
     let enable_rule = enable();
+    fixture.external_write_before_read(2, &disabled);
     let _second_get = fixture.get_stream(&disabled);
     let _second_coverage = fixture.coverage(true);
     let disable_rule = disable();
@@ -457,7 +458,7 @@ async fn read_failure_after_enable_disables_without_another_commit() {
     let _covered = fixture.coverage(true);
     let _update = fixture.commit();
     let enable_rule = enable();
-    let _failed_read = fixture.get_error();
+    let _failed_read = fixture.get_error_on_read(2);
     let disable_rule = disable();
     let ddb = fixture.client();
     let eventbridge = mock_client!(
@@ -624,6 +625,7 @@ async fn slow_reread_after_own_enable_disables_with_twenty_one_seconds_left() {
     let _first_coverage = fixture.coverage(true);
     let _update = fixture.commit();
     let enable_rule = enable();
+    fixture.external_write_before_read(2, &disabled);
     let _second_get = fixture.get_stream(&disabled);
     let _second_coverage = fixture.coverage(true);
     let disable_rule = disable();
@@ -893,6 +895,7 @@ async fn describe_error_after_own_enable_fails_closed() {
     });
     let _fresh_coverage = fixture.coverage(true);
     let enable_rule = enable();
+    fixture.external_write_before_read(2, &disabled);
     let _second_get = fixture.get_stream(&disabled);
     let _second_coverage = fixture.coverage(true);
     let describe_error = mock!(aws_sdk_eventbridge::Client::describe_rule).then_error(|| {
@@ -1077,6 +1080,7 @@ async fn revocation_uses_initial_coverage_and_still_rereads_after_rule_calls() {
     let _first_get = fixture.get_stream(&enabled);
     let _update = fixture.commit();
     let disable_rule = disable();
+    fixture.external_write_before_read(2, &disabled);
     let _second_get = fixture.get_stream(&disabled);
     let _fresh_coverage = fixture.coverage(false);
     let ddb = fixture.client();
@@ -1112,6 +1116,7 @@ async fn attempt_exhaustion_after_an_own_enable_fails_closed() {
         } else {
             &enabled
         };
+        fixture.external_write_before_read(attempt + 2, stored);
         ddb_rules.push(fixture.get_stream(stored));
         ddb_rules.push(fixture.coverage(true));
         eventbridge_rules.push(if attempt % 2 == 0 {
@@ -1186,6 +1191,7 @@ async fn sweep_reports_disabled_intent_and_rule_repair() {
             .build()
     });
     let disable_rule = disable();
+    fixture.external_write_before_read(2, &disabled);
     let _second_get = fixture.get_stream(&disabled);
     let _second_coverage = fixture.coverage(false);
     let ddb = fixture.client();
@@ -1249,7 +1255,7 @@ async fn read_failure_after_disable_is_retryable_for_update_and_aborts_sweep() {
     let _first_coverage = fixture.coverage(true);
     let _update = fixture.commit();
     let disable_rule = disable();
-    let _failed_read = fixture.get_error();
+    let _failed_read = fixture.get_error_on_read(2);
     let ddb = fixture.client();
     let eventbridge = mock_client!(aws_sdk_eventbridge, &[&disable_rule]);
     let result = reconcile_update(
@@ -1267,7 +1273,7 @@ async fn read_failure_after_disable_is_retryable_for_update_and_aborts_sweep() {
 
     let _first_get = fixture.get_stream(&stream);
     let _first_coverage = fixture.coverage(true);
-    let _failed_read = fixture.get_error();
+    let _failed_read = fixture.get_error_on_read(4);
     let ddb = fixture.client();
     let describe = mock!(aws_sdk_eventbridge::Client::describe_rule).then_output(|| {
         DescribeRuleOutput::builder()
@@ -1404,6 +1410,7 @@ async fn failed_environment_rematerializes_disabled_then_enables_after_fresh_rea
     let _first_get = fixture.get_stream(&failed);
     let _first_coverage = fixture.coverage(true);
     let _update = fixture.commit();
+    fixture.external_write_before_read(2, &active);
     let _second_get = fixture.get_stream(&active);
     let _second_coverage = fixture.coverage(true);
     let enable_rule = enable();
@@ -1444,6 +1451,7 @@ async fn rematerialization_to_awaiting_returns_rematerialized_without_rule_call(
     let _first_get = fixture.get_stream(&failed);
     let _first_coverage = fixture.coverage(true);
     let _update = fixture.commit();
+    fixture.external_write_before_read(2, &awaiting);
     let _second_get = fixture.get_stream(&awaiting);
     let _second_coverage = fixture.coverage(true);
     let ddb = fixture.client();
@@ -1479,6 +1487,7 @@ async fn already_enabled_failed_environment_still_rematerializes() {
     let awaiting = stream(StreamStatus::AwaitingPromotion, true);
     let _first_get = fixture.get_stream_with_command_at(&failed, 100);
     let _first_coverage = fixture.coverage(true);
+    fixture.external_write_before_read(2, &awaiting);
     let _second_get = fixture.get_stream(&awaiting);
     let _second_coverage = fixture.coverage(true);
     let ddb = fixture.client();
@@ -1495,7 +1504,12 @@ async fn already_enabled_failed_environment_still_rematerializes() {
     .await
     .unwrap();
 
-    assert!(matches!(outcome, TransitionOutcome::Rematerialized { .. }));
+    assert_eq!(
+        outcome,
+        TransitionOutcome::Rematerialized {
+            status: crate::subscription_transition::RematerializedStatus::AwaitingPromotion,
+        }
+    );
     assert_eq!(rematerializer.requests.lock().unwrap().len(), 1);
 }
 
@@ -1561,6 +1575,7 @@ async fn coverage_lost_during_rematerialization_converges_disabled_without_enabl
     let _first_get = fixture.get_stream(&failed);
     let _first_coverage = fixture.coverage(true);
     let _update = fixture.commit();
+    fixture.external_write_before_read(2, &active);
     let _second_get = fixture.get_stream(&active);
     let _second_coverage = fixture.coverage(false);
     let ddb = fixture.client();
@@ -1588,6 +1603,7 @@ async fn unknown_stored_status_after_rematerialization_is_retryable() {
     let _first_get = fixture.get_stream(&failed);
     let _first_coverage = fixture.coverage(true);
     let _update = fixture.commit();
+    fixture.external_write_before_read(2, &pending);
     let _second_get = fixture.get_stream(&pending);
     let _second_coverage = fixture.coverage(true);
     let ddb = fixture.client();

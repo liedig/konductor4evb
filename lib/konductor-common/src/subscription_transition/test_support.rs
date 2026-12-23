@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -27,15 +27,9 @@ impl CallCounter {
         self.0.load(Ordering::SeqCst)
     }
 
-    fn increment(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+    fn increment(&self) -> usize {
+        self.0.fetch_add(1, Ordering::SeqCst) + 1
     }
-}
-
-#[derive(Debug)]
-enum GetResponse {
-    Item(Value),
-    Error,
 }
 
 #[derive(Debug)]
@@ -47,7 +41,8 @@ enum QueryResponse {
 #[derive(Debug, Default)]
 struct State {
     item: Value,
-    gets: VecDeque<GetResponse>,
+    get_errors: HashSet<usize>,
+    external_writes: HashMap<usize, Value>,
     queries: VecDeque<QueryResponse>,
     forced_conflicts: usize,
     updates: Vec<Value>,
@@ -96,17 +91,21 @@ impl DynamoFixture {
         aws_sdk_dynamodb::Client::from_conf(config)
     }
 
-    pub(crate) fn get_stream(&mut self, stream: &EventStream) -> CallCounter {
-        self.get_item(stream_to_item(stream))
+    pub(crate) fn get_stream(&mut self, _stream: &EventStream) -> CallCounter {
+        self.get_counter.clone()
     }
 
     pub(crate) fn get_item(&mut self, item: HashMap<String, AttributeValue>) -> CallCounter {
+        self.state.lock().unwrap().item = item_to_json(&item);
+        self.get_counter.clone()
+    }
+
+    pub(crate) fn external_write_before_read(&mut self, read: usize, stream: &EventStream) {
         self.state
             .lock()
             .unwrap()
-            .gets
-            .push_back(GetResponse::Item(item_to_json(&item)));
-        self.get_counter.clone()
+            .external_writes
+            .insert(read, item_to_json(&stream_to_item(stream)));
     }
 
     pub(crate) fn get_stream_with_command_at(
@@ -125,12 +124,8 @@ impl DynamoFixture {
         self.get_item(item)
     }
 
-    pub(crate) fn get_error(&mut self) -> CallCounter {
-        self.state
-            .lock()
-            .unwrap()
-            .gets
-            .push_back(GetResponse::Error);
+    pub(crate) fn get_error_on_read(&mut self, read: usize) -> CallCounter {
+        self.state.lock().unwrap().get_errors.insert(read);
         self.get_counter.clone()
     }
 
@@ -221,11 +216,14 @@ impl FixtureConnector {
         let mut state = self.state.lock().unwrap();
         match target.as_str() {
             "DynamoDB_20120810.GetItem" => {
-                self.get_counter.increment();
-                match state.gets.pop_front() {
-                    Some(GetResponse::Item(item)) => success(json!({ "Item": item })),
-                    Some(GetResponse::Error) => error(500, "InternalServerError"),
-                    None => success(json!({ "Item": state.item })),
+                let read = self.get_counter.increment();
+                if let Some(item) = state.external_writes.remove(&read) {
+                    state.item = item;
+                }
+                if state.get_errors.remove(&read) {
+                    error(500, "InternalServerError")
+                } else {
+                    success(json!({ "Item": state.item }))
                 }
             }
             "DynamoDB_20120810.Query" => {
@@ -333,7 +331,7 @@ fn apply_update(item: &mut Value, request: &Value) {
         .unwrap()
         .to_string();
     let values = &request["ExpressionAttributeValues"];
-    item["environments"][&environment]["enabled"] = values[":enabled"].clone();
+    item["environments"]["M"][&environment]["M"]["enabled"] = values[":enabled"].clone();
     item["updatedAt"] = values[":now"].clone();
     if expression.contains("stateCommandAt.#env = :time") {
         if item.get("stateCommandAt").is_none() {
