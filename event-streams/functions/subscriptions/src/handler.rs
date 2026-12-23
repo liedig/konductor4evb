@@ -166,7 +166,10 @@ mod tests {
 
     const ACCOUNT: &str = "111122223333";
 
-    fn set_env() {
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn set_env() -> std::sync::MutexGuard<'static, ()> {
+        let guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("DOMAINS_TABLE", "domains");
         std::env::set_var("EVENT_STREAMS_TABLE", "streams");
         std::env::set_var("KONDUKTOR_EVENT_BUS", "konductor-bus");
@@ -186,6 +189,7 @@ mod tests {
             "MATERIALIZE_FUNCTION_ARN",
             "arn:aws:lambda:us-east-1:123:function:materialize",
         );
+        guard
     }
 
     fn iam_envelope(method: &str, route: &str) -> Value {
@@ -612,7 +616,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_command_is_reported_as_item_failure() {
-        set_env();
+        let _env_guard = set_env();
         let c = clients(&[], &[&put_events_rule()], &[]);
         let rec = record(
             "msg-1",
@@ -630,7 +634,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_route_is_reported_as_item_failure() {
-        set_env();
+        let _env_guard = set_env();
         let c = clients(&[], &[&put_events_rule()], &[]);
         let rec = record(
             "msg-2",
@@ -648,7 +652,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_body_is_reported_as_item_failure() {
-        set_env();
+        let _env_guard = set_env();
         let c = clients(&[], &[&put_events_rule()], &[]);
         let rec = json!({
             "messageId": "msg-bad",
@@ -666,7 +670,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_without_binding_is_denied_without_retry() {
-        set_env();
+        let _env_guard = set_env();
         let c = clients(&[&no_binding_rule()], &[&put_events_rule()], &[]);
         let rec = record(
             "msg-deny",
@@ -681,7 +685,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_with_binding_and_entitlement_starts_workflow() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let orders = domain_rule("orders");
         let checkout = domain_rule("checkout");
@@ -716,7 +720,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_without_entitlement_is_denied_before_workflow() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let no_stream = empty_stream_rule();
         let entitlements = entitlements_rule(false);
@@ -741,7 +745,7 @@ mod tests {
 
     #[tokio::test]
     async fn platform_admin_subscribes_without_binding_when_entitlement_covers() {
-        set_env();
+        let _env_guard = set_env();
         let no_binding = no_binding_rule();
         let orders = domain_rule("orders");
         let checkout = domain_rule("checkout");
@@ -776,7 +780,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_update_command_time_emits_failed_without_a_write() {
-        set_env();
+        let _env_guard = set_env();
         let (put_events, events) = capture_put_events();
         let update = update_rule();
         let enable = mock!(aws_sdk_eventbridge::Client::enable_rule)
@@ -813,7 +817,7 @@ mod tests {
 
     #[tokio::test]
     async fn enable_without_entitlement_fails_deterministically() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let stream = active_stream_rule();
@@ -851,7 +855,7 @@ mod tests {
 
     #[tokio::test]
     async fn enable_with_binding_and_entitlement_flips_rule() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let (stream, update, state) = stateful_stream_rules(active_stream_item());
@@ -893,7 +897,7 @@ mod tests {
 
     #[tokio::test]
     async fn disable_needs_binding_only_for_authorization() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let (stream, update, _state) = stateful_stream_rules(active_stream_item());
@@ -927,7 +931,7 @@ mod tests {
 
     #[tokio::test]
     async fn pausing_an_awaiting_env_records_the_flag_without_eventbridge() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let (stream, update, _state) =
@@ -961,7 +965,7 @@ mod tests {
 
     #[tokio::test]
     async fn resuming_an_awaiting_env_records_the_flag_without_materializing() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let (stream, update, _state) =
@@ -996,7 +1000,7 @@ mod tests {
 
     #[tokio::test]
     async fn enabling_a_failed_env_reinvokes_materialization() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let (stream, update, state) =
@@ -1012,6 +1016,7 @@ mod tests {
                     "status".to_string(),
                     s(StreamStatus::AwaitingPromotion.as_str()),
                 );
+                prod.insert("enabled".to_string(), AttributeValue::Bool(false));
                 environments.insert("prod".to_string(), AttributeValue::M(prod));
                 item.insert("environments".to_string(), AttributeValue::M(environments));
                 drop(item);
@@ -1067,7 +1072,7 @@ mod tests {
         assert_eq!(invoke.num_calls(), 1);
         assert_eq!(update.num_calls(), 1);
         let events = events.lock().unwrap();
-        assert_eq!(events[0]["environments"]["prod"]["enabled"], true);
+        assert_eq!(events[0]["environments"]["prod"]["enabled"], false);
         assert_eq!(
             events[0]["environments"]["prod"]["materialization"],
             "AWAITING"
@@ -1076,7 +1081,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabling_a_failed_env_records_and_disables_the_rule() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let (stream, update, _state) =
@@ -1112,7 +1117,7 @@ mod tests {
 
     #[tokio::test]
     async fn authorization_store_error_is_retryable_without_unauthorized_event() {
-        set_env();
+        let _env_guard = set_env();
         let store_error = mock!(aws_sdk_dynamodb::Client::get_item)
             .match_requests(|req| req.table_name() == Some("bindings"))
             .then_error(|| {
@@ -1139,7 +1144,7 @@ mod tests {
 
     #[tokio::test]
     async fn coverage_read_failure_before_a_rule_call_returns_the_record() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let (stream, update, _state) = stateful_stream_rules(active_stream_item());
@@ -1181,7 +1186,7 @@ mod tests {
 
     #[tokio::test]
     async fn final_receive_emits_retries_exhausted_before_batch_failure() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let (stream, update, _state) = stateful_stream_rules(active_stream_item());
@@ -1219,8 +1224,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn receive_below_the_configured_limit_does_not_emit_retries_exhausted() {
+        let _env_guard = set_env();
+        std::env::set_var("SUBSCRIPTIONS_MAX_RECEIVE_COUNT", "4");
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let (stream, update, _state) = stateful_stream_rules(active_stream_item());
+        let (covered, coverage_error) = sequenced_coverage_rules(Err(()));
+        let (put_events, events) = capture_put_events();
+        let c = clients(
+            &[
+                &binding,
+                &checkout,
+                &stream,
+                &covered,
+                &coverage_error,
+                &update,
+            ],
+            &[&put_events],
+            &[],
+        );
+        let mut rec = record(
+            "msg-non-final-receive",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+        rec["attributes"]["ApproximateReceiveCount"] = json!("3");
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(
+            result["batchItemFailures"],
+            json!([{"itemIdentifier": "msg-non-final-receive"}])
+        );
+        assert_eq!(update.num_calls(), 0);
+        assert!(events.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
     async fn equal_time_redelivery_reapplies_the_rule_without_writing() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let item = with_fence(
@@ -1257,7 +1299,7 @@ mod tests {
 
     #[tokio::test]
     async fn already_stored_value_still_writes_a_newer_fence() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let (stream, update, state) =
@@ -1292,7 +1334,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_message_is_superseded_by_a_fence_and_applies_stored_state() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let item = with_fence(active_stream_item(), "prod", 1_700_000_000_000);
@@ -1329,7 +1371,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_message_without_a_fence_commits_without_a_fence() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let (stream, update, state) = stateful_stream_rules(active_stream_item());
@@ -1366,7 +1408,7 @@ mod tests {
 
     #[tokio::test]
     async fn superseded_enable_without_coverage_reports_not_entitled() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let item = with_fence(
@@ -1403,7 +1445,7 @@ mod tests {
 
     #[tokio::test]
     async fn multi_environment_success_omits_the_superseded_environment() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let mut item = with_fence(active_stream_item(), "prod", 1_700_000_000_001);
@@ -1443,7 +1485,7 @@ mod tests {
 
     #[tokio::test]
     async fn revocation_during_phase_two_reports_effective_disabled_state() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let (stream, update, state) = stateful_stream_rules(active_stream_item());
@@ -1487,7 +1529,7 @@ mod tests {
 
     #[tokio::test]
     async fn superseded_environment_without_a_rule_makes_no_rule_call() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let item = with_fence(
@@ -1521,7 +1563,7 @@ mod tests {
 
     #[tokio::test]
     async fn rematerialize_function_error_is_retryable_without_a_rule_call() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let (stream, update, _state) =
@@ -1558,7 +1600,7 @@ mod tests {
     }
     #[tokio::test]
     async fn strong_stream_read_failure_before_a_rule_call_is_retryable() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let stream_error = mock!(aws_sdk_dynamodb::Client::get_item)
@@ -1595,7 +1637,7 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_disable_rule_failure_is_retryable() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let (stream, update, _state) = stateful_stream_rules(active_stream_item());
@@ -1684,7 +1726,7 @@ mod tests {
     }
     #[tokio::test]
     async fn mismatched_consumer_domain_is_rejected_deterministically() {
-        set_env();
+        let _env_guard = set_env();
         let put_events = put_events_rule();
         let c = clients(&[], &[&put_events], &[]);
         let body = json!({
@@ -1707,7 +1749,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribe_with_binding_starts_removal_workflow() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let stream = active_stream_rule();
         let producer = domain_rule("orders");
@@ -1731,7 +1773,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribe_covers_producer_envs_missing_from_the_record() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         // The record only ever captured prod (e.g. a crash orphaned dev's
         // rule); the producer domain still lists dev and prod.
@@ -1778,7 +1820,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribe_without_binding_is_denied() {
-        set_env();
+        let _env_guard = set_env();
         let no_binding = no_binding_rule();
         let put_events = put_events_rule();
         let start = start_execution_rule();
@@ -1800,7 +1842,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_with_prefix_entitlement_starts_workflow() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let orders = domain_rule("orders");
         let checkout = domain_rule("checkout");
@@ -1832,7 +1874,7 @@ mod tests {
 
     #[tokio::test]
     async fn self_subscription_needs_no_entitlement() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("orders");
         let orders = domain_rule("orders");
         let no_stream = empty_stream_rule();
@@ -1862,7 +1904,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_subscribe_is_idempotent_and_starts_no_workflow() {
-        set_env();
+        let _env_guard = set_env();
         let binding = binding_rule("checkout");
         let orders = domain_rule("orders");
         let checkout = domain_rule("checkout");

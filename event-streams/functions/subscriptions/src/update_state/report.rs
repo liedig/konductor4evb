@@ -109,10 +109,12 @@ mod tests {
             (RematerializedStatus::AwaitingPromotion, "AWAITING"),
             (RematerializedStatus::Failed, "FAILED"),
         ] {
-            assert_eq!(
-                environment_outcome(TransitionOutcome::Rematerialized { status }),
-                Some(json!({"enabled": true, "materialization": wire}))
-            );
+            for enabled in [false, true] {
+                assert_eq!(
+                    environment_outcome(TransitionOutcome::Rematerialized { status, enabled }),
+                    Some(json!({"enabled": enabled, "materialization": wire}))
+                );
+            }
         }
         assert_eq!(
             environment_outcome(TransitionOutcome::Superseded { enabled: true }),
