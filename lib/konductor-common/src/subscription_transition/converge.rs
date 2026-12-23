@@ -386,11 +386,100 @@ async fn converge_rules(
     }
 }
 
+const REMATERIALIZE_HEADROOM: Duration = Duration::from_secs(19);
+
+async fn rematerialize_failed<R: Rematerializer>(
+    ctx: &TransitionContext<'_>,
+    rematerializer: &R,
+    update: Option<UpdateIntent>,
+    snapshot: Snapshot,
+    coverage: Coverage,
+    kind: CommitKind,
+    attempts: u32,
+    remaining: RemainingTime<'_>,
+) -> Result<TransitionOutcome, ControlPlaneError> {
+    let available = remaining();
+    if available < REMATERIALIZE_HEADROOM {
+        return Err(deadline(ctx));
+    }
+    let timeout = available.saturating_sub(RESERVED_SLICE);
+    let environment = snapshot
+        .stream
+        .environments
+        .get(ctx.environment)
+        .ok_or_else(|| ControlPlaneError::RematerializationFailed {
+            environment: ctx.environment.to_string(),
+        })?;
+    let request = super::RematerializeRequest {
+        producer_domain: snapshot.stream.producer_domain.clone(),
+        consumer_domain: snapshot.stream.consumer_domain.clone(),
+        source: snapshot.stream.source.clone(),
+        detail_type: snapshot.stream.detail_type.clone(),
+        schema_name: snapshot.stream.schema_name.clone(),
+        rule_name: environment.rule_name.clone(),
+        environment: ctx.environment.to_string(),
+        enabled: false,
+        trigger_id: ctx.trigger_id.to_string(),
+        deadline_epoch_ms: chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_add(i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX)),
+    };
+    if rematerializer.rematerialize(request, timeout).await.is_err() {
+        log_outcome(
+            ctx,
+            Producer::Update,
+            attempts,
+            "rematerialization_failed",
+            update,
+            None,
+        );
+        return Err(ControlPlaneError::RematerializationFailed {
+            environment: ctx.environment.to_string(),
+        });
+    }
+
+    let snapshot = commit::read_snapshot(ctx, true).await?;
+    let coverage = read_coverage(ctx.ddb, ctx.entitlements_table, &snapshot.stream).await?;
+    let environment = snapshot
+        .stream
+        .environments
+        .get(ctx.environment)
+        .ok_or_else(|| ControlPlaneError::RematerializationFailed {
+            environment: ctx.environment.to_string(),
+        })?;
+    match environment.status {
+        StreamStatus::Active if coverage == Coverage::Uncovered => {
+            Ok(successful_outcome(kind, false))
+        }
+        StreamStatus::Active => {
+            converge_rules(
+                ctx,
+                Producer::Update,
+                update,
+                snapshot,
+                coverage,
+                kind,
+                attempts,
+                remaining,
+            )
+            .await
+        }
+        StreamStatus::AwaitingPromotion => Ok(TransitionOutcome::Rematerialized {
+            status: super::RematerializedStatus::AwaitingPromotion,
+        }),
+        StreamStatus::Failed => Ok(TransitionOutcome::Rematerialized {
+            status: super::RematerializedStatus::Failed,
+        }),
+        _ => Err(ControlPlaneError::RematerializationFailed {
+            environment: ctx.environment.to_string(),
+        }),
+    }
+}
 pub(super) async fn reconcile<R: Rematerializer>(
     ctx: &TransitionContext<'_>,
     producer: Producer,
     update: Option<UpdateIntent>,
-    _rematerializer: &R,
+    rematerializer: &R,
     remaining: RemainingTime<'_>,
 ) -> Result<TransitionOutcome, ControlPlaneError> {
     let mut attempts = 0;
@@ -444,6 +533,22 @@ pub(super) async fn reconcile<R: Rematerializer>(
     }
     if !commit::has_rule(environment.status) {
         return Ok(successful_outcome(kind, environment.enabled));
+    }
+    if environment.status == StreamStatus::Failed
+        && update.is_some_and(|intent| intent.requested)
+        && matches!(kind, CommitKind::Committed | CommitKind::AlreadyDesired)
+    {
+        return rematerialize_failed(
+            ctx,
+            rematerializer,
+            update,
+            snapshot,
+            coverage,
+            kind,
+            attempts,
+            remaining,
+        )
+        .await;
     }
     converge_rules(
         ctx,
