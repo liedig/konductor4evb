@@ -1,4 +1,4 @@
-.PHONY: help build test check sdk-generate sdk-generate-check sdk-build sdk-check sdk-test docs-serve smoke smoke-subscription validate-config deploy deploy-core deploy-notifications deploy-trust teardown-core teardown-notifications teardown-trust teardown-domain list-domains list-schemas list-subscriptions web-dev deploy-web clean
+.PHONY: help build test check sdk-generate sdk-generate-check sdk-build sdk-check sdk-test docs-serve smoke smoke-subscription validate-config reservation-rollout deploy deploy-core deploy-notifications deploy-trust teardown-core teardown-notifications teardown-trust teardown-domain list-domains list-schemas list-subscriptions web-dev deploy-web clean
 
 export AWS_LC_SYS_NO_JITTER_ENTROPY := 1
 
@@ -33,7 +33,7 @@ help: ## Show this help message
 	@printf "\n  $(BOLD)Docs$(RESET)\n"
 	@awk 'BEGIN {FS = ":.*?## "} /^(docs-serve):.*## / {printf "    $(GREEN)%-22s$(RESET) %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 	@printf "\n  $(BOLD)Deploy$(RESET)\n"
-	@awk 'BEGIN {FS = ":.*?## "} /^(validate-config|deploy|deploy-core|deploy-notifications|deploy-trust):.*## / {printf "    $(GREEN)%-22s$(RESET) %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*?## "} /^(validate-config|reservation-rollout|deploy|deploy-core|deploy-notifications|deploy-trust):.*## / {printf "    $(GREEN)%-22s$(RESET) %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 	@printf "\n  $(BOLD)Teardown$(RESET)\n"
 	@awk 'BEGIN {FS = ":.*?## "} /^(teardown-.+):.*## / {printf "    $(YELLOW)%-22s$(RESET) %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 	@printf "\n  $(BOLD)Smoke Test$(RESET) $(DIM)(manual — never run by deploy or CI)$(RESET)\n"
@@ -327,10 +327,19 @@ deploy: build deploy-core ## Build then deploy the core stack
 validate-config: ## Validate konductor-platform.toml against the configuration contract
 	@python3 scripts/validate-config.py --region $(AWS_REGION) $(PLATFORM_PROFILE_OPTION)
 
+MODE ?= upgrade
+ROLLOUT_MAKE := $(MAKE)
+ROLLOUT_MAKE_SHELL := $(subst ','\'',$(ROLLOUT_MAKE))
+reservation-rollout: ## Release reservations, verify, then deploy with one profile and Region (MODE=upgrade|rollback)
+	@AWS_REGION="$(AWS_REGION)" AWS_DEFAULT_REGION="$(AWS_REGION)" \
+	AWS_PROFILE="$(PLATFORM_PROFILE)" \
+	MAKE='$(ROLLOUT_MAKE_SHELL)' \
+	./scripts/reservation-rollout.sh "$(MODE)"
+
 deploy-core: build ## Deploy the Konductor core stack (validates konductor-platform.toml, builds, deploys)
 	@set -euo pipefail; \
 	OVERRIDES=$$(python3 scripts/validate-config.py --region $(AWS_REGION) $(PLATFORM_PROFILE_OPTION) --render); \
-	sam deploy --config-file samconfig-core.toml --region $(AWS_REGION) $(PLATFORM_PROFILE_OPTION) --parameter-overrides "$$OVERRIDES"
+	sam deploy --config-file samconfig-core.toml --region $(AWS_REGION) $(PLATFORM_PROFILE_OPTION) --parameter-overrides "$$OVERRIDES" --no-fail-on-empty-changeset
 
 deploy-notifications: ## Deploy the notifications stack (SES identities)
 ifndef NOTIFICATION_SENDER_EMAIL

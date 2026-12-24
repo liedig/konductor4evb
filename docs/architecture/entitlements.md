@@ -37,5 +37,6 @@ The **scope pattern** is a single additive grammar reused by coverage checks, su
 ## Related topics
 
 - [Subscription materialization](subscriptions.md)
+- [Entitlement revocation operations](../operations/entitlement-revocation.md)
 - [Access administration](../operations/access-administration.md#bootstrapping-role-bindings)
 - [Entitlement decision](../decisions/add-subscriber-entitlements.md)

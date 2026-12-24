@@ -103,6 +103,7 @@ nav:
           - Troubleshoot installation: operations/installation-troubleshooting.md
       - Operate and recover:
           - Domain recovery and cleanup: operations/domain-recovery.md
+          - Entitlement revocation and recovery: operations/entitlement-revocation.md
           - Metadata rollout: operations/metadata-rollout.md
           - Schema promotion: operations/schema-promotion.md
           - System event recovery: operations/system-events.md
@@ -118,6 +119,7 @@ nav:
       - Cross-account trust: architecture/cross-account-trust.md
       - Identity and authorization: architecture/authorization.md
       - Entitlements: architecture/entitlements.md
+      - Subscription transition protocol: architecture/revocation-transition-protocol/design.md
       - Publish validation: architecture/publish-validation.md
       - Schemas: architecture/schemas.md
       - Platform metadata: architecture/metadata.md

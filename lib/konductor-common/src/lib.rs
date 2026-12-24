@@ -1,4 +1,6 @@
 pub mod api;
+pub mod backoff;
+pub mod domain_liveness;
 pub mod domain_scope;
 pub mod dynamodb;
 pub mod entitlement;
@@ -25,5 +27,6 @@ pub mod ses;
 pub mod streams;
 pub mod streams_db;
 pub mod subscription_resource;
+pub mod subscription_transition;
 pub mod system_events;
 pub mod tags;

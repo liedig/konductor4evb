@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use crate::dynamodb::{get_s, s};
 use crate::streams::{EnvStream, EventStream, StreamStatus, REMOVED_RETENTION_DAYS};
 
+pub mod materialize;
+
 pub const PK: &str = "producerDomain";
 pub const SK: &str = "schemaConsumer";
 pub const BY_CONSUMER_INDEX: &str = "by-consumer";
@@ -176,10 +178,8 @@ pub async fn put_stream(
     Ok(())
 }
 
-/// Presence-scoped per-env merge: writes only `environments.<env>` plus
-/// `updatedAt`, so environments materialized concurrently by separate
-/// workflow map iterations never clobber each other. The entry replaces the
-/// whole sub-map, clearing any stale `errorDetail` on success.
+/// Merges one materialized environment, preserving `enabled` on an existing
+/// entry and returning that stored value for stale-rule correction.
 pub async fn merge_env_stream(
     ddb: &aws_sdk_dynamodb::Client,
     table: &str,
@@ -188,19 +188,17 @@ pub async fn merge_env_stream(
     consumer_domain: &str,
     environment: &str,
     entry: &EnvStream,
-) -> Result<()> {
-    ddb.update_item()
-        .table_name(table)
-        .key(PK, s(producer_domain))
-        .key(SK, s(&EventStream::sort_key(schema_name, consumer_domain)))
-        .update_expression("SET environments.#env = :entry, updatedAt = :now")
-        .expression_attribute_names("#env", environment)
-        .expression_attribute_values(":entry", env_stream_to_attr(entry))
-        .expression_attribute_values(":now", s(&Utc::now().to_rfc3339()))
-        .send()
-        .await
-        .context("failed to merge per-environment stream entry")?;
-    Ok(())
+) -> Result<Option<bool>> {
+    materialize::merge_env_stream(
+        ddb,
+        table,
+        producer_domain,
+        schema_name,
+        consumer_domain,
+        environment,
+        entry,
+    )
+    .await
 }
 
 pub async fn get_stream(
@@ -587,6 +585,25 @@ mod tests {
     }
 
     #[test]
+    fn item_to_stream_ignores_valid_and_malformed_command_fences() {
+        let expected = stream_to_item(&sample_stream());
+        for value in [
+            AttributeValue::N("1700000001000".to_string()),
+            AttributeValue::S("not-an-epoch".to_string()),
+        ] {
+            let mut item = expected.clone();
+            item.insert(
+                "stateCommandAt".to_string(),
+                AttributeValue::M(HashMap::from([("dev".to_string(), value)])),
+            );
+
+            let restored = item_to_stream(&item).unwrap();
+
+            assert_eq!(stream_to_item(&restored), expected);
+        }
+    }
+
+    #[test]
     fn item_carries_census_friendly_keys() {
         let item = stream_to_item(&sample_stream());
         assert_eq!(item[PK].as_s().unwrap(), "orders");
@@ -624,53 +641,5 @@ mod tests {
         let mut item = stream_to_item(&sample_stream());
         item.remove("schemaName");
         assert!(item_to_stream(&item).is_none());
-    }
-
-    #[tokio::test]
-    async fn merge_env_stream_updates_only_the_named_env_and_timestamp() {
-        use aws_sdk_dynamodb::operation::update_item::UpdateItemOutput;
-        use aws_smithy_mocks::{mock, mock_client};
-
-        let merge_rule = mock!(aws_sdk_dynamodb::Client::update_item)
-            .match_requests(|req| {
-                req.update_expression() == Some("SET environments.#env = :entry, updatedAt = :now")
-                    && req
-                        .expression_attribute_names()
-                        .and_then(|names| names.get("#env"))
-                        .map(String::as_str)
-                        == Some("staging")
-                    && req
-                        .expression_attribute_values()
-                        .and_then(|v| v.get(":entry"))
-                        .and_then(|v| v.as_m().ok())
-                        .and_then(|m| m.get("status"))
-                        .and_then(|v| v.as_s().ok())
-                        .map(String::as_str)
-                        == Some("AWAITING_PROMOTION")
-            })
-            .then_output(|| UpdateItemOutput::builder().build());
-        let ddb = mock_client!(aws_sdk_dynamodb, &[&merge_rule]);
-
-        let entry = EnvStream {
-            pinned_version: None,
-            rule_name: "checkout-OrderNotification".to_string(),
-            rule_arn: None,
-            enabled: true,
-            status: StreamStatus::AwaitingPromotion,
-            error_detail: None,
-        };
-        merge_env_stream(
-            &ddb,
-            "konductor-event-streams",
-            "orders",
-            "acme-orders@OrderNotification",
-            "checkout",
-            "staging",
-            &entry,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(merge_rule.num_calls(), 1);
     }
 }

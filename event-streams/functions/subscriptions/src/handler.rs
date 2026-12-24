@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use lambda_runtime::{Error, LambdaEvent};
 use serde_json::{json, Value};
 use std::env;
+use std::time::Duration;
 
 use crate::subscribe;
 use crate::unsubscribe;
@@ -12,6 +13,9 @@ use konductor_common::grant_engine::DynamoGrantEngine;
 use konductor_common::grant_store::BindingStore;
 use konductor_common::principal::TrustedPrincipal;
 use konductor_common::principal_context::sqs_attribute_map;
+use konductor_common::subscription_transition::sdk::{
+    transition_retry_config, transition_timeout_config,
+};
 
 pub struct Clients {
     pub ddb: aws_sdk_dynamodb::Client,
@@ -22,9 +26,18 @@ pub struct Clients {
 
 impl Clients {
     pub fn new(config: &aws_config::SdkConfig) -> Self {
+        let ddb = aws_sdk_dynamodb::config::Builder::from(config)
+            .retry_config(transition_retry_config())
+            .timeout_config(transition_timeout_config())
+            .build();
+        let eb = aws_sdk_eventbridge::config::Builder::from(config)
+            .retry_config(transition_retry_config())
+            .timeout_config(transition_timeout_config())
+            .build();
+
         Self {
-            ddb: aws_sdk_dynamodb::Client::new(config),
-            eb: aws_sdk_eventbridge::Client::new(config),
+            ddb: aws_sdk_dynamodb::Client::from_conf(ddb),
+            eb: aws_sdk_eventbridge::Client::from_conf(eb),
             sfn: aws_sdk_sfn::Client::new(config),
             lambda: aws_sdk_lambda::Client::new(config),
         }
@@ -32,6 +45,12 @@ impl Clients {
 }
 
 pub async fn handle(clients: &Clients, event: LambdaEvent<Value>) -> Result<Value, Error> {
+    let deadline_ms = event.context.deadline;
+    let remaining = || {
+        Duration::from_millis(
+            deadline_ms.saturating_sub(chrono::Utc::now().timestamp_millis().max(0) as u64),
+        )
+    };
     let records = event
         .payload
         .get("Records")
@@ -46,7 +65,7 @@ pub async fn handle(clients: &Clients, event: LambdaEvent<Value>) -> Result<Valu
             continue;
         };
 
-        if let Err(e) = process_record(clients, record, message_id).await {
+        if let Err(e) = process_record(clients, record, message_id, &remaining).await {
             tracing::error!(error = %e, message_id, "record processing failed; reporting for retry");
             batch_item_failures.push(json!({ "itemIdentifier": message_id }));
         }
@@ -55,7 +74,12 @@ pub async fn handle(clients: &Clients, event: LambdaEvent<Value>) -> Result<Valu
     Ok(json!({ "batchItemFailures": batch_item_failures }))
 }
 
-async fn process_record(clients: &Clients, record: &Value, message_id: &str) -> Result<()> {
+async fn process_record(
+    clients: &Clients,
+    record: &Value,
+    message_id: &str,
+    remaining: konductor_common::subscription_transition::RemainingTime<'_>,
+) -> Result<()> {
     let http_method = record
         .get("messageAttributes")
         .and_then(|a| a.get("HttpMethod"))
@@ -96,7 +120,16 @@ async fn process_record(clients: &Clients, record: &Value, message_id: &str) -> 
         ("POST", "/subscriptions/state") => {
             let message: update_state::UpdateStateMessage =
                 serde_json::from_str(body_str).context("invalid UpdateStateMessage")?;
-            update_state::handle(clients, &authorizer, &message, &principal).await
+            update_state::handle(
+                clients,
+                &authorizer,
+                record,
+                &message,
+                &principal,
+                message_id,
+                remaining,
+            )
+            .await
         }
         ("DELETE", "/subscriptions/{subscriptionId}") => {
             let message: unsubscribe::UnsubscribeMessage =
@@ -116,11 +149,14 @@ async fn process_record(clients: &Clients, record: &Value, message_id: &str) -> 
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
     use aws_sdk_dynamodb::operation::put_item::PutItemOutput;
-    use aws_sdk_dynamodb::operation::query::QueryOutput;
+    use aws_sdk_dynamodb::operation::query::{QueryError, QueryOutput};
     use aws_sdk_dynamodb::operation::update_item::UpdateItemOutput;
+    use aws_sdk_dynamodb::types::error::ResourceNotFoundException;
     use aws_sdk_dynamodb::types::AttributeValue;
     use aws_sdk_eventbridge::operation::disable_rule::DisableRuleOutput;
     use aws_sdk_eventbridge::operation::enable_rule::EnableRuleOutput;
@@ -140,15 +176,94 @@ mod tests {
     use konductor_common::streams::{EnvStream, EventStream, StreamStatus};
     use konductor_common::streams_db::stream_to_item;
 
+    #[derive(Debug, Clone)]
+    struct StalledHttpClient {
+        inner: aws_sdk_dynamodb::config::SharedHttpClient,
+    }
+
+    impl StalledHttpClient {
+        fn new() -> Self {
+            Self {
+                inner: aws_smithy_mocks::create_mock_http_client(),
+            }
+        }
+    }
+
+    impl aws_smithy_runtime_api::client::http::HttpClient for StalledHttpClient {
+        fn http_connector(
+            &self,
+            settings: &aws_smithy_runtime_api::client::http::HttpConnectorSettings,
+            components: &aws_smithy_runtime_api::client::runtime_components::RuntimeComponents,
+        ) -> aws_smithy_runtime_api::client::http::SharedHttpConnector {
+            aws_smithy_runtime_api::client::http::SharedHttpConnector::new(StalledConnector {
+                inner: self.inner.http_connector(settings, components),
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct StalledConnector {
+        inner: aws_smithy_runtime_api::client::http::SharedHttpConnector,
+    }
+
+    impl aws_smithy_runtime_api::client::http::HttpConnector for StalledConnector {
+        fn call(
+            &self,
+            request: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+        ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+            let inner = self.inner.clone();
+            aws_smithy_runtime_api::client::http::HttpConnectorFuture::new(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                inner.call(request).await
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clients_bound_stalled_dynamodb_calls_to_the_transition_timeout() {
+        let config = aws_config::SdkConfig::builder()
+            .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+            .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_dynamodb::config::SharedCredentialsProvider::new(
+                aws_sdk_dynamodb::config::Credentials::new("test", "test", None, None, "test"),
+            ))
+            .http_client(StalledHttpClient::new())
+            .build();
+        let clients = Clients::new(&config);
+        let started = tokio::time::Instant::now();
+
+        let result = clients
+            .ddb
+            .get_item()
+            .table_name("streams")
+            .key("PK", AttributeValue::S("orders".to_string()))
+            .send()
+            .await;
+
+        assert!(result.is_err());
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(3),
+            "returned before the operation timeout: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "waited beyond the operation timeout: {elapsed:?}"
+        );
+    }
     const ACCOUNT: &str = "111122223333";
 
-    fn set_env() {
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn set_env() -> tokio::sync::MutexGuard<'static, ()> {
+        let guard = ENV_LOCK.lock().await;
         std::env::set_var("DOMAINS_TABLE", "domains");
         std::env::set_var("EVENT_STREAMS_TABLE", "streams");
         std::env::set_var("KONDUKTOR_EVENT_BUS", "konductor-bus");
         std::env::set_var("ORGANIZATION", "acme");
         std::env::set_var("BINDINGS_TABLE", "bindings");
         std::env::set_var("ENTITLEMENTS_TABLE", "entitlements");
+        std::env::set_var("SUBSCRIPTIONS_MAX_RECEIVE_COUNT", "3");
         std::env::set_var(
             "ACTIVATE_SUBSCRIPTION_STATE_MACHINE_ARN",
             "arn:aws:states:us-east-1:123:stateMachine:activate",
@@ -161,6 +276,7 @@ mod tests {
             "MATERIALIZE_FUNCTION_ARN",
             "arn:aws:lambda:us-east-1:123:function:materialize",
         );
+        guard
     }
 
     fn iam_envelope(method: &str, route: &str) -> Value {
@@ -188,14 +304,24 @@ mod tests {
     }
 
     fn sqs_event(records: Vec<Value>) -> LambdaEvent<Value> {
-        LambdaEvent::new(json!({ "Records": records }), LambdaContext::default())
+        let mut context = LambdaContext::default();
+        context.deadline = (Utc::now() + chrono::Duration::seconds(30)).timestamp_millis() as u64;
+        LambdaEvent::new(json!({ "Records": records }), context)
     }
 
-    fn record(id: &str, attrs: Value, body: Value) -> Value {
+    fn record(id: &str, mut attrs: Value, body: Value) -> Value {
+        attrs["RequestTimeEpoch"] = json!({
+            "dataType": "String",
+            "stringValue": "1700000000000"
+        });
         json!({
             "messageId": id,
             "body": body.to_string(),
-            "messageAttributes": attrs
+            "messageAttributes": attrs,
+            "attributes": {
+                "SentTimestamp": "1700000001000",
+                "ApproximateReceiveCount": "1"
+            }
         })
     }
 
@@ -299,6 +425,42 @@ mod tests {
         stream_item_with_env(StreamStatus::Active, false)
     }
 
+    fn with_fence(
+        mut item: HashMap<String, AttributeValue>,
+        environment: &str,
+        command_at: i64,
+    ) -> HashMap<String, AttributeValue> {
+        item.insert(
+            "stateCommandAt".to_string(),
+            AttributeValue::M(HashMap::from([(
+                environment.to_string(),
+                AttributeValue::N(command_at.to_string()),
+            )])),
+        );
+        item
+    }
+
+    fn add_environment(
+        item: &mut HashMap<String, AttributeValue>,
+        environment: &str,
+        status: StreamStatus,
+        enabled: bool,
+    ) {
+        let mut environments = item["environments"].as_m().unwrap().clone();
+        environments.insert(
+            environment.to_string(),
+            konductor_common::streams_db::env_stream_to_attr(&EnvStream {
+                pinned_version: None,
+                rule_name: format!("checkout-{environment}-OrderNotification"),
+                rule_arn: None,
+                enabled,
+                status,
+                error_detail: None,
+            }),
+        );
+        item.insert("environments".to_string(), AttributeValue::M(environments));
+    }
+
     fn stream_rule(item: HashMap<String, AttributeValue>) -> Rule {
         mock!(aws_sdk_dynamodb::Client::get_item)
             .match_requests(|req| {
@@ -317,24 +479,55 @@ mod tests {
         stream_rule(active_stream_item())
     }
 
-    fn set_env_enabled_rule(env: &'static str, enabled: bool) -> Rule {
-        mock!(aws_sdk_dynamodb::Client::update_item)
-            .match_requests(move |req| {
-                req.update_expression()
-                    .is_some_and(|e| e.contains("environments.#env.enabled"))
-                    && req
-                        .expression_attribute_names()
-                        .and_then(|names| names.get("#env"))
-                        .map(String::as_str)
-                        == Some(env)
-                    && req
-                        .expression_attribute_values()
-                        .and_then(|v| v.get(":enabled"))
-                        .and_then(|v| v.as_bool().ok())
-                        .copied()
-                        == Some(enabled)
+    fn stateful_stream_rules(
+        item: HashMap<String, AttributeValue>,
+    ) -> (Rule, Rule, Arc<Mutex<HashMap<String, AttributeValue>>>) {
+        let state = Arc::new(Mutex::new(item));
+        let read_state = state.clone();
+        let read = mock!(aws_sdk_dynamodb::Client::get_item)
+            .match_requests(|req| {
+                req.key()
+                    .map(|key| key.contains_key("producerDomain"))
+                    .unwrap_or(false)
             })
-            .then_output(|| UpdateItemOutput::builder().build())
+            .then_output(move || {
+                GetItemOutput::builder()
+                    .set_item(Some(read_state.lock().unwrap().clone()))
+                    .build()
+            });
+        let write_state = state.clone();
+        let write = mock!(aws_sdk_dynamodb::Client::update_item)
+            .match_requests(move |req| {
+                if req.table_name() != Some("streams") {
+                    return false;
+                }
+                let mut item = write_state.lock().unwrap();
+                let values = req.expression_attribute_values().unwrap();
+                let version = values[":version"].as_s().unwrap();
+                assert_eq!(item["updatedAt"].as_s().unwrap(), version);
+                let environment = req.expression_attribute_names().unwrap()["#env"].clone();
+                let mut environments = item["environments"].as_m().unwrap().clone();
+                let mut entry = environments[&environment].as_m().unwrap().clone();
+                entry.insert("enabled".to_string(), values[":enabled"].clone());
+                environments.insert(environment.clone(), AttributeValue::M(entry));
+                item.insert("environments".to_string(), AttributeValue::M(environments));
+                item.insert("updatedAt".to_string(), values[":now"].clone());
+                if let Some(map) = values.get(":map") {
+                    item.insert("stateCommandAt".to_string(), map.clone());
+                }
+                if let Some(time) = values.get(":time") {
+                    let mut fences = item
+                        .get("stateCommandAt")
+                        .and_then(|value| value.as_m().ok())
+                        .cloned()
+                        .unwrap_or_default();
+                    fences.insert(environment, time.clone());
+                    item.insert("stateCommandAt".to_string(), AttributeValue::M(fences));
+                }
+                true
+            })
+            .then_output(|| UpdateItemOutput::builder().build());
+        (read, write, state)
     }
 
     fn entitlements_rule(covering: bool) -> Rule {
@@ -371,7 +564,13 @@ mod tests {
     }
 
     fn put_stream_rule() -> Rule {
-        mock!(aws_sdk_dynamodb::Client::put_item).then_output(|| PutItemOutput::builder().build())
+        mock!(aws_sdk_dynamodb::Client::put_item)
+            .match_requests(|request| {
+                request
+                    .item()
+                    .is_some_and(|item| !item.contains_key("stateCommandAt"))
+            })
+            .then_output(|| PutItemOutput::builder().build())
     }
 
     fn update_rule() -> Rule {
@@ -382,6 +581,24 @@ mod tests {
     fn put_events_rule() -> Rule {
         mock!(aws_sdk_eventbridge::Client::put_events)
             .then_output(|| PutEventsOutput::builder().build())
+    }
+
+    fn capture_put_events() -> (Rule, Arc<Mutex<Vec<Value>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let rule = mock!(aws_sdk_eventbridge::Client::put_events)
+            .match_requests(move |request| {
+                let details = request
+                    .entries()
+                    .iter()
+                    .filter_map(|entry| entry.detail())
+                    .map(|detail| serde_json::from_str(detail).unwrap())
+                    .collect::<Vec<Value>>();
+                captured.lock().unwrap().extend(details);
+                true
+            })
+            .then_output(|| PutEventsOutput::builder().build());
+        (rule, events)
     }
 
     fn start_execution_rule() -> Rule {
@@ -412,6 +629,68 @@ mod tests {
         }
     }
 
+    fn sequenced_coverage_rules(second: Result<bool, ()>) -> (Rule, Rule) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first_calls = calls.clone();
+        let first = mock!(aws_sdk_dynamodb::Client::query)
+            .match_requests(move |req| {
+                req.table_name() == Some("entitlements")
+                    && first_calls.fetch_add(1, Ordering::SeqCst) == 0
+            })
+            .then_output(|| {
+                let entitlement = Entitlement::new(
+                    "checkout",
+                    "orders",
+                    ScopePattern::new("*").unwrap(),
+                    Utc::now(),
+                    "test",
+                )
+                .unwrap();
+                QueryOutput::builder()
+                    .set_items(Some(vec![entitlement_to_item(&entitlement)]))
+                    .build()
+            });
+        let second = match second {
+            Ok(covered) => mock!(aws_sdk_dynamodb::Client::query)
+                .match_requests(|req| req.table_name() == Some("entitlements"))
+                .then_output(move || {
+                    if covered {
+                        let entitlement = Entitlement::new(
+                            "checkout",
+                            "orders",
+                            ScopePattern::new("*").unwrap(),
+                            Utc::now(),
+                            "test",
+                        )
+                        .unwrap();
+                        QueryOutput::builder()
+                            .set_items(Some(vec![entitlement_to_item(&entitlement)]))
+                            .build()
+                    } else {
+                        QueryOutput::builder().build()
+                    }
+                }),
+            Err(()) => mock!(aws_sdk_dynamodb::Client::query)
+                .match_requests(|req| req.table_name() == Some("entitlements"))
+                .then_error(|| {
+                    QueryError::ResourceNotFoundException(
+                        ResourceNotFoundException::builder().build(),
+                    )
+                }),
+        };
+        (first, second)
+    }
+
+    fn update_body(environments: Value) -> Value {
+        json!({
+            "body": {
+                "subscriptionId": "checkout.orders.OrderNotification",
+                "consumerDomain": "checkout",
+                "environments": environments
+            }
+        })
+    }
+
     fn subscribe_body() -> Value {
         json!({
             "body": {
@@ -424,7 +703,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_command_is_reported_as_item_failure() {
-        set_env();
+        let _env_guard = set_env().await;
         let c = clients(&[], &[&put_events_rule()], &[]);
         let rec = record(
             "msg-1",
@@ -442,7 +721,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_route_is_reported_as_item_failure() {
-        set_env();
+        let _env_guard = set_env().await;
         let c = clients(&[], &[&put_events_rule()], &[]);
         let rec = record(
             "msg-2",
@@ -460,7 +739,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_body_is_reported_as_item_failure() {
-        set_env();
+        let _env_guard = set_env().await;
         let c = clients(&[], &[&put_events_rule()], &[]);
         let rec = json!({
             "messageId": "msg-bad",
@@ -478,7 +757,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_without_binding_is_denied_without_retry() {
-        set_env();
+        let _env_guard = set_env().await;
         let c = clients(&[&no_binding_rule()], &[&put_events_rule()], &[]);
         let rec = record(
             "msg-deny",
@@ -493,7 +772,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_with_binding_and_entitlement_starts_workflow() {
-        set_env();
+        let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
         let orders = domain_rule("orders");
         let checkout = domain_rule("checkout");
@@ -528,7 +807,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_without_entitlement_is_denied_before_workflow() {
-        set_env();
+        let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
         let no_stream = empty_stream_rule();
         let entitlements = entitlements_rule(false);
@@ -553,7 +832,7 @@ mod tests {
 
     #[tokio::test]
     async fn platform_admin_subscribes_without_binding_when_entitlement_covers() {
-        set_env();
+        let _env_guard = set_env().await;
         let no_binding = no_binding_rule();
         let orders = domain_rule("orders");
         let checkout = domain_rule("checkout");
@@ -587,8 +866,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_update_command_time_emits_failed_without_a_write() {
+        let _env_guard = set_env().await;
+        let (put_events, events) = capture_put_events();
+        let update = update_rule();
+        let enable = mock!(aws_sdk_eventbridge::Client::enable_rule)
+            .then_output(|| EnableRuleOutput::builder().build());
+        let c = clients(&[&update], &[&put_events, &enable], &[]);
+        let body = json!({
+            "body": {
+                "subscriptionId": "checkout.orders.OrderNotification",
+                "consumerDomain": "checkout",
+                "environments": { "prod": { "enabled": true } }
+            }
+        });
+        let mut rec = record(
+            "msg-invalid-time",
+            iam_envelope("POST", "/subscriptions/state"),
+            body,
+        );
+        rec["messageAttributes"]["RequestTimeEpoch"]["stringValue"] = json!("1700000006001");
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(result["batchItemFailures"], json!([]));
+        assert_eq!(update.num_calls(), 0);
+        assert_eq!(enable.num_calls(), 0);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0]["subscriptionId"],
+            "checkout.orders.OrderNotification"
+        );
+        assert_eq!(events[0]["reason"], "invalid command time");
+        assert!(events[0]["failedAt"].is_string());
+    }
+
+    #[tokio::test]
     async fn enable_without_entitlement_fails_deterministically() {
-        set_env();
+        let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
         let stream = active_stream_rule();
@@ -626,12 +942,11 @@ mod tests {
 
     #[tokio::test]
     async fn enable_with_binding_and_entitlement_flips_rule() {
-        set_env();
+        let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
-        let stream = active_stream_rule();
+        let (stream, update, state) = stateful_stream_rules(active_stream_item());
         let entitlements = entitlements_rule(true);
-        let update = update_rule();
         let put_events = put_events_rule();
         let enable = mock!(aws_sdk_eventbridge::Client::enable_rule)
             .then_output(|| EnableRuleOutput::builder().build());
@@ -657,21 +972,28 @@ mod tests {
 
         assert_eq!(result["batchItemFailures"], json!([]));
         assert_eq!(enable.num_calls(), 1);
+        assert_eq!(update.num_calls(), 1);
+        let item = state.lock().unwrap();
+        assert_eq!(
+            item["stateCommandAt"].as_m().unwrap()["prod"]
+                .as_n()
+                .unwrap(),
+            "1700000000000"
+        );
     }
 
     #[tokio::test]
-    async fn disable_needs_binding_only_not_entitlement() {
-        set_env();
+    async fn disable_needs_binding_only_for_authorization() {
+        let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
-        let stream = active_stream_rule();
-        let update = update_rule();
+        let (stream, update, _state) = stateful_stream_rules(active_stream_item());
+        let entitlements = entitlements_rule(true);
         let put_events = put_events_rule();
         let disable = mock!(aws_sdk_eventbridge::Client::disable_rule)
             .then_output(|| DisableRuleOutput::builder().build());
-        // No entitlement query rule at all: disable must never consult coverage.
         let c = clients(
-            &[&binding, &checkout, &stream, &update],
+            &[&binding, &checkout, &stream, &entitlements, &update],
             &[&put_events, &disable],
             &[],
         );
@@ -696,15 +1018,16 @@ mod tests {
 
     #[tokio::test]
     async fn pausing_an_awaiting_env_records_the_flag_without_eventbridge() {
-        set_env();
+        let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
-        let stream = stream_rule(stream_item_with_env(StreamStatus::AwaitingPromotion, true));
-        let update = set_env_enabled_rule("prod", false);
+        let (stream, update, _state) =
+            stateful_stream_rules(stream_item_with_env(StreamStatus::AwaitingPromotion, true));
+        let entitlements = entitlements_rule(true);
         let put_events = put_events_rule();
         // No enable/disable rule mocks: an awaiting env has no rule to flip.
         let c = clients(
-            &[&binding, &checkout, &stream, &update],
+            &[&binding, &checkout, &stream, &entitlements, &update],
             &[&put_events],
             &[],
         );
@@ -729,12 +1052,12 @@ mod tests {
 
     #[tokio::test]
     async fn resuming_an_awaiting_env_records_the_flag_without_materializing() {
-        set_env();
+        let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
-        let stream = stream_rule(stream_item_with_env(StreamStatus::AwaitingPromotion, false));
+        let (stream, update, _state) =
+            stateful_stream_rules(stream_item_with_env(StreamStatus::AwaitingPromotion, false));
         let entitlements = entitlements_rule(true);
-        let update = set_env_enabled_rule("prod", true);
         let put_events = put_events_rule();
         // No lambda mock: promotion-following extension, not this command,
         // materializes an awaiting env.
@@ -764,20 +1087,35 @@ mod tests {
 
     #[tokio::test]
     async fn enabling_a_failed_env_reinvokes_materialization() {
-        set_env();
+        let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
-        let stream = stream_rule(stream_item_with_env(StreamStatus::Failed, false));
+        let (stream, update, state) =
+            stateful_stream_rules(stream_item_with_env(StreamStatus::Failed, false));
         let entitlements = entitlements_rule(true);
+        let invoke_state = state.clone();
         let invoke = mock!(aws_sdk_lambda::Client::invoke)
-            .match_requests(|req| {
+            .match_requests(move |req| {
+                let mut item = invoke_state.lock().unwrap();
+                let mut environments = item["environments"].as_m().unwrap().clone();
+                let mut prod = environments["prod"].as_m().unwrap().clone();
+                prod.insert(
+                    "status".to_string(),
+                    s(StreamStatus::AwaitingPromotion.as_str()),
+                );
+                prod.insert("enabled".to_string(), AttributeValue::Bool(false));
+                environments.insert("prod".to_string(), AttributeValue::M(prod));
+                item.insert("environments".to_string(), AttributeValue::M(environments));
+                drop(item);
                 req.function_name() == Some("arn:aws:lambda:us-east-1:123:function:materialize")
                     && req
                         .payload()
                         .map(|b| {
-                            let text = String::from_utf8_lossy(b.as_ref()).into_owned();
-                            text.contains("\"environment\":\"prod\"")
-                                && text.contains("\"enabled\":true")
+                            let payload: Value = serde_json::from_slice(b.as_ref()).unwrap();
+                            payload["environment"] == "prod"
+                                && payload["enabled"] == false
+                                && payload["triggerId"] == "msg-heal-failed"
+                                && payload["deadlineEpochMs"].is_i64()
                         })
                         .unwrap_or(false)
             })
@@ -785,7 +1123,7 @@ mod tests {
                 InvokeOutput::builder()
                     .payload(Blob::new(
                         serde_json::to_vec(&json!({
-                            "status": "SUCCEEDED",
+                            "status": "AWAITING",
                             "environment": "prod",
                             "enabled": true,
                             "ruleName": "checkout-OrderNotification",
@@ -795,11 +1133,9 @@ mod tests {
                     ))
                     .build()
             });
-        let put_events = put_events_rule();
-        // No update_item rule: the materialize function merges the healed
-        // entry itself; the command must not also write it.
+        let (put_events, events) = capture_put_events();
         let c = clients_with_lambda(
-            &[&binding, &checkout, &stream, &entitlements],
+            &[&binding, &checkout, &stream, &entitlements, &update],
             &[&put_events],
             &[],
             &[&invoke],
@@ -821,19 +1157,29 @@ mod tests {
 
         assert_eq!(result["batchItemFailures"], json!([]));
         assert_eq!(invoke.num_calls(), 1);
+        assert_eq!(update.num_calls(), 1);
+        let events = events.lock().unwrap();
+        assert_eq!(events[0]["environments"]["prod"]["enabled"], false);
+        assert_eq!(
+            events[0]["environments"]["prod"]["materialization"],
+            "AWAITING"
+        );
     }
 
     #[tokio::test]
-    async fn disabling_a_failed_env_records_the_flag_only() {
-        set_env();
+    async fn disabling_a_failed_env_records_and_disables_the_rule() {
+        let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
         let checkout = domain_rule("checkout");
-        let stream = stream_rule(stream_item_with_env(StreamStatus::Failed, true));
-        let update = set_env_enabled_rule("prod", false);
+        let (stream, update, _state) =
+            stateful_stream_rules(stream_item_with_env(StreamStatus::Failed, true));
+        let entitlements = entitlements_rule(true);
         let put_events = put_events_rule();
+        let disable = mock!(aws_sdk_eventbridge::Client::disable_rule)
+            .then_output(|| DisableRuleOutput::builder().build());
         let c = clients(
-            &[&binding, &checkout, &stream, &update],
-            &[&put_events],
+            &[&binding, &checkout, &stream, &entitlements, &update],
+            &[&put_events, &disable],
             &[],
         );
         let body = json!({
@@ -853,11 +1199,650 @@ mod tests {
 
         assert_eq!(result["batchItemFailures"], json!([]));
         assert_eq!(update.num_calls(), 1);
+        assert_eq!(disable.num_calls(), 1);
     }
 
     #[tokio::test]
+    async fn authorization_store_error_is_retryable_without_unauthorized_event() {
+        let _env_guard = set_env().await;
+        let store_error = mock!(aws_sdk_dynamodb::Client::get_item)
+            .match_requests(|req| req.table_name() == Some("bindings"))
+            .then_error(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemError::ResourceNotFoundException(
+                    ResourceNotFoundException::builder().build(),
+                )
+            });
+        let (put_events, events) = capture_put_events();
+        let c = clients(&[&store_error], &[&put_events], &[]);
+        let rec = record(
+            "msg-auth-store-error",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(
+            result["batchItemFailures"],
+            json!([{"itemIdentifier": "msg-auth-store-error"}])
+        );
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn final_receive_authorization_store_error_emits_retries_exhausted_once() {
+        let _env_guard = set_env().await;
+        let store_error = mock!(aws_sdk_dynamodb::Client::get_item)
+            .match_requests(|req| req.table_name() == Some("bindings"))
+            .then_error(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemError::ResourceNotFoundException(
+                    ResourceNotFoundException::builder().build(),
+                )
+            });
+        let (put_events, events) = capture_put_events();
+        let c = clients(&[&store_error], &[&put_events], &[]);
+        let mut rec = record(
+            "msg-final-auth-store-error",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+        rec["attributes"]["ApproximateReceiveCount"] = json!("3");
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(
+            result["batchItemFailures"],
+            json!([{"itemIdentifier": "msg-final-auth-store-error"}])
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["reason"], "retries exhausted");
+    }
+    #[tokio::test]
+    async fn coverage_read_failure_before_a_rule_call_returns_the_record() {
+        let _env_guard = set_env().await;
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let (stream, update, _state) = stateful_stream_rules(active_stream_item());
+        let (covered, coverage_error) = sequenced_coverage_rules(Err(()));
+        let (put_events, events) = capture_put_events();
+        let enable = mock!(aws_sdk_eventbridge::Client::enable_rule)
+            .then_output(|| EnableRuleOutput::builder().build());
+        let disable = mock!(aws_sdk_eventbridge::Client::disable_rule)
+            .then_output(|| DisableRuleOutput::builder().build());
+        let c = clients(
+            &[
+                &binding,
+                &checkout,
+                &stream,
+                &covered,
+                &coverage_error,
+                &update,
+            ],
+            &[&put_events, &enable, &disable],
+            &[],
+        );
+        let rec = record(
+            "msg-coverage-error",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(
+            result["batchItemFailures"],
+            json!([{"itemIdentifier": "msg-coverage-error"}])
+        );
+        assert_eq!(update.num_calls(), 0);
+        assert_eq!(enable.num_calls(), 0);
+        assert_eq!(disable.num_calls(), 0);
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn final_receive_emits_retries_exhausted_before_batch_failure() {
+        let _env_guard = set_env().await;
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let (stream, update, _state) = stateful_stream_rules(active_stream_item());
+        let (covered, coverage_error) = sequenced_coverage_rules(Err(()));
+        let (put_events, events) = capture_put_events();
+        let c = clients(
+            &[
+                &binding,
+                &checkout,
+                &stream,
+                &covered,
+                &coverage_error,
+                &update,
+            ],
+            &[&put_events],
+            &[],
+        );
+        let mut rec = record(
+            "msg-final-receive",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+        rec["attributes"]["ApproximateReceiveCount"] = json!("3");
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(
+            result["batchItemFailures"],
+            json!([{"itemIdentifier": "msg-final-receive"}])
+        );
+        assert_eq!(update.num_calls(), 0);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["reason"], "retries exhausted");
+    }
+
+    #[tokio::test]
+    async fn receive_below_the_configured_limit_does_not_emit_retries_exhausted() {
+        let _env_guard = set_env().await;
+        std::env::set_var("SUBSCRIPTIONS_MAX_RECEIVE_COUNT", "4");
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let (stream, update, _state) = stateful_stream_rules(active_stream_item());
+        let (covered, coverage_error) = sequenced_coverage_rules(Err(()));
+        let (put_events, events) = capture_put_events();
+        let c = clients(
+            &[
+                &binding,
+                &checkout,
+                &stream,
+                &covered,
+                &coverage_error,
+                &update,
+            ],
+            &[&put_events],
+            &[],
+        );
+        let mut rec = record(
+            "msg-non-final-receive",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+        rec["attributes"]["ApproximateReceiveCount"] = json!("3");
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(
+            result["batchItemFailures"],
+            json!([{"itemIdentifier": "msg-non-final-receive"}])
+        );
+        assert_eq!(update.num_calls(), 0);
+        assert!(events.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn equal_time_redelivery_reapplies_the_rule_without_writing() {
+        let _env_guard = set_env().await;
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let item = with_fence(
+            stream_item_with_env(StreamStatus::Active, true),
+            "prod",
+            1_700_000_000_000,
+        );
+        let (stream, update, _state) = stateful_stream_rules(item);
+        let entitlements = entitlements_rule(true);
+        let (put_events, events) = capture_put_events();
+        let enable = mock!(aws_sdk_eventbridge::Client::enable_rule)
+            .then_output(|| EnableRuleOutput::builder().build());
+        let c = clients(
+            &[&binding, &checkout, &stream, &entitlements, &update],
+            &[&put_events, &enable],
+            &[],
+        );
+        let rec = record(
+            "msg-equal-redelivery",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(result["batchItemFailures"], json!([]));
+        assert_eq!(update.num_calls(), 0);
+        assert_eq!(enable.num_calls(), 1);
+        assert_eq!(
+            events.lock().unwrap()[0]["environments"]["prod"]["enabled"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn already_stored_value_still_writes_a_newer_fence() {
+        let _env_guard = set_env().await;
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let (stream, update, state) =
+            stateful_stream_rules(stream_item_with_env(StreamStatus::Active, true));
+        let entitlements = entitlements_rule(true);
+        let put_events = put_events_rule();
+        let enable = mock!(aws_sdk_eventbridge::Client::enable_rule)
+            .then_output(|| EnableRuleOutput::builder().build());
+        let c = clients(
+            &[&binding, &checkout, &stream, &entitlements, &update],
+            &[&put_events, &enable],
+            &[],
+        );
+        let rec = record(
+            "msg-already-stored",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(result["batchItemFailures"], json!([]));
+        assert_eq!(update.num_calls(), 1);
+        assert_eq!(enable.num_calls(), 1);
+        assert_eq!(
+            state.lock().unwrap()["stateCommandAt"].as_m().unwrap()["prod"]
+                .as_n()
+                .unwrap(),
+            "1700000000000"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_message_is_superseded_by_a_fence_and_applies_stored_state() {
+        let _env_guard = set_env().await;
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let item = with_fence(active_stream_item(), "prod", 1_700_000_000_000);
+        let (stream, update, _state) = stateful_stream_rules(item);
+        let entitlements = entitlements_rule(true);
+        let (put_events, events) = capture_put_events();
+        let disable = mock!(aws_sdk_eventbridge::Client::disable_rule)
+            .then_output(|| DisableRuleOutput::builder().build());
+        let c = clients(
+            &[&binding, &checkout, &stream, &entitlements, &update],
+            &[&put_events, &disable],
+            &[],
+        );
+        let mut rec = record(
+            "msg-legacy-superseded",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+        rec["messageAttributes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("RequestTimeEpoch");
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(result["batchItemFailures"], json!([]));
+        assert_eq!(update.num_calls(), 0);
+        assert_eq!(disable.num_calls(), 1);
+        assert_eq!(
+            events.lock().unwrap()[0]["reason"],
+            "superseded by a newer state change"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_message_without_a_fence_commits_without_a_fence() {
+        let _env_guard = set_env().await;
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let (stream, update, state) = stateful_stream_rules(active_stream_item());
+        let entitlements = entitlements_rule(true);
+        let (put_events, events) = capture_put_events();
+        let enable = mock!(aws_sdk_eventbridge::Client::enable_rule)
+            .then_output(|| EnableRuleOutput::builder().build());
+        let c = clients(
+            &[&binding, &checkout, &stream, &entitlements, &update],
+            &[&put_events, &enable],
+            &[],
+        );
+        let mut rec = record(
+            "msg-legacy-commit",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+        rec["messageAttributes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("RequestTimeEpoch");
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(result["batchItemFailures"], json!([]));
+        assert_eq!(update.num_calls(), 1);
+        assert_eq!(enable.num_calls(), 1);
+        assert!(!state.lock().unwrap().contains_key("stateCommandAt"));
+        assert_eq!(
+            events.lock().unwrap()[0]["environments"]["prod"]["enabled"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn superseded_enable_without_coverage_reports_not_entitled() {
+        let _env_guard = set_env().await;
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let item = with_fence(
+            stream_item_with_env(StreamStatus::Active, true),
+            "prod",
+            1_700_000_000_001,
+        );
+        let (stream, update, _state) = stateful_stream_rules(item);
+        let (covered, uncovered) = sequenced_coverage_rules(Ok(false));
+        let (put_events, events) = capture_put_events();
+        let disable = mock!(aws_sdk_eventbridge::Client::disable_rule)
+            .then_output(|| DisableRuleOutput::builder().build());
+        let c = clients(
+            &[&binding, &checkout, &stream, &covered, &uncovered, &update],
+            &[&put_events, &disable],
+            &[],
+        );
+        let rec = record(
+            "msg-superseded-uncovered",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(result["batchItemFailures"], json!([]));
+        assert_eq!(update.num_calls(), 0);
+        assert_eq!(disable.num_calls(), 1);
+        assert_eq!(
+            events.lock().unwrap()[0]["reason"],
+            "no covering entitlement for consumer 'checkout' on 'OrderNotification'"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_environment_success_omits_the_superseded_environment() {
+        let _env_guard = set_env().await;
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let mut item = with_fence(active_stream_item(), "prod", 1_700_000_000_001);
+        add_environment(&mut item, "dev", StreamStatus::Active, false);
+        let (stream, update, _state) = stateful_stream_rules(item);
+        let entitlements = entitlements_rule(true);
+        let (put_events, events) = capture_put_events();
+        let enable = mock!(aws_sdk_eventbridge::Client::enable_rule)
+            .match_requests(|req| req.name() == Some("checkout-dev-OrderNotification"))
+            .then_output(|| EnableRuleOutput::builder().build());
+        let disable = mock!(aws_sdk_eventbridge::Client::disable_rule)
+            .match_requests(|req| req.name() == Some("checkout-OrderNotification"))
+            .then_output(|| DisableRuleOutput::builder().build());
+        let c = clients(
+            &[&binding, &checkout, &stream, &entitlements, &update],
+            &[&put_events, &enable, &disable],
+            &[],
+        );
+        let rec = record(
+            "msg-partial-superseded",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({
+                "prod": {"enabled": true},
+                "dev": {"enabled": true}
+            })),
+        );
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(result["batchItemFailures"], json!([]));
+        assert_eq!(update.num_calls(), 1);
+        assert_eq!(enable.num_calls(), 1);
+        assert_eq!(disable.num_calls(), 1);
+        let events = events.lock().unwrap();
+        assert_eq!(events[0]["environments"], json!({"dev": {"enabled": true}}));
+    }
+
+    #[tokio::test]
+    async fn revocation_during_phase_two_reports_effective_disabled_state() {
+        let _env_guard = set_env().await;
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let (stream, update, state) = stateful_stream_rules(active_stream_item());
+        let entitlements = entitlements_rule(true);
+        let (put_events, events) = capture_put_events();
+        let enable_state = state.clone();
+        let enable = mock!(aws_sdk_eventbridge::Client::enable_rule)
+            .match_requests(move |_req| {
+                let mut item = enable_state.lock().unwrap();
+                let mut environments = item["environments"].as_m().unwrap().clone();
+                let mut prod = environments["prod"].as_m().unwrap().clone();
+                prod.insert("enabled".to_string(), AttributeValue::Bool(false));
+                environments.insert("prod".to_string(), AttributeValue::M(prod));
+                item.insert("environments".to_string(), AttributeValue::M(environments));
+                true
+            })
+            .then_output(|| EnableRuleOutput::builder().build());
+        let disable = mock!(aws_sdk_eventbridge::Client::disable_rule)
+            .then_output(|| DisableRuleOutput::builder().build());
+        let c = clients(
+            &[&binding, &checkout, &stream, &entitlements, &update],
+            &[&put_events, &enable, &disable],
+            &[],
+        );
+        let rec = record(
+            "msg-phase-two-revocation",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(result["batchItemFailures"], json!([]));
+        assert_eq!(enable.num_calls(), 1);
+        assert_eq!(disable.num_calls(), 1);
+        assert_eq!(
+            events.lock().unwrap()[0]["environments"]["prod"]["enabled"],
+            false
+        );
+    }
+
+    #[tokio::test]
+    async fn superseded_environment_without_a_rule_makes_no_rule_call() {
+        let _env_guard = set_env().await;
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let item = with_fence(
+            stream_item_with_env(StreamStatus::AwaitingPromotion, false),
+            "prod",
+            1_700_000_000_001,
+        );
+        let (stream, update, _state) = stateful_stream_rules(item);
+        let entitlements = entitlements_rule(true);
+        let (put_events, events) = capture_put_events();
+        let c = clients(
+            &[&binding, &checkout, &stream, &entitlements, &update],
+            &[&put_events],
+            &[],
+        );
+        let rec = record(
+            "msg-superseded-awaiting",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(result["batchItemFailures"], json!([]));
+        assert_eq!(update.num_calls(), 0);
+        assert_eq!(
+            events.lock().unwrap()[0]["reason"],
+            "superseded by a newer state change"
+        );
+    }
+
+    #[tokio::test]
+    async fn rematerialize_function_error_is_retryable_without_a_rule_call() {
+        let _env_guard = set_env().await;
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let (stream, update, _state) =
+            stateful_stream_rules(stream_item_with_env(StreamStatus::Failed, false));
+        let entitlements = entitlements_rule(true);
+        let invoke = mock!(aws_sdk_lambda::Client::invoke)
+            .then_output(|| InvokeOutput::builder().function_error("Unhandled").build());
+        let (put_events, events) = capture_put_events();
+        let enable = mock!(aws_sdk_eventbridge::Client::enable_rule)
+            .then_output(|| EnableRuleOutput::builder().build());
+        let disable = mock!(aws_sdk_eventbridge::Client::disable_rule)
+            .then_output(|| DisableRuleOutput::builder().build());
+        let c = clients_with_lambda(
+            &[&binding, &checkout, &stream, &entitlements, &update],
+            &[&put_events, &enable, &disable],
+            &[],
+            &[&invoke],
+        );
+        let rec = record(
+            "msg-materialize-error",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(
+            result["batchItemFailures"],
+            json!([{"itemIdentifier": "msg-materialize-error"}])
+        );
+        assert_eq!(enable.num_calls(), 0);
+        assert_eq!(disable.num_calls(), 0);
+        assert!(events.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn strong_stream_read_failure_before_a_rule_call_is_retryable() {
+        let _env_guard = set_env().await;
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let stream_error = mock!(aws_sdk_dynamodb::Client::get_item)
+            .match_requests(|req| req.table_name() == Some("streams"))
+            .then_error(|| {
+                aws_sdk_dynamodb::operation::get_item::GetItemError::ResourceNotFoundException(
+                    ResourceNotFoundException::builder().build(),
+                )
+            });
+        let entitlements = entitlements_rule(true);
+        let (put_events, events) = capture_put_events();
+        let enable = mock!(aws_sdk_eventbridge::Client::enable_rule)
+            .then_output(|| EnableRuleOutput::builder().build());
+        let c = clients(
+            &[&binding, &checkout, &entitlements, &stream_error],
+            &[&put_events, &enable],
+            &[],
+        );
+        let rec = record(
+            "msg-stream-read-error",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": true}})),
+        );
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(
+            result["batchItemFailures"],
+            json!([{"itemIdentifier": "msg-stream-read-error"}])
+        );
+        assert_eq!(enable.num_calls(), 0);
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ordinary_disable_rule_failure_is_retryable() {
+        let _env_guard = set_env().await;
+        let binding = binding_rule("checkout");
+        let checkout = domain_rule("checkout");
+        let (stream, update, _state) = stateful_stream_rules(active_stream_item());
+        let entitlements = entitlements_rule(true);
+        let disable = mock!(aws_sdk_eventbridge::Client::disable_rule).then_error(|| {
+            aws_sdk_eventbridge::operation::disable_rule::DisableRuleError::InternalException(
+                aws_sdk_eventbridge::types::error::InternalException::builder().build(),
+            )
+        });
+        let (put_events, events) = capture_put_events();
+        let c = clients(
+            &[&binding, &checkout, &stream, &entitlements, &update],
+            &[&put_events, &disable],
+            &[],
+        );
+        let rec = record(
+            "msg-disable-error",
+            iam_envelope("POST", "/subscriptions/state"),
+            update_body(json!({"prod": {"enabled": false}})),
+        );
+
+        let result = handle(&c, sqs_event(vec![rec])).await.unwrap();
+
+        assert_eq!(
+            result["batchItemFailures"],
+            json!([{"itemIdentifier": "msg-disable-error"}])
+        );
+        assert_eq!(disable.num_calls(), 1);
+        assert!(events.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn sweep_disable_failure_fails_the_candidate() {
+        let item = active_stream_item();
+        let stream = konductor_common::streams_db::item_to_stream(&item).unwrap();
+        let (read, update, _state) = stateful_stream_rules(item);
+        let entitlements = entitlements_rule(true);
+        let ddb = mock_client!(
+            aws_sdk_dynamodb,
+            RuleMode::MatchAny,
+            &[&read, &entitlements, &update]
+        );
+        let describe = mock!(aws_sdk_eventbridge::Client::describe_rule).then_output(|| {
+            aws_sdk_eventbridge::operation::describe_rule::DescribeRuleOutput::builder()
+                .state(aws_sdk_eventbridge::types::RuleState::Enabled)
+                .build()
+        });
+        let disable = mock!(aws_sdk_eventbridge::Client::disable_rule).then_error(|| {
+            aws_sdk_eventbridge::operation::disable_rule::DisableRuleError::InternalException(
+                aws_sdk_eventbridge::types::error::InternalException::builder().build(),
+            )
+        });
+        let eventbridge = mock_client!(
+            aws_sdk_eventbridge,
+            RuleMode::MatchAny,
+            &[&describe, &disable]
+        );
+        let context = konductor_common::subscription_transition::TransitionContext {
+            ddb: &ddb,
+            eventbridge: &eventbridge,
+            streams_table: "streams",
+            entitlements_table: "entitlements",
+            organization: "acme",
+            stream: &stream,
+            environment: "prod",
+            trigger_id: "sweep-request",
+            revocation_id: None,
+            entitlement_id: None,
+            principal_id: None,
+            authentication_mechanism: None,
+        };
+
+        let result = konductor_common::subscription_transition::reconcile_sweep(&context, &|| {
+            Duration::from_secs(60)
+        })
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(
+                konductor_common::subscription_transition::SweepFailure::CandidateFailed(
+                    ControlPlaneError::EventBridge(_)
+                )
+            )
+        ));
+        assert_eq!(disable.num_calls(), 1);
+    }
+    #[tokio::test]
     async fn mismatched_consumer_domain_is_rejected_deterministically() {
-        set_env();
+        let _env_guard = set_env().await;
         let put_events = put_events_rule();
         let c = clients(&[], &[&put_events], &[]);
         let body = json!({
@@ -880,7 +1865,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribe_with_binding_starts_removal_workflow() {
-        set_env();
+        let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
         let stream = active_stream_rule();
         let producer = domain_rule("orders");
@@ -904,7 +1889,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribe_covers_producer_envs_missing_from_the_record() {
-        set_env();
+        let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
         // The record only ever captured prod (e.g. a crash orphaned dev's
         // rule); the producer domain still lists dev and prod.
@@ -951,7 +1936,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribe_without_binding_is_denied() {
-        set_env();
+        let _env_guard = set_env().await;
         let no_binding = no_binding_rule();
         let put_events = put_events_rule();
         let start = start_execution_rule();
@@ -973,7 +1958,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_with_prefix_entitlement_starts_workflow() {
-        set_env();
+        let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
         let orders = domain_rule("orders");
         let checkout = domain_rule("checkout");
@@ -1005,7 +1990,7 @@ mod tests {
 
     #[tokio::test]
     async fn self_subscription_needs_no_entitlement() {
-        set_env();
+        let _env_guard = set_env().await;
         let binding = binding_rule("orders");
         let orders = domain_rule("orders");
         let no_stream = empty_stream_rule();
@@ -1035,7 +2020,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_subscribe_is_idempotent_and_starts_no_workflow() {
-        set_env();
+        let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
         let orders = domain_rule("orders");
         let checkout = domain_rule("checkout");

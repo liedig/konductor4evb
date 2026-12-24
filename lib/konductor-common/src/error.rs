@@ -99,4 +99,37 @@ pub enum ControlPlaneError {
 
     #[error("SQS error: {0}")]
     Sqs(String),
+
+    #[error("invalid subscription command time: {reason}")]
+    InvalidCommandTime { reason: String },
+
+    #[error("failed to read authorization coverage for consumer domain {consumer_domain}")]
+    EntitlementReadFailed { consumer_domain: String },
+
+    #[error(
+        "failed to read stream {producer_domain}/{schema_name} for consumer {consumer_domain}"
+    )]
+    StreamReadFailed {
+        producer_domain: String,
+        schema_name: String,
+        consumer_domain: String,
+    },
+
+    #[error("subscription transition conflict for {environment} after {attempts} attempts")]
+    SubscriptionTransitionConflict { environment: String, attempts: u32 },
+
+    #[error("malformed command fence for environment {environment}")]
+    MalformedCommandFence { environment: String },
+
+    #[error("subscription transition rule not found for environment {environment}")]
+    RuleMissing { environment: String },
+
+    #[error("subscription transition deadline exceeded for environment {environment}")]
+    DeadlineExceeded { environment: String },
+
+    #[error("rematerialization failed for environment {environment}")]
+    RematerializationFailed { environment: String },
+
+    #[error("fail-closed disable incomplete for environment {environment}")]
+    FailClosedIncomplete { environment: String },
 }

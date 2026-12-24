@@ -18,6 +18,7 @@ not authorization to deploy, change access, activate a revision, or delete data.
 ## Operate and recover
 
 - [Domain recovery and cleanup](domain-recovery.md)
+- [Entitlement revocation and transition recovery](entitlement-revocation.md)
 - [Metadata rollout and consumer sign-off](metadata-rollout.md)
 - [Schema promotion operations](schema-promotion.md)
 - [System event recovery](system-events.md)

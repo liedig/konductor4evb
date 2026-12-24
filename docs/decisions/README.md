@@ -31,6 +31,7 @@ before treating an older claim as a current requirement.
 - [Cognito identity, trusted principal, and dual surfaces](add-cognito-access-foundation.md)
 - [Production grant engine and bindings](add-grant-engine.md)
 - [Subscriber entitlements and revocation](add-subscriber-entitlements.md)
+- [Subscription transition protocol: fenced commits, bounded reconciliation, fail-closed rules](revocation-transition-protocol.md)
 
 ## Event contracts and delivery
 
@@ -43,6 +44,7 @@ before treating an older claim as a current requirement.
 - [Refuse inexact multipleOf divisors at authoring](refuse-inexact-multiple-of-divisors.md)
 - [Public system events for subscription upgrades](domain-system-events.md)
 - [Independent platform metadata contracts](add-platform-metadata-composition.md)
+- [Publish-path performance tuning: throttle, batching, recovery, liveness cache](tune-publish-path.md)
 
 ## Trust and operations
 

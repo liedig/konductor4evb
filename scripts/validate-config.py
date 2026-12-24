@@ -22,6 +22,9 @@ import sys
 import tomllib
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TEMPLATE_PATH = REPO_ROOT / "konductor-core-stack.yaml"
+
 ORGANIZATION_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,41}[a-z0-9])$")
 ENVIRONMENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 NAMESPACE_CHARSET_RE = re.compile(r"^([a-z0-9-]|\{org\}|\{env\}|\{domain\})+$")
@@ -59,11 +62,35 @@ SETTINGS = {
     "system_event_emission_enabled": ("SystemEventEmissionEnabled", "updateable"),
     "oauth_callback_urls": ("OAuthCallbackUrls", "updateable"),
     "oauth_logout_urls": ("OAuthLogoutUrls", "updateable"),
+    "publish_throttle_rate_limit": ("PublishThrottleRateLimit", "updateable"),
+    "publish_throttle_burst_limit": ("PublishThrottleBurstLimit", "updateable"),
+    "publish_admission_concurrency_cap": ("PublishAdmissionConcurrencyCap", "updateable"),
+    "control_plane_reserved_concurrency": ("ControlPlaneReservedConcurrency", "updateable"),
+    "publish_delivery_max_concurrency": ("PublishDeliveryMaxConcurrency", "updateable"),
+    "domain_liveness_cache_seconds": ("DomainLivenessCacheSeconds", "updateable"),
 }
+
+
+def expected_type(key):
+    """A setting's value type, taken from its documented default so the two
+    cannot drift: list settings stay lists, a bool default means a bool, an
+    int default an int, and everything else a string."""
+    if key in ("environments", "oauth_callback_urls", "oauth_logout_urls"):
+        return list
+    default = DEFAULTS.get(key)
+    if isinstance(default, bool):
+        return bool
+    if isinstance(default, int):
+        return int
+    return str
 
 
 def err(msg):
     print(f"ERROR: {msg}", file=sys.stderr)
+
+
+def warn(msg):
+    print(f"WARNING: {msg}", file=sys.stderr)
 
 
 def note(msg):
@@ -92,10 +119,7 @@ def load_config(path):
             errors.append(f"{path}: '{key}' is required — it has no default.")
 
     for key, value in cfg.items():
-        expected = list if key in ("environments", "oauth_callback_urls", "oauth_logout_urls") else (
-            bool if key == "system_event_emission_enabled"
-            else int if key == "access_token_validity_minutes" else str
-        )
+        expected = expected_type(key)
         if expected is bool:
             if not isinstance(value, bool):
                 errors.append(f"{path}: '{key}' must be a bool (got {type(value).__name__} {value!r}).")
@@ -215,6 +239,119 @@ def validate_prerequisites(cfg):
     return errors
 
 
+# Publish-path capacity bounds come from the template parameters' MinValue and
+# MaxValue, so the preflight cannot accept what the deploy rejects; a cap of 0
+# means uncapped admission and a liveness window of 0 means a read per request
+# (docs/reference/configuration.md).
+PUBLISH_PATH_SETTINGS = (
+    "publish_throttle_rate_limit",
+    "publish_throttle_burst_limit",
+    "publish_admission_concurrency_cap",
+    "control_plane_reserved_concurrency",
+    "publish_delivery_max_concurrency",
+    "domain_liveness_cache_seconds",
+)
+
+TOP_LEVEL_KEY_RE = re.compile(r"^([^\s#][^:]*):")
+TEMPLATE_PARAMETER_RE = re.compile(r"^  (\w+):\s*$")
+TEMPLATE_BOUND_RE = re.compile(r"^    (MinValue|MaxValue): (-?\d+)\s*$")
+TEMPLATE_DEFAULT_RE = re.compile(r"^    Default: (-?\d+)\s*$")
+
+
+def top_level_section(text, name):
+    """The lines of one top-level YAML mapping section."""
+    lines = []
+    inside = False
+    for line in text.splitlines():
+        key = TOP_LEVEL_KEY_RE.match(line)
+        if key:
+            inside = key.group(1) == name
+            continue
+        if inside:
+            lines.append(line)
+    return lines
+
+
+def template_parameter_bounds(template_text):
+    """parameter name -> {"MinValue": int, "MaxValue": int} for every bound
+    the template's Parameters section declares."""
+    bounds = {}
+    parameter = None
+    for line in top_level_section(template_text, "Parameters"):
+        name = TEMPLATE_PARAMETER_RE.match(line)
+        if name:
+            parameter = bounds.setdefault(name.group(1), {})
+            continue
+        bound = TEMPLATE_BOUND_RE.match(line)
+        if bound and parameter is not None:
+            parameter[bound.group(1)] = int(bound.group(2))
+    return bounds
+
+
+def template_parameter_defaults(template_text):
+    defaults = {}
+    parameter = None
+    for line in top_level_section(template_text, "Parameters"):
+        name = TEMPLATE_PARAMETER_RE.match(line)
+        if name:
+            parameter = name.group(1)
+            continue
+        default = TEMPLATE_DEFAULT_RE.match(line)
+        if default and parameter is not None:
+            defaults[parameter] = int(default.group(1))
+    return defaults
+
+
+def publish_path_defaults():
+    template_text = TEMPLATE_PATH.read_text()
+    declared = template_parameter_defaults(template_text)
+    defaults = {}
+    for key in PUBLISH_PATH_SETTINGS:
+        parameter = SETTINGS[key][0]
+        if parameter not in declared:
+            raise ValueError(
+                f"{TEMPLATE_PATH.name} parameter {parameter} declares no numeric Default"
+            )
+        defaults[key] = declared[parameter]
+    return defaults
+
+
+DEFAULTS.update(publish_path_defaults())
+
+
+def publish_path_bounds(template_text=None):
+    """config key -> (minimum, maximum or None) from the template."""
+    if template_text is None:
+        template_text = TEMPLATE_PATH.read_text()
+    declared = template_parameter_bounds(template_text)
+    bounds = {}
+    for key in PUBLISH_PATH_SETTINGS:
+        parameter = SETTINGS[key][0]
+        limits = declared.get(parameter, {})
+        if "MinValue" not in limits:
+            raise ValueError(
+                f"{TEMPLATE_PATH.name} parameter {parameter} declares no MinValue"
+            )
+        bounds[key] = (limits["MinValue"], limits.get("MaxValue"))
+    return bounds
+
+
+def validate_publish_path(cfg, template_text=None):
+    try:
+        bounds = publish_path_bounds(template_text)
+    except ValueError as exc:
+        return [str(exc)]
+    errors = []
+    for key, (low, high) in bounds.items():
+        value = cfg.get(key)
+        if not isinstance(value, int) or isinstance(value, bool):
+            continue  # load_config already reported the type error
+        if value < low or (high is not None and value > high):
+            allowed = f"{low}-{high}" if high is not None else f"{low} or more"
+            errors.append(f"{key} is {value} — the contract allows {allowed}.")
+    return errors
+
+
 def ses_verification_status(email, region, profile, ses_fixture):
     if ses_fixture is not None:
         return ses_fixture.get(email, "NOT_FOUND")
@@ -331,6 +468,118 @@ def drift_guard(cfg, stack_name, region, profile, stack_fixture, skip_aws):
     return errors
 
 
+# ---- Throttle budget -----------------------------------------------------
+# Every environment stage of both APIs shares the account's API Gateway
+# throttle per Region. AWS exposes only the rate quota and derives the burst
+# from it; both published default pairs (10,000/5,000 and 2,500/1,250) have a
+# 2:1 ratio, so the burst estimate is half the rate quota.
+
+APIGW_THROTTLE_QUOTA_CODE = "L-8A5B8E43"
+SERVICE_QUOTA_TIMEOUT_SECONDS = 5
+CONTROL_PLANE_RATE = 50
+CONTROL_PLANE_BURST = 100
+
+def service_quota_value(subcommand, region, profile):
+    cmd = [
+        "aws", "service-quotas", subcommand,
+        "--service-code", "apigateway",
+        "--quota-code", APIGW_THROTTLE_QUOTA_CODE,
+        "--region", region,
+        "--output", "json",
+    ]
+    if profile:
+        cmd += ["--profile", profile]
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=SERVICE_QUOTA_TIMEOUT_SECONDS,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        return int(json.loads(result.stdout)["Quota"]["Value"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def calculate_throttle_capacity(cfg):
+    stage_count = len(STAGE_APIS) * len(cfg["environments"])
+    aggregate_publish_rate = stage_count * cfg["publish_throttle_rate_limit"]
+    return stage_count, aggregate_publish_rate, aggregate_publish_rate + 4000
+
+
+def required_account_quota(cfg):
+    return calculate_throttle_capacity(cfg)[2]
+
+
+def account_throttle_quota(
+    region, profile, quota_fixture, skip_aws, required
+):
+    """(observed rate quota rps, warning explaining an unverified prerequisite)."""
+    unverified = (
+        "the aggregate publish rate plus 4,000 rps headroom requires an observed "
+        f"account quota of at least {required:,} rps; prerequisite unverified"
+    )
+    if quota_fixture is not None:
+        return quota_fixture, None
+    if skip_aws:
+        return None, f"API Gateway throttle quota not checked (--skip-aws-checks) — {unverified}"
+    applied = service_quota_value("get-service-quota", region, profile)
+    if applied is not None:
+        return applied, None
+    default = service_quota_value("get-aws-default-service-quota", region, profile)
+    if default is not None:
+        return None, (
+            f"could not read the account's applied API Gateway throttle quota "
+            f"({APIGW_THROTTLE_QUOTA_CODE}); AWS default is {default:,} rps — {unverified}"
+        )
+    return None, (
+        f"could not read the account API Gateway throttle quota ({APIGW_THROTTLE_QUOTA_CODE}) — "
+        f"{unverified}"
+    )
+
+
+def throttle_budget(cfg, quota):
+    """Fail when aggregate publish capacity plus control-plane headroom exceeds
+    the observed account quota; an unavailable observation stays non-fatal."""
+    if quota is None:
+        warn(
+            "API Gateway aggregate publish quota prerequisite is unverified; "
+            "the configured capacity was not accepted as evidence of account capacity"
+        )
+        return []
+    burst = cfg["publish_throttle_burst_limit"]
+    burst_quota = quota // 2
+    if burst > burst_quota:
+        warn(
+            f"publish_throttle_burst_limit ({burst:,}) exceeds the observed estimated "
+            f"account burst of {burst_quota:,}. Lower the publish throttle burst or "
+            "request a quota increase."
+        )
+    stages, aggregate, required = calculate_throttle_capacity(cfg)
+    rate = cfg["publish_throttle_rate_limit"]
+    note(
+        f"throttle budget: {stages} publish stages x {rate:,} rps = {aggregate:,} rps "
+        f"aggregate + 4,000 rps control-plane headroom requires {required:,} rps "
+        f"against an observed account quota of {quota:,} rps"
+    )
+    if required > quota:
+        error = (
+            f"configured aggregate publish rate is {aggregate:,} rps across {stages} stages "
+            f"(publish_throttle_rate_limit={rate:,}); with 4,000 rps control-plane headroom "
+            f"the required account API Gateway quota is {required:,} rps, but the observed "
+            f"quota is {quota:,} rps. Lower the publish throttle or request a quota increase."
+        )
+        warn(error)
+        return [error]
+    return []
+
+
 # ---- Stage rendering -------------------------------------------------------
 # The core template keeps a literal SAM-managed stage (the authoring
 # environment, marked "# konductor:authoring-stage") and a rendered block of
@@ -339,9 +588,6 @@ def drift_guard(cfg, stack_name, region, profile, stack_fixture, skip_aws):
 # than included via Fn::Transform: a Resources-level AWS::Include failed
 # changeset creation ("S3 object's content should be valid Yaml/JSON") in the
 # full template, so the deploy-time render edits the template directly.
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-TEMPLATE_PATH = REPO_ROOT / "konductor-core-stack.yaml"
 
 AUTHORING_STAGE_RE = re.compile(
     r"^(\s*)StageName: \S+(\s*# konductor:authoring-stage\s*)$", re.M
@@ -410,8 +656,12 @@ def render_stages_block(envs):
                 "      MethodSettings:",
                 '        - ResourcePath: "/*"',
                 '          HttpMethod: "*"',
-                "          ThrottlingBurstLimit: 100",
-                "          ThrottlingRateLimit: 50",
+                f"          ThrottlingBurstLimit: {CONTROL_PLANE_BURST}",
+                f"          ThrottlingRateLimit: {CONTROL_PLANE_RATE}",
+                '        - ResourcePath: "/~1publish"',
+                "          HttpMethod: POST",
+                "          ThrottlingBurstLimit: { Ref: PublishThrottleBurstLimit }",
+                "          ThrottlingRateLimit: { Ref: PublishThrottleRateLimit }",
             ]
     return "\n".join(lines) + "\n"
 
@@ -525,6 +775,8 @@ def main():
                         help="read deployed parameters from a recorded describe-stacks JSON file")
     parser.add_argument("--ses-fixture", default=None,
                         help="read SES statuses from a JSON object mapping email to VerificationStatus")
+    parser.add_argument("--quota-fixture", default=None, type=int,
+                        help="use this account API Gateway throttle quota (rps) for the budget check")
     parser.add_argument("--skip-aws-checks", action="store_true",
                         help="skip SES and drift-guard checks (offline validation only; not for deploy)")
     parser.add_argument("--init-from-stack", action="store_true",
@@ -581,6 +833,7 @@ def main():
     errors = []
     errors += validate_contract(cfg)
     errors += validate_prerequisites(cfg)
+    errors += validate_publish_path(cfg)
     errors += check_ses(cfg, region, args.profile, ses_fixture, args.skip_aws_checks)
     errors += drift_guard(cfg, args.stack_name, region, args.profile,
                           args.stack_fixture, args.skip_aws_checks)
@@ -588,6 +841,22 @@ def main():
     if errors:
         for message in errors:
             err(message)
+        print(f"configuration invalid: {len(errors)} problem(s) in {args.config}", file=sys.stderr)
+        sys.exit(1)
+
+    quota, quota_note = account_throttle_quota(
+        region,
+        args.profile,
+        args.quota_fixture,
+        args.skip_aws_checks,
+        required_account_quota(cfg),
+    )
+    if quota_note:
+        warn(quota_note)
+    errors.extend(throttle_budget(cfg, quota))
+    if errors:
+        for error in errors:
+            err(error)
         print(f"configuration invalid: {len(errors)} problem(s) in {args.config}", file=sys.stderr)
         sys.exit(1)
 

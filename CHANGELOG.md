@@ -7,6 +7,25 @@ Older rationale is available through the [decision index](docs/decisions/README.
 
 ## Unreleased
 
+- Add the subscription transition protocol (`pr17-review-wave4/T2`). Queued
+  state commands now use a per-environment acceptance-time command fence and
+  bounded reconciliation, with fail-closed disables when coverage or a rule
+  call cannot be proven safe. Enabling FAILED environments rematerializes them
+  with the rule initially disabled, materialization no longer overwrites a
+  newer stored `enabled` value, and the hourly sweep scans non-REMOVED streams
+  to repair intent and rule drift. Only `KonductorApiSqsRole` may call
+  `SendMessage` on `SubscriptionsQueue` or `SubscriptionsDlq`; replay a failed
+  command through a new API request, not DLQ redrive. New sweep errors,
+  missed-run, duration, and rule-repair alarms join the existing revocation and
+  drift alarms; the first two notify on both alarm and recovery when platform
+  notifications are enabled. `UpdateSubscriptionSucceeded` now reports effective
+  state and omits superseded environments, while `UpdateSubscriptionFailed`
+  adds superseded, retries-exhausted, and invalid-command-time reasons. The
+  subscriptions queue visibility timeout rises from 30 s to 180 s, which also
+  delays subscribe and unsubscribe retries. See the
+  [transition decision](docs/decisions/revocation-transition-protocol.md) and
+  [operations runbook](docs/operations/entitlement-revocation.md) for recovery
+  procedures and accepted outage windows.
 - Declare Konductor for Amazon EventBridge as beta and not production ready in
   the repository README and on the published documentation landing page. Do
   not use it for production workloads. See the
@@ -28,6 +47,28 @@ Older rationale is available through the [decision index](docs/decisions/README.
   issues are skipped, and re-runs never comment twice. Bare mentions
   count, so reference issue numbers deliberately. See
   [the decision](docs/decisions/resolve-issues-on-merge.md).
+- Tune the publish path end to end (`tune-publish-path`). `POST /publish`
+  gains dedicated configurable throttling and deploy-time quota validation;
+  control-plane and delivery reservations protect critical capacity. The
+  entitlement stream consumer and coverage sweep each reserve one execution;
+  the revocation worker reserves two executions with a matching SQS mapping so
+  independent producers' revocations can progress concurrently during
+  publish-authentication saturation. This does not guarantee strict per-producer
+  fairness. Admission remains uncapped unless configured otherwise.
+  Delivery batches same-bus events, maps failures per entry, and adds bounded
+  retries with
+  visibility backoff and a larger receive budget. Admission and delivery share
+  an ACTIVE-only domain liveness cache, so disabling a domain stops publishing
+  within the configured window rather than immediately. New latency metrics and
+  DLQ, queue-age, and delivery-retry alarms cover the tuned path. The retry
+  alarm requires retries in two evaluated periods; missing periods may be
+  skipped, so those periods need not be adjacent. Upgrades may require Lambda
+  reservation headroom, and rollbacks require previous-version-compatible
+  configuration. A successful deployment with an empty change set still verifies
+  reservations, and the rollout restores a missing positive admission reservation
+  before reporting success. See [service quotas](docs/operations/service-quotas.md) for
+  quota sizing and upgrade procedures, and the
+  [decision record](docs/decisions/tune-publish-path.md) for rationale and limits.
 - Add `konductor-sdk`, a pre-alpha Python SDK (Python 3.11+) for the
   application APIs: synchronous `publish`, `subscribe`, `unsubscribe`, and
   `describe_subscription` against the OAuth API with a Cognito access token

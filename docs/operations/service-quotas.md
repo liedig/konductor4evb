@@ -199,6 +199,214 @@ These are TPS limits, not counts. `provision-domain` fans out over environments 
 
 If a provisioning still fails after retry exhaustion (sustained throttling, for example, a large batch onboarding), re-approve the domain—provisioning is idempotent after rollback—and consider raising `L-0720E68F` to 10/s for the onboarding window. Note the schemas caveat: a `Schemas.TooManyRequestsException` caused by the **registry count limit** (not rate) will be retried for ~1 minute before failing; the error message distinguishes the two.
 
+## The publish throttle budget
+
+Every API and stage in the platform account shares one API Gateway account
+throttle per Region (quota `apigateway` / `L-8A5B8E43`). Each environment
+has one publish stage on both the OAuth and IAM APIs, so E environments have
+S = 2 × E publish stages. With per-stage rate R, validation requires:
+
+```text
+S × R + 4,000 rps non-publish/control-plane headroom <= observed account quota
+```
+
+The default R is 1,000 rps with burst 500. Three environments therefore
+produce six stages and a 6,000-rps aggregate, requiring a 10,000-rps observed
+quota. Validation fails at 9,999 rps or below and reports the configured
+aggregate, required quota, and observed quota. Other APIs in the account are
+not counted; raise the quota or lower R when they need additional capacity.
+The configured requirement is always S × R + 4,000, not necessarily 10,000.
+
+AWS documents a lower account-level default of **2,500 rps / 1,250 burst** in
+these 13 Regions ([API Gateway quotas](https://docs.aws.amazon.com/apigateway/latest/developerguide/limits.html)):
+
+| Region | Region code |
+|---|---|
+| Africa (Cape Town) | `af-south-1` |
+| Asia Pacific (Hyderabad) | `ap-south-2` |
+| Asia Pacific (Jakarta) | `ap-southeast-3` |
+| Asia Pacific (Malaysia) | `ap-southeast-5` |
+| Asia Pacific (Melbourne) | `ap-southeast-4` |
+| Asia Pacific (Thailand) | `ap-southeast-7` |
+| Canada West (Calgary) | `ca-west-1` |
+| Europe (Milan) | `eu-south-1` |
+| Europe (Spain) | `eu-south-2` |
+| Europe (Zurich) | `eu-central-2` |
+| Israel (Tel Aviv) | `il-central-1` |
+| Mexico (Central) | `mx-central-1` |
+| Middle East (UAE) | `me-central-1` |
+
+Even the minimum supported configuration needs **4,002 rps**: one environment
+has two publish stages, each at the minimum 1 rps, plus the required 4,000-rps
+headroom. Lowering the publish rate alone therefore cannot fit an observed
+2,500-rps account quota. Request an applied quota of at least the configured
+requirement before deploying; the 10,000-rps figure remains the default in
+other Regions, not a substitute for observing the applied quota.
+
+Independently of this aggregate-rate enforcement, validation compares the
+configured per-stage burst with an estimated account burst of half the
+observed account rate quota. If the configured burst is higher, validation
+warns without failing and names both values. For example,
+`publish_throttle_burst_limit = 6000` with an observed 10,000-rps quota warns
+that 6,000 exceeds the estimated 5,000 burst and exits successfully. Lower
+the burst or request a quota increase as needed. An AWS default is never
+treated as an observed quota for this advisory.
+
+The check reads the applied quota with
+`aws service-quotas get-service-quota --service-code apigateway --quota-code L-8A5B8E43`,
+with a five-second timeout, then attempts `get-aws-default-service-quota`.
+If the applied quota cannot be observed, validation does not invent a new
+failure: it retains the fallback but explicitly warns that the configured
+prerequisite is unverified and reports its value (10,000 rps by default).
+The AWS default does not verify the account's
+applied quota. These reads need `servicequotas:GetServiceQuota` and
+`servicequotas:GetAWSDefaultServiceQuota`.
+
+The publish path's remaining limits, in the order traffic meets them:
+
+| Limit | Setting or quota | Default | Sizing guidance |
+|---|---|---|---|
+| Publish throttle per stage | `publish_throttle_rate_limit` / `publish_throttle_burst_limit` | 1,000 rps / 500 burst | Aggregate across every stage is capped by validation; raise only with account quota headroom |
+| Account API Gateway throttle | `apigateway` / `L-8A5B8E43` | 10,000 rps / 5,000 burst per Region | Shared by every API in the account; the budget check above guards it |
+| Control-plane Lambda isolation | `control_plane_reserved_concurrency` | 10 per management function, 150 total | Reserves every non-publish API handler plus the management OAuth authorizer; `POST /publish` uses a separate uncapped authorizer |
+| Entitlement enforcement Lambda isolation | Fixed template reservations | 1 stream, 2 worker, 1 sweep; 4 total | Protects `EntitlementStreamConsumerFunction`, `EntitlementRevocationWorkerFunction`, and `EntitlementCoverageSweepFunction`; the worker's SQS `MaximumConcurrency` matches its reservation |
+| Admission Lambda concurrency | `publish_admission_concurrency_cap` | 0 (uncapped) | Uncapped admission draws from the account pool; each cold instance fetches its schemas from the registry, so size a cap against the Schemas API rate if a sharp scale-out risks fail-closed `503`s |
+| Delivery concurrency | `publish_delivery_max_concurrency` | 50 (range 2–1000) | Sets both SQS `MaximumConcurrency` and Lambda `ReservedConcurrentExecutions`; size against the Region's `PutEvents` quota |
+| EventBridge `PutEvents` | `events` / `L-9B653E91` | per Region (see [Data-plane throughput](#data-plane-throughput-traffic-not-counts)) | When admission outruns this quota, admitted events queue and drain at the EventBridge rate (`202` still means owned); the `konductor-publish-queue-age-alarm` (oldest message over 300 s) signals a sustained deficit |
+
+`EntitlementStreamConsumerFunction` and `EntitlementCoverageSweepFunction` reserve `1` each, while `EntitlementRevocationWorkerFunction` reserves `2`.
+
+The default reserved-concurrency budget is **15 × 10 + 50 + 1 + 2 + 1 = 204**:
+150 control-plane executions, 50 delivery executions, one stream consumer, two
+revocation workers, and one coverage sweep. The minimum Regional quota is
+**204 + 100 = 304**, which retains Lambda's required 100 unreserved executions.
+Upgrade planning must account for the four additional enforcement reservations.
+Two revocation workers let a second producer's batch start while another
+producer's batch remains in flight. This improves independent-producer progress
+but does not guarantee strict per-producer fairness.
+
+Three alarms watch the queue and the delivery path:
+`konductor-publish-dlq-depth-alarm` (any message in the publish DLQ),
+`konductor-publish-queue-age-alarm` (the oldest queued message over 300 s),
+and `konductor-publish-delivery-retry-alarm`. The retry alarm fires when
+at least one retry occurs in each of two evaluated five-minute periods.
+CloudWatch treats missing data as missing: two evaluated periods containing
+retries are sufficient, missing periods may be skipped, and those periods
+need not be adjacent. It is not evidence of continuous failure throughout
+ten minutes; a single retry in each evaluated period is sufficient, with
+possible causes including
+EventBridge throttling, an inactive domain, or poison messages. SQS stops
+counting repeatedly received, undeleted messages in
+`ApproximateAgeOfOldestMessage` after three receives, so a small batch stuck
+in retry loops can outlive the age alarm without tripping it; the retry alarm
+counts the `PublishDeliveryRetry` log metric over that extended window until
+the DLQ alarm takes over. The
+`PublishQueueWait` and `PublishEnqueueToDelivery` metrics (namespace
+`Konductor/EventStreams`) break publish latency into queue wait and
+end-to-end enqueue-to-delivery time, each captured per `PutEvents` request.
+
+## Upgrade and rollback without temporary Lambda reservation headroom
+
+The tuned version removes admission's old reserved concurrency and adds
+control-plane, delivery, and entitlement-enforcement reservations. An account
+whose Regional Lambda quota cannot hold the old and new allocations at once must release capacity
+**before** each deployment. Do not use these procedures to bypass the final
+capacity prerequisite: after all reservations, the account still needs at
+least 100 unreserved executions. Run them in a controlled deployment window;
+while a reservation is absent, that function draws from the shared pool and
+loses its isolation.
+
+Set the platform profile and Region once. The rollout helper exports both to
+validation, discovery, release, verification, and deployment. Omit
+`PLATFORM_PROFILE` only when using ambient credentials.
+
+```bash
+export AWS_REGION=ap-southeast-2
+export PLATFORM_PROFILE=YOUR_PLATFORM_PROFILE
+```
+
+The helper reads function IDs from `StackResources[0].PhysicalResourceId` and
+reservations with `lambda get-function-concurrency`. A failed or empty lookup,
+a failed deletion, or a remaining reservation stops the procedure before
+deployment.
+
+### Upgrade: release admission before allocating the tuned version
+
+```bash
+make reservation-rollout MODE=upgrade
+```
+
+The target validates the tuned configuration, releases admission's old
+reservation unless it already matches a nonzero configured cap, verifies any
+required removal, and deploys the tuned version. It then automatically verifies
+admission's configured reservation and prints the delivery and management OAuth
+authorizer reservations. Confirm the latter two match the configured values
+(`50` and `10` by default). With default settings these are `None`, `50`, and
+`10`. After a successful deployment, including an empty change set, the helper
+explicitly restores a missing or different positive admission reservation and
+reads it back before reporting success. A reconciliation failure stops the
+rollout; a failed deployment never triggers this write. Confirm all other
+expected control-plane reservations and verify that
+`EntitlementStreamConsumerFunction` and `EntitlementCoverageSweepFunction`
+each report `1`, while `EntitlementRevocationWorkerFunction` reports `2`.
+Confirm the account's remaining unreserved capacity.
+
+If deployment fails, inspect `aws cloudformation describe-stack-events
+--stack-name konductor-core` before retrying. Admission may remain uncapped
+and some new reservations may be absent; do not assume CloudFormation restored
+the old allocation. Correct the failure and rerun the target, or follow the
+rollback procedure after making the configuration compatible.
+
+### Rollback: release tuned reservations before deploying the previous version
+
+1. Save the tuned configuration and the rollout helper before checkout, so the
+   previous version does not remove the procedure:
+
+   ```bash
+   TUNED_CONFIG_BACKUP=$(mktemp)
+   ROLLOUT_HELPER=$(mktemp)
+   cp konductor-platform.toml "$TUNED_CONFIG_BACKUP"
+   cp scripts/reservation-rollout.sh "$ROLLOUT_HELPER"
+   chmod +x "$ROLLOUT_HELPER"
+   PREVIOUS_VERSION_REF=YOUR_TAG_OR_COMMIT
+   git status --short
+   git checkout "$PREVIOUS_VERSION_REF"
+   ```
+
+   Start from a clean worktree apart from the ignored configuration.
+
+2. Restore a saved previous-version-compatible `konductor-platform.toml`. If
+   none exists, copy `"$TUNED_CONFIG_BACKUP"` back and remove these six
+   settings, preserving the previous version's other values:
+
+   - `publish_throttle_rate_limit`
+   - `publish_throttle_burst_limit`
+   - `control_plane_reserved_concurrency`
+   - `publish_admission_concurrency_cap`
+   - `publish_delivery_max_concurrency`
+   - `domain_liveness_cache_seconds`
+
+3. Run the saved helper from the previous checkout:
+
+   ```bash
+   AWS_PROFILE="$PLATFORM_PROFILE" AWS_DEFAULT_REGION="$AWS_REGION" \
+     "$ROLLOUT_HELPER" rollback
+   ```
+
+   The helper validates the previous configuration before releasing every
+   current core-stack Lambda reservation. It verifies every release, deploys
+   the previous version, and prints admission's restored reservation (`100`
+   with the previous default). Verify stack status and publish delivery before
+   reopening normal traffic. Messages whose receive count already exceeds the
+   previous `maxReceiveCount` of 3 move to the DLQ on their next receive;
+   recover them by re-publishing because the publish queue accepts messages
+   only from admission.
+
+If deployment fails, the functions may still be uncapped. Inspect the stack
+events, keep the controlled window in place, and do not manually add
+reservations without first checking the Regional account quota. The tuned
+configuration backup remains at `"$TUNED_CONFIG_BACKUP"` for a later upgrade.
+
 ## Other platform-account limits (fine by default, listed for completeness)
 
 The following limits usually require no adjustment for initial deployments.
@@ -207,7 +415,7 @@ The following limits usually require no adjustment for initial deployments.
 |---|---|---|---|
 | Lambda | Account concurrent executions | 1,000 (new accounts sometimes start lower—verify) | 13 functions share the pool; SQS-triggered handlers scale with command volume |
 | Step Functions | Open standard executions | 1,000,000 | One execution per registration/approval/provisioning/subscription operation |
-| API Gateway | Account throttle | 10,000 RPS | Template self-throttles the stage to 50 rps / 100 burst |
+| API Gateway | Account throttle | 10,000 rps / 5,000 burst per Region by default; 2,500 / 1,250 in the 13 exception Regions, requestable (`apigateway` / `L-8A5B8E43`) | Shared by every API and stage in the account. `/publish` has a dedicated method throttle (1,000 rps / 500 burst per stage by default); other routes self-throttle to 50 rps / 100 burst — see [The publish throttle budget](#the-publish-throttle-budget) |
 | DynamoDB | Tables | 2,500 | 2 tables, on-demand |
 | IAM | Roles | 1,000 | ~8 platform roles, fixed |
 | CloudFormation | Resources per stack | 500 | Core stack ≈ 70 |

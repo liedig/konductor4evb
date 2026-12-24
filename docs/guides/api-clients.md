@@ -65,3 +65,9 @@ To configure a collection in Postman, complete these steps:
    **Authorize using browser** makes Postman send its own callback URL, `https://oauth.pstmn.io/v1/callback`. Select it only after a platform administrator adds that URL to `oauth_callback_urls`.
 
    To skip the OAuth configuration, choose `Bearer Token` instead and paste an access token.
+
+4. **Make the imported publish request inherit collection OAuth**:
+   - Open the imported **POST /publish** request and select **Authorization**.
+   - Change **Auth Type** from **API Key** to **Inherit auth from parent**.
+
+   The operation's Authorization-header API-key declaration selects the dedicated publish authorizer during SAM deployment. Leaving **API Key** selected on the imported request sends its API-key placeholder instead. **Inherit auth from parent** makes the request send the collection's Cognito OAuth access token configured above.

@@ -61,6 +61,18 @@ These change by editing the file and redeploying the core stack:
 - **Console redirect URLs.** `oauth_callback_urls` and `oauth_logout_urls`
   must list the addresses where the console is served. The defaults cover
   local development on `http://localhost:3000`.
+- **Publish-path tuning.** Six settings size the publish path against AWS
+  quotas: `publish_throttle_rate_limit` and `publish_throttle_burst_limit`
+  (the dedicated `POST /publish` throttle per stage; every other route keeps
+  50 rps / 100 burst), `control_plane_reserved_concurrency` (10 per
+  non-publish API Lambda and OAuth authorizer), `publish_admission_concurrency_cap` (0, the default,
+  leaves admission uncapped), `publish_delivery_max_concurrency` (the
+  delivery consumer's concurrency bound, default 50), and
+  `domain_liveness_cache_seconds` (how long a confirmed-`ACTIVE` domain stays
+  cached on the publish path, default 300; 0 reads every request). Defaults,
+  bounds, and sizing guidance: the
+  [configuration contract](../reference/configuration.md) and
+  [service quotas](service-quotas.md#the-publish-throttle-budget).
 
 ## Validate and deploy
 
@@ -71,7 +83,14 @@ make deploy-core
 
 Validation checks the contract rules and the SES verification status of the
 notification addresses. Once a stack exists, it also refuses changes to the
-fixed-at-setup settings. The [installation guide](installation.md#phase-2--deploy-the-konductor-core-stack)
+fixed-at-setup settings. It fails when aggregate publish rate plus 4,000 rps
+of headroom exceeds the observed account API Gateway quota. The default
+6,000-rps aggregate therefore requires 10,000 rps. Reading the applied quota
+needs `servicequotas:GetServiceQuota` and
+`servicequotas:GetAWSDefaultServiceQuota`; when neither lookup observes it,
+validation retains its non-fatal fallback but explicitly warns that the
+10,000-rps prerequisite is unverified. See
+[the publish throttle budget](service-quotas.md#the-publish-throttle-budget). The [installation guide](installation.md#phase-2--deploy-the-konductor-core-stack)
 covers the full deployment phase.
 
 ## Existing installations

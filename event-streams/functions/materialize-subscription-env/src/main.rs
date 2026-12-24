@@ -3,6 +3,7 @@ use lambda_runtime::{service_fn, Error};
 use tracing_subscriber::EnvFilter;
 
 mod config;
+mod create;
 mod handler;
 mod outcome;
 mod repin;

@@ -3,9 +3,11 @@ name = "konductor-common"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+test-util = []
+
 [dependencies]
 anyhow = { workspace = true }
-aws-config = { workspace = true }
 aws-sdk-dynamodb = { workspace = true }
 aws-sdk-eventbridge = { workspace = true }
 aws-sdk-sns = { workspace = true }
@@ -15,6 +17,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 urlencoding = { workspace = true }
 uuid = { workspace = true }
@@ -24,8 +27,10 @@ aws-sdk-dynamodb = { workspace = true, features = ["test-util"] }
 aws-sdk-eventbridge = { workspace = true, features = ["test-util"] }
 aws-sdk-sns = { workspace = true, features = ["test-util"] }
 aws-smithy-mocks = { workspace = true }
+aws-smithy-runtime-api = { workspace = true }
+aws-smithy-types = "1"
 serde_yaml = "0.9"
-tokio = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true
