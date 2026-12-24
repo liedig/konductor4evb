@@ -13,6 +13,9 @@ use konductor_common::grant_engine::DynamoGrantEngine;
 use konductor_common::grant_store::BindingStore;
 use konductor_common::principal::TrustedPrincipal;
 use konductor_common::principal_context::sqs_attribute_map;
+use konductor_common::subscription_transition::sdk::{
+    transition_retry_config, transition_timeout_config,
+};
 
 pub struct Clients {
     pub ddb: aws_sdk_dynamodb::Client,
@@ -23,9 +26,18 @@ pub struct Clients {
 
 impl Clients {
     pub fn new(config: &aws_config::SdkConfig) -> Self {
+        let ddb = aws_sdk_dynamodb::config::Builder::from(config)
+            .retry_config(transition_retry_config())
+            .timeout_config(transition_timeout_config())
+            .build();
+        let eb = aws_sdk_eventbridge::config::Builder::from(config)
+            .retry_config(transition_retry_config())
+            .timeout_config(transition_timeout_config())
+            .build();
+
         Self {
-            ddb: aws_sdk_dynamodb::Client::new(config),
-            eb: aws_sdk_eventbridge::Client::new(config),
+            ddb: aws_sdk_dynamodb::Client::from_conf(ddb),
+            eb: aws_sdk_eventbridge::Client::from_conf(eb),
             sfn: aws_sdk_sfn::Client::new(config),
             lambda: aws_sdk_lambda::Client::new(config),
         }
@@ -164,6 +176,81 @@ mod tests {
     use konductor_common::streams::{EnvStream, EventStream, StreamStatus};
     use konductor_common::streams_db::stream_to_item;
 
+    #[derive(Debug, Clone)]
+    struct StalledHttpClient {
+        inner: aws_sdk_dynamodb::config::SharedHttpClient,
+    }
+
+    impl StalledHttpClient {
+        fn new() -> Self {
+            Self {
+                inner: aws_smithy_mocks::create_mock_http_client(),
+            }
+        }
+    }
+
+    impl aws_smithy_runtime_api::client::http::HttpClient for StalledHttpClient {
+        fn http_connector(
+            &self,
+            settings: &aws_smithy_runtime_api::client::http::HttpConnectorSettings,
+            components: &aws_smithy_runtime_api::client::runtime_components::RuntimeComponents,
+        ) -> aws_smithy_runtime_api::client::http::SharedHttpConnector {
+            aws_smithy_runtime_api::client::http::SharedHttpConnector::new(StalledConnector {
+                inner: self.inner.http_connector(settings, components),
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct StalledConnector {
+        inner: aws_smithy_runtime_api::client::http::SharedHttpConnector,
+    }
+
+    impl aws_smithy_runtime_api::client::http::HttpConnector for StalledConnector {
+        fn call(
+            &self,
+            request: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+        ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+            let inner = self.inner.clone();
+            aws_smithy_runtime_api::client::http::HttpConnectorFuture::new(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                inner.call(request).await
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clients_bound_stalled_dynamodb_calls_to_the_transition_timeout() {
+        let config = aws_config::SdkConfig::builder()
+            .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+            .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_dynamodb::config::SharedCredentialsProvider::new(
+                aws_sdk_dynamodb::config::Credentials::new("test", "test", None, None, "test"),
+            ))
+            .http_client(StalledHttpClient::new())
+            .build();
+        let clients = Clients::new(&config);
+        let started = tokio::time::Instant::now();
+
+        let result = clients
+            .ddb
+            .get_item()
+            .table_name("streams")
+            .key("PK", AttributeValue::S("orders".to_string()))
+            .send()
+            .await;
+
+        assert!(result.is_err());
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(3),
+            "returned before the operation timeout: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "waited beyond the operation timeout: {elapsed:?}"
+        );
+    }
     const ACCOUNT: &str = "111122223333";
 
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
