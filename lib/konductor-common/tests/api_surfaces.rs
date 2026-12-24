@@ -2092,6 +2092,14 @@ fn sweep_log_consumers_match_the_emitted_messages_and_fields() {
         .split("\"coverage sweep repaired rule\"")
         .next()
         .expect("repair field list");
+    let emitted: std::collections::BTreeSet<&str> = repair_block
+        .lines()
+        .filter_map(|line| {
+            let name = line.trim().split(['=', ',']).next()?.trim();
+            (!name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+                .then_some(name)
+        })
+        .collect();
     let doc = core_template();
     let description = text(at(
         props(resource(&doc, "EntitlementCoverageSweepRuleRepairsAlarm")),
@@ -2107,7 +2115,7 @@ fn sweep_log_consumers_match_the_emitted_messages_and_fields() {
         .filter(|name| *name != "@timestamp")
     {
         assert!(
-            repair_block.contains(selected),
+            emitted.contains(selected),
             "alarm query selects {selected}, which log_repair never emits"
         );
     }
@@ -2117,9 +2125,16 @@ fn sweep_log_consumers_match_the_emitted_messages_and_fields() {
         handler.contains(drift_message),
         "the sweep emits the drift message"
     );
+    let drift_section = runbook
+        .split("{#entitlementcoveragesweepdriftalarm}")
+        .nth(1)
+        .expect("drift alarm section")
+        .split("\n### ")
+        .next()
+        .expect("drift alarm section body");
     assert!(
-        runbook.contains(drift_message),
-        "the runbook names the drift message the sweep emits"
+        drift_section.contains(drift_message),
+        "the drift alarm's runbook section names the drift message the sweep emits"
     );
     assert!(
         !runbook.contains("coverage sweep drift`"),
