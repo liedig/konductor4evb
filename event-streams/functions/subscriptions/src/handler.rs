@@ -13,6 +13,9 @@ use konductor_common::grant_engine::DynamoGrantEngine;
 use konductor_common::grant_store::BindingStore;
 use konductor_common::principal::TrustedPrincipal;
 use konductor_common::principal_context::sqs_attribute_map;
+use konductor_common::subscription_transition::sdk::{
+    transition_retry_config, transition_timeout_config,
+};
 
 pub struct Clients {
     pub ddb: aws_sdk_dynamodb::Client,
@@ -23,9 +26,18 @@ pub struct Clients {
 
 impl Clients {
     pub fn new(config: &aws_config::SdkConfig) -> Self {
+        let ddb = aws_sdk_dynamodb::config::Builder::from(config)
+            .retry_config(transition_retry_config())
+            .timeout_config(transition_timeout_config())
+            .build();
+        let eb = aws_sdk_eventbridge::config::Builder::from(config)
+            .retry_config(transition_retry_config())
+            .timeout_config(transition_timeout_config())
+            .build();
+
         Self {
-            ddb: aws_sdk_dynamodb::Client::new(config),
-            eb: aws_sdk_eventbridge::Client::new(config),
+            ddb: aws_sdk_dynamodb::Client::from_conf(ddb),
+            eb: aws_sdk_eventbridge::Client::from_conf(eb),
             sfn: aws_sdk_sfn::Client::new(config),
             lambda: aws_sdk_lambda::Client::new(config),
         }
