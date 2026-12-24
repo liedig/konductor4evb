@@ -105,7 +105,6 @@ async fn initial_coverage(
     )
 }
 
-
 /// Reconciles every candidate environment, retaining all failures until the record ends.
 pub async fn process_revocation(
     ctx: &RevocationContext<'_>,
