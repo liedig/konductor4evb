@@ -893,6 +893,54 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn initial_entitlement_read_failure_aborts_without_commit_or_rule_call() {
+        set_env();
+        let stored = stream(StreamStatus::Active, StreamStatus::Active, true);
+        let scan = scan_rule(vec![stored.clone()]);
+        let get = get_rule(&stored);
+        let failed_coverage = coverage_error();
+        let update = update_rule(false);
+        let describe = describe_rule(RuleState::Enabled);
+        let enable = enable_rule();
+        let disable = disable_rule();
+        let c = clients(
+            &[&scan, &get, &failed_coverage, &update],
+            &[&describe, &enable, &disable],
+        );
+        let logs = LogBuffer::default();
+        let _lock = LOG_LOCK.lock().await;
+        let _guard = tracing::subscriber::set_default(log_subscriber(&logs));
+
+        let result = run(&c).await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            update.num_calls(),
+            0,
+            "a read outage never commits disabled intent"
+        );
+        assert_eq!(
+            describe.num_calls() + enable.num_calls() + disable.num_calls(),
+            0,
+            "a read outage never touches the rule"
+        );
+        assert_summary(
+            &logs,
+            "entitlement_read_failed",
+            "error",
+            false,
+            [
+                ("scanned", 1),
+                ("checked", 1),
+                ("intentDisabled", 0),
+                ("ruleRepairs", 0),
+                ("ruleMissing", 0),
+                ("failed", 0),
+            ],
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn describe_rule_failure_fails_candidate_and_scan_continues() {
         set_env();
         let first = stream(StreamStatus::Active, StreamStatus::Active, true);
