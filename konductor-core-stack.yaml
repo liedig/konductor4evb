@@ -975,7 +975,7 @@ Resources:
       AlarmName: !Sub "konductor-entitlement-coverage-sweep-rule-repairs-alarm"
       AlarmDescription: >-
         Coverage sweep repaired at least one EventBridge rule. Runbook: https://liedig.github.io/konductor4evb/operations/entitlement-revocation/#entitlementcoveragesweeprulerepairsalarm.
-        Logs Insights: fields @timestamp, fields.producer, fields.consumer, fields.environment, fields.actualState, fields.effectiveState | filter fields.message = "coverage sweep repaired rule" | sort @timestamp desc.
+        Logs Insights: fields @timestamp, fields.producer, fields.consumer, fields.environment, fields.actual_enabled, fields.effective_enabled | filter fields.message = "coverage sweep repaired rule" | sort @timestamp desc.
         Reasons: completed, candidate_failures, entitlement_read_failed, fail_closed_incomplete, deadline, scan_failed.
       Namespace: Konductor/Entitlements
       MetricName: EntitlementCoverageSweepRuleRepairs

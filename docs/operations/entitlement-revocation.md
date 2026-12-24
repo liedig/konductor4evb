@@ -50,7 +50,7 @@ and [Redrive the revocation DLQ](#redrive-the-revocation-dlq).
 ### EntitlementCoverageSweepDriftAlarm {#entitlementcoveragesweepdriftalarm}
 
 The sweep disabled stored intent because coverage was absent. Inspect
-`coverage sweep drift` and [Coverage sweep failures](#coverage-sweep-failures).
+`sweep disabled uncovered subscription environments` and [Coverage sweep failures](#coverage-sweep-failures).
 
 ### EntitlementCoverageSweepErrorsAlarm {#entitlementcoveragesweeperrorsalarm}
 
@@ -80,7 +80,7 @@ through `AlarmActions` and `OKActions` when platform notifications are enabled.
 The duration, rule-repair, and drift alarms change alarm state only.
 
 For sweep alarms, query the sweep log group for `coverage sweep finished`,
-`coverage sweep drift`, or `coverage sweep repaired rule`. Preserve the JSON
+`sweep disabled uncovered subscription environments`, or `coverage sweep repaired rule`. Preserve the JSON
 fields `outcome`, `reason`, `scanComplete`, `durationMs`, `scanned`, `checked`,
 `intentDisabled`, `ruleRepairs`, `ruleMissing`, and `failed` in the incident
 record. The alarm descriptions include the corresponding Logs Insights query.

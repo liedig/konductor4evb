@@ -2044,7 +2044,7 @@ fn every_sweep_alarm_description_links_its_runbook_and_log_query() {
     const RUNBOOK: &str =
         "https://liedig.github.io/konductor4evb/operations/entitlement-revocation/";
     const SUMMARY_QUERY: &str = "fields @timestamp, fields.outcome, fields.reason, fields.scanComplete, fields.failed | filter fields.message = \"coverage sweep finished\" | sort @timestamp desc";
-    const REPAIR_QUERY: &str = "fields @timestamp, fields.producer, fields.consumer, fields.environment, fields.actualState, fields.effectiveState | filter fields.message = \"coverage sweep repaired rule\" | sort @timestamp desc";
+    const REPAIR_QUERY: &str = "fields @timestamp, fields.producer, fields.consumer, fields.environment, fields.actual_enabled, fields.effective_enabled | filter fields.message = \"coverage sweep repaired rule\" | sort @timestamp desc";
     let doc = core_template();
     for (logical_id, query) in [
         ("EntitlementCoverageSweepErrorsAlarm", SUMMARY_QUERY),
@@ -2073,6 +2073,58 @@ fn every_sweep_alarm_description_links_its_runbook_and_log_query() {
             );
         }
     }
+}
+
+#[test]
+fn sweep_log_consumers_match_the_emitted_messages_and_fields() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let handler = std::fs::read_to_string(
+        root.join("control-plane/functions/entitlement-coverage-sweep/src/handler.rs"),
+    )
+    .expect("sweep handler source");
+    let runbook = std::fs::read_to_string(root.join("docs/operations/entitlement-revocation.md"))
+        .expect("revocation runbook");
+
+    let repair_block = handler
+        .split("fn log_repair")
+        .nth(1)
+        .expect("log_repair")
+        .split("\"coverage sweep repaired rule\"")
+        .next()
+        .expect("repair field list");
+    let doc = core_template();
+    let description = text(at(
+        props(resource(&doc, "EntitlementCoverageSweepRuleRepairsAlarm")),
+        "AlarmDescription",
+    ));
+    for selected in description
+        .split('|')
+        .next()
+        .expect("select clause")
+        .split_whitespace()
+        .filter_map(|token| token.strip_prefix("fields."))
+        .map(|token| token.trim_end_matches(','))
+        .filter(|name| *name != "@timestamp")
+    {
+        assert!(
+            repair_block.contains(selected),
+            "alarm query selects {selected}, which log_repair never emits"
+        );
+    }
+
+    let drift_message = "sweep disabled uncovered subscription environments";
+    assert!(
+        handler.contains(drift_message),
+        "the sweep emits the drift message"
+    );
+    assert!(
+        runbook.contains(drift_message),
+        "the runbook names the drift message the sweep emits"
+    );
+    assert!(
+        !runbook.contains("coverage sweep drift`"),
+        "the runbook must not name a message the sweep never emits"
+    );
 }
 
 #[test]
