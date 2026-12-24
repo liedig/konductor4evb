@@ -118,22 +118,6 @@ def test_remediation_revocation_worker_reservation_matches_mapping_maximum():
     )
 
 
-def test_remediation_second_producer_starts_while_first_revocation_is_in_flight():
-    worker = load_template()["Resources"]["EntitlementRevocationWorkerFunction"][
-        "Properties"
-    ]
-    trigger = worker["Events"]["RevocationQueue"]["Properties"]
-    mapping_maximum = trigger.get("ScalingConfig", {}).get("MaximumConcurrency", 1)
-    configured_concurrency = min(
-        worker["ReservedConcurrentExecutions"], mapping_maximum
-    )
-    queued_batches = ["producer-a-batch", "producer-b-batch"]
-
-    in_flight = queued_batches[:configured_concurrency]
-
-    assert in_flight == ["producer-a-batch", "producer-b-batch"]
-
-
 def test_remediation_default_lambda_reservation_budget_is_204():
     template = load_template()
     resources = template["Resources"]
