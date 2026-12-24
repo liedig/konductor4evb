@@ -105,33 +105,6 @@ async fn initial_coverage(
     )
 }
 
-/// Legacy sweep disable path; the worker itself uses the transition reconciler.
-pub async fn disable_stream_environments(
-    ctx: &RevocationContext<'_>,
-    stream: &EventStream,
-) -> Result<usize> {
-    let mut disabled = 0;
-    for (env_name, env_stream) in &stream.environments {
-        if !env_stream.enabled {
-            continue;
-        }
-        let bus_name = format!(
-            "{}-{env_name}-{}-event-bus",
-            ctx.organization, stream.producer_domain
-        );
-        ctx.eb
-            .disable_rule()
-            .name(&env_stream.rule_name)
-            .event_bus_name(&bus_name)
-            .send()
-            .await
-            .map_err(|e| ControlPlaneError::EventBridge(e.into_service_error().to_string()))?;
-        streams_db::set_stream_env_enabled(ctx.ddb, ctx.streams_table, stream, env_name, false)
-            .await?;
-        disabled += 1;
-    }
-    Ok(disabled)
-}
 
 /// Reconciles every candidate environment, retaining all failures until the record ends.
 pub async fn process_revocation(
