@@ -1475,6 +1475,7 @@ async fn rematerialization_to_awaiting_returns_rematerialized_without_rule_call(
         outcome,
         TransitionOutcome::Rematerialized {
             status: crate::subscription_transition::RematerializedStatus::AwaitingPromotion,
+            enabled: false,
         }
     );
     assert!(logged_outcomes(&buffer).contains(&"rematerialized".to_string()));
@@ -1508,6 +1509,7 @@ async fn already_enabled_failed_environment_still_rematerializes() {
         outcome,
         TransitionOutcome::Rematerialized {
             status: crate::subscription_transition::RematerializedStatus::AwaitingPromotion,
+            enabled: true,
         }
     );
     assert_eq!(rematerializer.requests.lock().unwrap().len(), 1);

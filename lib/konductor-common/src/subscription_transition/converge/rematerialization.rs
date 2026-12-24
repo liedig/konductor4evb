@@ -116,5 +116,6 @@ pub(super) async fn rematerialize_failed<R: Rematerializer>(
     );
     Ok(SweepReport::new(TransitionOutcome::Rematerialized {
         status,
+        enabled: environment.enabled,
     }))
 }

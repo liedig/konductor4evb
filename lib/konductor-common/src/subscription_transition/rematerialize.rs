@@ -119,10 +119,12 @@ mod tests {
         );
         assert_eq!(
             TransitionOutcome::Rematerialized {
-                status: RematerializedStatus::Failed
+                status: RematerializedStatus::Failed,
+                enabled: false,
             },
             TransitionOutcome::Rematerialized {
-                status: RematerializedStatus::Failed
+                status: RematerializedStatus::Failed,
+                enabled: false,
             }
         );
     }
