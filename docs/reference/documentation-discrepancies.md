@@ -868,3 +868,26 @@ disable transition from retry-provisioning emission. Evidence:
 `platform_admin_disables_an_active_domain` and
 `retry_on_failed_domain_approves_and_emits_retry_event` in
 `domain-management/functions/domain-state/src/handler.rs`.
+
+## D36
+
+**The entitlement architecture describes the revocation worker and sweep as
+disable-only.** The
+[entitlement architecture](../architecture/entitlements.md) says the
+revocation worker "disables the subscription's rules in every environment"
+and the sweep "disables any ACTIVE stream that lost coverage". Both now run
+the shared transition reconciler
+([`lib/konductor-common/src/subscription_transition/`](../../lib/konductor-common/src/subscription_transition/)):
+the worker converges each candidate environment's rule to its effective state,
+so a covered ACTIVE environment whose stored intent is enabled is re-enabled
+rather than disabled, and the sweep also repairs rules whose actual state
+differs from effective state. The
+[revocation transition protocol design](../architecture/revocation-transition-protocol/design.md)
+and the [revocation runbook](../operations/entitlement-revocation.md) describe
+the implemented behavior. Evidence:
+`covered_active_environment_with_stored_enabled_is_reenabled` in
+`control-plane/functions/entitlement-revocation-worker` and the
+`coverage sweep repaired rule` path in
+`control-plane/functions/entitlement-coverage-sweep/src/handler.rs`. The
+architecture page needs a technical review and correction; reported here
+rather than resolved silently.
