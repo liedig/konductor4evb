@@ -1517,7 +1517,6 @@ dependencies = [
  "aws-sdk-eventbridge",
  "aws-smithy-mocks",
  "chrono",
- "entitlement-revocation-worker",
  "konductor-common",
  "lambda_runtime",
  "serde",
@@ -2345,7 +2344,6 @@ name = "konductor-common"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "aws-config",
  "aws-sdk-dynamodb",
  "aws-sdk-eventbridge",
  "aws-sdk-sns",
