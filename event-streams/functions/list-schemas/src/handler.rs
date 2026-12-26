@@ -160,10 +160,8 @@ fn parse_cursor(payload: &Value, filter_hash: &str) -> Result<Option<(String, St
 /// Consumer path: a `subscriber` binding on the queried consumer domain.
 /// Producer path: a `publisher` binding on the queried domain yields that
 /// domain's catalog. Neither parameter: the platform-wide catalog, platform
-/// roles only. Platform roles bypass the entitlement filter even when a
-/// consumer domain is queried (subscriber-entitlements spec: catalog
-/// visibility) — the parameter scopes the consumer view for team callers
-/// only and stays in the filter hash so cursors remain bound to this view.
+/// roles only. Platform roles need no binding on a queried consumer domain,
+/// but the parameter still scopes the catalog to that domain's entitlements.
 async fn resolve_scope(
     ddb: &aws_sdk_dynamodb::Client,
     bindings_table: &str,
@@ -172,7 +170,7 @@ async fn resolve_scope(
     producer: Option<&str>,
 ) -> Result<Scope, Value> {
     match consumer {
-        Some(domain) if is_platform(principal) => Ok(Scope::Platform),
+        Some(domain) if is_platform(principal) => Ok(Scope::Consumer(domain.clone())),
         Some(domain) => {
             let allowed = has_role_binding(
                 &BindingStore::new(ddb.clone(), bindings_table),
@@ -935,7 +933,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn platform_roles_bypass_entitlements_when_a_consumer_domain_is_queried() {
+    async fn platform_roles_see_only_the_queried_consumers_entitled_schemas() {
         set_env();
         let scan = mock!(aws_sdk_dynamodb::Client::scan).then_output(|| {
             let item = HashMap::from([
@@ -970,33 +968,40 @@ mod tests {
             "acme-orders@InternalAudit",
             1,
         );
-        // The queried consumer holds no entitlements at all: the entitlement
-        // filter would hide everything, but platform roles must still see the
-        // full catalog.
-        let empty_entitlements = entitlements_rule("billing", vec![]);
+        let entitled = entitlements_rule("billing", vec!["OrderNotification"]);
+        let unentitled = entitlements_rule("loyalty", vec![]);
         let domain = domain_rule("orders", vec!["prod"]);
         let (ddb, schemas) = clients(
-            &[&scan, &domain, &empty_entitlements],
+            &[&scan, &domain, &entitled, &unentitled],
             &[&registry, &d1, &d2],
         );
 
         for role in ["platform-admin", "platform-auditor"] {
-            let resp = handle(
-                &ddb,
-                &schemas,
-                request(
-                    oauth_platform_context(role),
-                    json!({"consumerDomain": "billing"}),
-                ),
-            )
-            .await
-            .unwrap();
-            assert_eq!(resp["statusCode"], 200, "{role} reads the full catalog");
-            assert_eq!(
-                body(&resp)["items"].as_array().unwrap().len(),
-                2,
-                "{role} bypasses the consumer's entitlement filter"
-            );
+            for (consumer, expected) in [
+                ("billing", vec!["acme-orders@OrderNotification"]),
+                ("loyalty", vec![]),
+            ] {
+                let resp = handle(
+                    &ddb,
+                    &schemas,
+                    request(
+                        oauth_platform_context(role),
+                        json!({ "consumerDomain": consumer }),
+                    ),
+                )
+                .await
+                .unwrap();
+
+                assert_eq!(resp["statusCode"], 200, "{role} needs no binding");
+                let payload = body(&resp);
+                let names: Vec<&str> = payload["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| item["schemaName"].as_str().unwrap())
+                    .collect();
+                assert_eq!(names, expected, "{role} browsing as {consumer}");
+            }
         }
     }
 
