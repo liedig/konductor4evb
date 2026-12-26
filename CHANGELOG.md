@@ -7,6 +7,10 @@ Older rationale is available through the [decision index](docs/decisions/README.
 
 ## Unreleased
 
+- Fix a stack update that failed and rolled back on
+  `SubscriptionsQueueAdmissionOnlyPolicy`. SQS allows one resource in each policy
+  statement, so `SubscriptionsQueue` and `SubscriptionsDlq` now have a policy
+  each.
 - Add the subscription transition protocol (`pr17-review-wave4/T2`). Queued
   state commands now use a per-environment acceptance-time command fence and
   bounded reconciliation, with fail-closed disables when coverage or a rule

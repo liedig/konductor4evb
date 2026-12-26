@@ -1733,39 +1733,65 @@ fn subscriptions_receive_limit_shares_queue_redrive_value() {
 }
 
 #[test]
-fn subscription_command_queue_policy_denies_every_sender_except_the_api_role() {
+fn subscription_command_queue_policies_deny_every_sender_except_the_api_role() {
     let doc = core_template();
-    let policy = resource(&doc, "SubscriptionsQueueAdmissionOnlyPolicy");
-    assert_eq!(text(at(policy, "Type")), "AWS::SQS::QueuePolicy");
-    let queues: Vec<&str> = seq(at(props(policy), "Queues")).iter().map(text).collect();
-    assert_eq!(queues, ["SubscriptionsQueue", "SubscriptionsDlq"]);
+    for (policy_id, queue) in [
+        (
+            "SubscriptionsQueueAdmissionOnlyPolicy",
+            "SubscriptionsQueue",
+        ),
+        ("SubscriptionsDlqAdmissionOnlyPolicy", "SubscriptionsDlq"),
+    ] {
+        let policy = resource(&doc, policy_id);
+        assert_eq!(text(at(policy, "Type")), "AWS::SQS::QueuePolicy");
+        let queues: Vec<&str> = seq(at(props(policy), "Queues")).iter().map(text).collect();
+        assert_eq!(queues, [queue]);
 
-    let statements = seq(at(at(props(policy), "PolicyDocument"), "Statement"));
-    assert_eq!(statements.len(), 1);
-    let deny = &statements[0];
-    assert_eq!(text(at(deny, "Effect")), "Deny");
-    assert_eq!(text(at(deny, "Principal")), "*");
-    assert_eq!(seq(at(deny, "Action")), &["sqs:SendMessage"]);
-    let resources: Vec<&str> = seq(at(deny, "Resource")).iter().map(text).collect();
-    assert_eq!(
-        resources,
-        ["SubscriptionsQueue.Arn", "SubscriptionsDlq.Arn"]
-    );
+        let statements = seq(at(at(props(policy), "PolicyDocument"), "Statement"));
+        assert_eq!(statements.len(), 1);
+        let deny = &statements[0];
+        assert_eq!(text(at(deny, "Effect")), "Deny");
+        assert_eq!(text(at(deny, "Principal")), "*");
+        assert_eq!(seq(at(deny, "Action")), &["sqs:SendMessage"]);
+        assert_eq!(text(at(deny, "Resource")), format!("{queue}.Arn"));
 
-    let exempt: Vec<&str> = seq(at(
-        at(at(deny, "Condition"), "ArnNotLike"),
-        "aws:PrincipalArn",
-    ))
-    .iter()
-    .map(text)
-    .collect();
-    assert_eq!(
-        exempt,
-        [
-            "KonductorApiSqsRole.Arn",
-            "arn:aws:sts::${AWS::AccountId}:assumed-role/konductor-apigw-sqs-role/*"
-        ]
-    );
+        let exempt: Vec<&str> = seq(at(
+            at(at(deny, "Condition"), "ArnNotLike"),
+            "aws:PrincipalArn",
+        ))
+        .iter()
+        .map(text)
+        .collect();
+        assert_eq!(
+            exempt,
+            [
+                "KonductorApiSqsRole.Arn",
+                "arn:aws:sts::${AWS::AccountId}:assumed-role/konductor-apigw-sqs-role/*"
+            ]
+        );
+    }
+}
+
+/// SQS applies a policy document to every queue listed and rejects a statement
+/// with more than one resource, which only surfaces during a stack update.
+#[test]
+fn every_queue_policy_covers_one_queue_with_one_resource_per_statement() {
+    let doc = core_template();
+    for (logical_id, policy) in mapping(at(&doc, "Resources")) {
+        if text(at(policy, "Type")) != "AWS::SQS::QueuePolicy" {
+            continue;
+        }
+        let logical_id = text(logical_id);
+        let queues = seq(at(props(policy), "Queues"));
+        assert_eq!(queues.len(), 1, "{logical_id}");
+        for statement in seq(at(at(props(policy), "PolicyDocument"), "Statement")) {
+            assert_eq!(
+                text(at(statement, "Resource")),
+                format!("{}.Arn", text(&queues[0])),
+                "{logical_id}"
+            );
+        }
+    }
 }
 
 #[test]
