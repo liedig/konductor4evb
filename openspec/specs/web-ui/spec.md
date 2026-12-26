@@ -132,6 +132,14 @@ The console SHALL offer the entitlement-scoped catalog with consumer domain, pro
 - **THEN** the consumer domain filter SHALL default to all domains and list every active domain
 - **AND THEN** selecting a consumer domain SHALL list only the schemas it is entitled to, and selecting all domains SHALL restore the platform-wide list
 
+#### Scenario: Team filters wait for the domain list
+
+- **WHEN** a team member opens the catalog and domain pages are still loading
+- **THEN** the consumer domain filter SHALL list the active domains loaded so far, and the consumer domain, producer, and environment filters SHALL stay disabled
+- **AND THEN** once every page has loaded, or a later page fails, the console SHALL select the first active domain by name as the consumer and enable the filters
+- **AND THEN** with no active domain loaded, the filters SHALL stay disabled
+- **AND THEN** platform roles SHALL NOT wait for the domain list to use the filters or see their first page of schemas
+
 #### Scenario: Filter choices survive filtering
 
 - **WHEN** a viewer selects a producer or an environment

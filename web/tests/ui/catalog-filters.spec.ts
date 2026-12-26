@@ -346,6 +346,37 @@ test.describe('team members', () => {
     await expect(rows(page)).toHaveText([/OrderNotification/])
   })
 
+  test('a response from an earlier visit to a consumer domain cannot restore a revoked producer', async ({ page }) => {
+    await signIn(page, ['team-orders'], 'member@example.com')
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let billingRequests = 0
+    await page.route('**/api/dev/schemas?consumerDomain=billing', async (route) => {
+      billingRequests += 1
+      if (billingRequests === 1) {
+        await held
+        return route.fallback()
+      }
+      await route.fulfill({ json: { items: [SCHEMAS[0]], nextToken: null } })
+    })
+    await page.goto('/catalog')
+    const consumer = page.getByLabel('Consumer domain')
+    await consumer.selectOption('orders')
+    await expect(rows(page)).toHaveText([/MemberUpdated/])
+    await consumer.selectOption('billing')
+    await expect(options(page, 'Producer')).toHaveText(['All producers', 'orders'])
+
+    const earlier = page.waitForResponse('**/api/dev/schemas?consumerDomain=billing')
+    release()
+    await (await earlier).finished()
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100)))
+
+    await expect(options(page, 'Producer')).toHaveText(['All producers', 'orders'])
+    await expect(rows(page)).toHaveText([/OrderNotification/])
+  })
+
   test('a failed later domain page still opens the catalog', async ({ page }) => {
     await signIn(page, ['team-orders'], 'member@example.com')
     await failDomains(page, 'second')

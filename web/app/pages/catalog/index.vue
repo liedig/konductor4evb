@@ -90,10 +90,13 @@ const emptyState = computed(() => {
 // only the latest request may write into the list, or stale responses
 // duplicate rows.
 let requestSeq = 0
+// Counted rather than compared by name: after switching away and back,
+// responses from the earlier visit may list producers since revoked.
+let consumerVisit = 0
 
 async function load(reset = true) {
   const seq = ++requestSeq
-  const requestedConsumer = consumerDomain.value
+  const requestedVisit = consumerVisit
   pending.value = true
   errorMessage.value = ''
   if (reset) {
@@ -102,7 +105,7 @@ async function load(reset = true) {
   }
   try {
     const response = await catalog.listSchemas({
-      consumerDomain: requestedConsumer || undefined,
+      consumerDomain: consumerDomain.value || undefined,
       producerDomain: producerFilter.value || undefined,
       environment: environmentFilter.value || undefined,
       nextToken: nextToken.value,
@@ -110,7 +113,7 @@ async function load(reset = true) {
     const items = response.items ?? []
     // A superseded response still names producers this consumer domain is
     // entitled to, which the narrower request that replaced it may not.
-    if (requestedConsumer === consumerDomain.value) {
+    if (requestedVisit === consumerVisit) {
       loadedProducers.value.push(...items.flatMap(item => item.producerDomain ?? []))
     }
     if (seq !== requestSeq) return
@@ -144,6 +147,7 @@ onMounted(async () => {
   }
   load()
   watch(consumerDomain, () => {
+    consumerVisit += 1
     if (session.isPlatformRole) return
     loadedProducers.value = []
     producerFilter.value = ''
