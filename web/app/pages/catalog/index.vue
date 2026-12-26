@@ -9,6 +9,7 @@ const session = useSessionStore()
 const domainsApi = useDomains()
 const catalog = useCatalog()
 const config = useKonductorConfig()
+const toast = useToast()
 
 const activeDomains = ref<string[]>([])
 const loadedProducers = ref<string[]>([])
@@ -54,6 +55,9 @@ async function loadActiveDomains() {
 }
 
 const needsConsumerDomain = computed(() => !session.isPlatformRole && activeDomains.value.length === 0)
+// Teams get their default consumer domain once every domain page has loaded;
+// a choice made before that would be overwritten.
+const filtersDisabled = computed(() => !session.isPlatformRole && !consumerDomain.value)
 
 const emptyState = computed(() => {
   if (producerFilter.value || environmentFilter.value) {
@@ -89,6 +93,7 @@ let requestSeq = 0
 
 async function load(reset = true) {
   const seq = ++requestSeq
+  const requestedConsumer = consumerDomain.value
   pending.value = true
   errorMessage.value = ''
   if (reset) {
@@ -97,19 +102,25 @@ async function load(reset = true) {
   }
   try {
     const response = await catalog.listSchemas({
-      consumerDomain: consumerDomain.value || undefined,
+      consumerDomain: requestedConsumer || undefined,
       producerDomain: producerFilter.value || undefined,
       environment: environmentFilter.value || undefined,
       nextToken: nextToken.value,
     })
-    if (seq !== requestSeq) return
     const items = response.items ?? []
+    // A superseded response still names producers this consumer domain is
+    // entitled to, which the narrower request that replaced it may not.
+    if (requestedConsumer === consumerDomain.value) {
+      loadedProducers.value.push(...items.flatMap(item => item.producerDomain ?? []))
+    }
+    if (seq !== requestSeq) return
     schemas.value.push(...items)
-    loadedProducers.value.push(...items.flatMap(item => item.producerDomain ?? []))
     nextToken.value = response.nextToken
   } catch (error) {
     if (seq !== requestSeq) return
-    errorMessage.value = error instanceof ApiError ? error.message : 'Failed to load the catalog'
+    const message = error instanceof ApiError ? error.message : 'Failed to load the catalog'
+    if (reset) errorMessage.value = message
+    else toast.error(message)
   } finally {
     if (seq === requestSeq) pending.value = false
   }
@@ -163,19 +174,19 @@ function detailHref(schema: SchemaSummary) {
         label="Consumer domain"
         :placeholder="session.isPlatformRole ? undefined : 'Select a consumer domain'"
         :options="consumerOptions"
-        :disabled="needsConsumerDomain"
+        :disabled="filtersDisabled"
       />
       <NxSelect
         v-model="producerFilter"
         label="Producer"
         :options="producerOptions"
-        :disabled="needsConsumerDomain"
+        :disabled="filtersDisabled"
       />
       <NxSelect
         v-model="environmentFilter"
         label="Environment"
         :options="environmentOptions"
-        :disabled="needsConsumerDomain"
+        :disabled="filtersDisabled"
       />
     </div>
 

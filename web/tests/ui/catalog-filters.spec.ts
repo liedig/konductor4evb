@@ -11,6 +11,7 @@ import { expect, test } from './fixtures'
  */
 
 const PAGE_SIZE = 2
+const SERVER_ERROR = { code: 'InternalServerException', message: 'Internal server error' }
 
 const ENTITLED: Record<string, string[]> = {
   billing: ['acme-orders@OrderNotification', 'acme-shipping@ParcelScanned'],
@@ -57,7 +58,7 @@ async function failDomains(page: Page, from: 'first' | 'second') {
   await page.route('**/api/dev/domains**', async (route) => {
     const isFirstPage = !new URL(route.request().url()).searchParams.has('nextToken')
     if (from === 'second' && isFirstPage) return route.fallback()
-    await route.fulfill({ status: 500, json: { message: 'Internal server error' } })
+    await route.fulfill({ status: 500, json: SERVER_ERROR })
   })
 }
 
@@ -194,18 +195,18 @@ test.describe('platform roles', () => {
     await expect(rows(page)).toHaveCount(2)
     let failing = true
     await page.route('**/api/dev/schemas?**', route => failing
-      ? route.fulfill({ status: 500, json: { message: 'Internal server error' } })
+      ? route.fulfill({ status: 500, json: SERVER_ERROR })
       : route.fallback())
     const loadMore = page.getByRole('button', { name: 'Load more' })
 
     await loadMore.click()
-    await expect(page.getByRole('alert')).toBeVisible()
+    await expect(page.getByText(SERVER_ERROR.message, { exact: true })).toBeVisible()
+    await expect(page.getByRole('alert')).toHaveCount(0)
     await expect(rows(page)).toHaveCount(2)
 
     failing = false
     await loadMore.click()
     await expect(rows(page)).toHaveCount(4)
-    await expect(page.getByRole('alert')).toHaveCount(0)
   })
 
   test('loading the next page shows progress on the button only', async ({ page }) => {
@@ -225,10 +226,10 @@ test.describe('platform roles', () => {
   test('a failed first page reports the error without an empty-list explanation', async ({ page }) => {
     await signIn(page, ['platform-admin'])
     await page.route('**/api/dev/schemas**', route =>
-      route.fulfill({ status: 500, json: { message: 'Internal server error' } }))
+      route.fulfill({ status: 500, json: SERVER_ERROR }))
     await page.goto('/catalog')
 
-    await expect(page.getByRole('alert')).toBeVisible()
+    await expect(page.getByRole('alert')).toHaveText(SERVER_ERROR.message)
     await expect(page.getByText('No schemas registered')).toBeHidden()
   })
 
@@ -317,6 +318,32 @@ test.describe('team members', () => {
 
     release()
     await expect(rows(page)).toHaveCount(2)
+  })
+
+  test('filters stay disabled until the whole domain list has loaded', async ({ page }) => {
+    await signIn(page, ['team-orders'], 'member@example.com')
+    const release = await holdRoute(page, '**/api/dev/domains?nextToken=**')
+    await page.goto('/catalog')
+    const consumer = page.getByLabel('Consumer domain')
+    await expect(options(page, 'Consumer domain').filter({ hasText: 'orders' })).toHaveCount(1)
+    await expect(consumer).toBeDisabled()
+
+    release()
+    await expect(consumer).toBeEnabled()
+    await expect(consumer).toHaveValue('billing')
+    await expect(rows(page)).toHaveCount(2)
+  })
+
+  test('an environment chosen during the first load keeps every covered producer selectable', async ({ page }) => {
+    await signIn(page, ['team-orders'], 'member@example.com')
+    const release = await holdRoute(page, '**/api/dev/schemas?consumerDomain=billing')
+    await page.goto('/catalog')
+    await page.getByLabel('Environment').selectOption('dev')
+    await expect(rows(page)).toHaveText([/OrderNotification/])
+
+    release()
+    await expect(options(page, 'Producer')).toHaveText(['All producers', 'orders', 'shipping'])
+    await expect(rows(page)).toHaveText([/OrderNotification/])
   })
 
   test('a failed later domain page still opens the catalog', async ({ page }) => {
