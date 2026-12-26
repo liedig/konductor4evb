@@ -1,7 +1,7 @@
 ---
 name: ui-reviewer
 description: Reviews web console changes (Vue/Nuxt/TypeScript under web/) for adherence to the Konductor design system, Nx* primitive kit, interaction contracts, and Playwright testing conventions. Catches raw-control drift, hardcoded colors, broken modal/confirm/toast contracts, missing accessibility semantics, and absent UI test coverage that eslint and vue-tsc cannot detect.
-model: kimi-k2.6
+model: glm-5.3
 tools: ["Read", "Grep", "Glob"]
 ---
 
