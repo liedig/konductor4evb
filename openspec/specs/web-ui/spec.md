@@ -147,6 +147,13 @@ The console SHALL offer the entitlement-scoped catalog with consumer domain, pro
 - **AND THEN** the environment choices SHALL follow the runtime configuration's environment list
 - **AND THEN** platform roles SHALL be offered every active domain as a producer, whether or not its schemas are on the loaded page
 
+#### Scenario: Switching consumer domain resets the producer choices
+
+- **WHEN** a team member selects a different consumer domain
+- **THEN** the producer filter SHALL return to all producers and offer only producers learned from that domain's current visit
+- **AND THEN** a response requested during an earlier visit, including an earlier visit to the same domain, SHALL NOT add a producer
+- **AND THEN** within one visit, a response replaced by a producer or environment change SHALL still add its producers
+
 #### Scenario: Empty catalog explains itself
 
 - **WHEN** the selected filters return no schemas
