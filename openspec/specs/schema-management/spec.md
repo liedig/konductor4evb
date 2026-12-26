@@ -8,7 +8,7 @@ How event schemas are discovered and managed: read-only discovery across each do
 
 ### Requirement: Schema discovery
 
-The control plane SHALL provide read-only schema discovery as an entitlement-filtered consumer catalog. `GET /schemas?consumerDomain={consumerDomain}` SHALL list exactly the schemas covered by the consumer domain's current entitlements, expanded across environments from the per-environment registries (source of truth), deduplicating overlapping pattern coverage, and reporting the latest version per environment. Each listed item SHALL also report `lastModifiedAt` — the newest version-creation time reported by any of the schema's environment registries — and SHALL omit the field when no registry reports a date. Producer-domain and environment filters MAY narrow the expansion, and pagination SHALL use an opaque continuation token carrying cursors only, never authorization state. `GET /schemas/{schemaName}?consumerDomain={consumerDomain}&domain={producerDomain}` SHALL return schema detail including per-environment latest versions and the latest content under the same coverage check. Both routes SHALL require the caller to hold a `subscriber` binding on the queried consumer domain. `platform-admin` and `platform-auditor` callers SHALL bypass the entitlement filter on every catalog request — with or without a `consumerDomain` parameter — and receive the platform-wide catalog unfiltered by entitlements; the `consumerDomain` parameter SHALL continue to scope the consumer view for non-platform callers. No separate schema or catalog table SHALL be introduced.
+The control plane SHALL provide read-only schema discovery as an entitlement-filtered consumer catalog. `GET /schemas?consumerDomain={consumerDomain}` SHALL list exactly the schemas covered by the consumer domain's current entitlements, expanded across environments from the per-environment registries (source of truth), deduplicating overlapping pattern coverage, and reporting the latest version per environment. Each listed item SHALL also report `lastModifiedAt` — the newest version-creation time reported by any of the schema's environment registries — and SHALL omit the field when no registry reports a date. Producer-domain and environment filters MAY narrow the expansion, and pagination SHALL use an opaque continuation token carrying cursors only, never authorization state. `GET /schemas/{schemaName}?consumerDomain={consumerDomain}&domain={producerDomain}` SHALL return schema detail including per-environment latest versions and the latest content under the same coverage check. Both routes SHALL require the caller to hold a `subscriber` binding on the queried consumer domain. `platform-admin` and `platform-auditor` callers SHALL need no binding. Without `consumerDomain` their catalog list SHALL be platform-wide and unfiltered by entitlements; with `consumerDomain` it SHALL list only the schemas covered by that domain's current entitlements, as for any other caller. Schema detail SHALL remain readable by platform roles regardless of coverage. No separate schema or catalog table SHALL be introduced.
 
 A caller holding a `publisher` binding on a producer domain SHALL be able to view that domain's own catalog without any consumer entitlement: `GET /schemas?domain={producerDomain}` (no `consumerDomain`) SHALL return the producer domain's schemas with the latest version per environment and the same `lastModifiedAt` reporting, and `GET /schemas/{schemaName}?domain={producerDomain}` SHALL return detail, under the same registry-backed expansion. The producer scope SHALL NOT expose other domains' schemas and SHALL NOT require or consult entitlements.
 
@@ -66,11 +66,18 @@ A caller holding a `publisher` binding on a producer domain SHALL be able to vie
 - **THEN** the response SHALL span all discoverable schemas unfiltered by entitlements
 - **AND THEN** `platform-auditor` SHALL NOT be able to perform any mutation
 
+#### Scenario: Platform roles browse as a consumer domain
+
+- **WHEN** a `platform-admin` or `platform-auditor` caller requests `GET /schemas?consumerDomain=checkout`
+- **THEN** the response SHALL list exactly the schemas covered by `checkout`'s current entitlements, without requiring a `subscriber` binding
+- **AND THEN** a consumer domain with no current entitlements SHALL yield an empty list
+
 #### Scenario: Pages follow a stable ordering without duplicates
 
 - **WHEN** a caller pages through the catalog with a continuation token
 - **THEN** entries SHALL be ordered by producer domain and schema name
 - **AND THEN** no schema SHALL appear twice within the page sequence
+- **AND THEN** a covered schema that exists in only some environments SHALL NOT be skipped
 
 #### Scenario: Items report the latest modification across environments
 
@@ -284,7 +291,7 @@ Publisher authorization SHALL permit only schema creation and version appending 
 - **THEN** the IAM surface SHALL authorize the same schema operations and enforce the same domain constraints as the OAuth surface
 ### Requirement: Schema discovery is read-only
 
-The schema-management capability SHALL provide schema creation, append-only version registration, and promotion only through the publisher-authorized operations defined by `add-publisher-apis` and `promote-schema-versions`. It SHALL NOT provide publisher operations for schema replacement, retirement, version deletion, schema deletion, registry lifecycle, or registry policy administration. Discovery SHALL be filtered by the caller-visible consumer domain's current entitlements for non-platform callers; the interim baseline in which any authenticated caller could discover any active domain's schemas SHALL NOT remain available.
+The schema-management capability SHALL provide schema creation, append-only version registration, and promotion only through the publisher-authorized operations defined by `add-publisher-apis` and `promote-schema-versions`. It SHALL NOT provide publisher operations for schema replacement, retirement, version deletion, schema deletion, registry lifecycle, or registry policy administration. Discovery SHALL be filtered by the queried consumer domain's current entitlements, and only platform roles SHALL be able to discover schemas without naming a consumer domain or a domain they publish for; the interim baseline in which any authenticated caller could discover any active domain's schemas SHALL NOT remain available.
 
 #### Scenario: Only append-only write operations exposed
 

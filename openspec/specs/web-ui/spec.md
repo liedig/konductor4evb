@@ -124,7 +124,37 @@ Platform admins SHALL review pending registrations from a dedicated inbox showin
 
 ### Requirement: Catalog discovery and subscription journeys
 
-The console SHALL offer the entitlement-scoped catalog with producer and environment filters, schema detail (per-environment latest versions, JSON content), and a subscribe action that confirms the consumer domain and reports activation progress by polling until the subscription settles (surfacing the failure reason when one is recorded). When the schema is present in only some environments, the subscribe journey SHALL state which environments will materialize now and which will follow automatically on promotion. "My subscriptions" SHALL list inbound subscriptions with pause/resume/unsubscribe, SHALL render per-environment state including awaiting-promotion and per-environment failure with its recorded detail, and SHALL allow pausing or resuming environments that have not materialized yet; the domain detail page SHALL show outbound subscriptions (who consumes this domain's schemas) as a summary — at most the five most recently created subscriptions, newest first — and SHALL link to a dedicated subscriptions view listing every outbound subscription with the same columns. Producers SHALL see their own domain's schemas on the domain page without needing an entitlement.
+The console SHALL offer the entitlement-scoped catalog with consumer domain, producer, and environment filters, schema detail (per-environment latest versions, JSON content), and a subscribe action that confirms the consumer domain and reports activation progress by polling until the subscription settles (surfacing the failure reason when one is recorded). When the schema is present in only some environments, the subscribe journey SHALL state which environments will materialize now and which will follow automatically on promotion. "My subscriptions" SHALL list inbound subscriptions with pause/resume/unsubscribe, SHALL render per-environment state including awaiting-promotion and per-environment failure with its recorded detail, and SHALL allow pausing or resuming environments that have not materialized yet; the domain detail page SHALL show outbound subscriptions (who consumes this domain's schemas) as a summary — at most the five most recently created subscriptions, newest first — and SHALL link to a dedicated subscriptions view listing every outbound subscription with the same columns. Producers SHALL see their own domain's schemas on the domain page without needing an entitlement.
+
+#### Scenario: Platform roles filter the catalog by consumer domain
+
+- **WHEN** a platform role opens the catalog
+- **THEN** the consumer domain filter SHALL default to all domains and list every active domain
+- **AND THEN** selecting a consumer domain SHALL list only the schemas it is entitled to, and selecting all domains SHALL restore the platform-wide list
+
+#### Scenario: Filter choices survive filtering
+
+- **WHEN** a viewer selects a producer or an environment
+- **THEN** the other producers and environments SHALL remain selectable
+- **AND THEN** the environment choices SHALL follow the runtime configuration's environment list
+- **AND THEN** platform roles SHALL be offered every active domain as a producer, whether or not its schemas are on the loaded page
+
+#### Scenario: Empty catalog explains itself
+
+- **WHEN** the selected filters return no schemas
+- **THEN** with no producer or environment filter, the console SHALL state that the selected consumer domain has no coverage, or that no schemas are registered when no consumer domain is selected
+- **AND THEN** with a producer or environment filter, the console SHALL suggest changing it, and SHALL also name missing entitlements as a possible cause when a consumer domain is selected
+
+#### Scenario: Domain list fails to load
+
+- **WHEN** some or all pages of the domain list fail to load
+- **THEN** the console SHALL report that domains are missing and keep the domains already loaded selectable
+- **AND THEN** it SHALL NOT claim that the viewer has no active domains
+
+#### Scenario: Next catalog page fails to load
+
+- **WHEN** loading a further page of the catalog fails
+- **THEN** the console SHALL report the error, keep the schemas already listed, and allow the page to be requested again
 
 #### Scenario: Subscribe confirms and tracks activation
 

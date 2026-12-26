@@ -576,10 +576,13 @@ paths:
         per-environment registries (the source of truth), deduplicated across
         overlapping grants, with the latest version per environment so skew is
         visible before subscribing. Requires a `subscriber` binding on the
-        consumer domain. `platform-admin` and `platform-auditor` callers may
-        omit `consumerDomain` to inspect the platform-wide catalog. A consumer
-        domain with no entitlements receives an empty list — enumeration
-        reveals nothing about what exists. Pagination uses an opaque
+        consumer domain.
+        A publisher may omit `consumerDomain` and pass `domain` to list the
+        schemas of a domain it publishes for.
+        Platform roles exist only on the OAuth surface, so the platform-wide
+        catalog is not available here.
+        A consumer domain with no entitlements receives an empty list —
+        enumeration reveals nothing about what exists. Pagination uses an opaque
         continuation token bound to the request's filter set; authorization is
         re-evaluated on every page.
       x-amazon-apigateway-auth:
@@ -588,7 +591,7 @@ paths:
         - name: consumerDomain
           in: query
           required: false
-          description: The consumer domain whose entitlements expand into the catalog. Omit only as a platform role.
+          description: The consumer domain whose entitlements expand into the catalog. Omit only as a publisher of the producer domain.
           schema:
             type: string
         - name: domain
@@ -897,11 +900,12 @@ paths:
       operationId: DescribeSchema
       summary: Describe a schema including per-environment latest versions
       description: >
-        Full schema detail under the same coverage check as the catalog: a
-        `subscriber` binding on the consumer domain plus a current covering
-        entitlement. Platform roles may omit `consumerDomain` to inspect any
-        schema. Uncovered targets receive 403; a schema absent from every
-        environment receives 404.
+        Full schema detail. Requires a `subscriber` binding on the consumer
+        domain plus a current covering entitlement, or, without
+        `consumerDomain`, a `publisher` binding on the producer domain.
+        Platform roles exist only on the OAuth surface.
+        Uncovered targets receive 403; a schema absent from every environment
+        receives 404.
       x-amazon-apigateway-auth:
         type: AWS_IAM
       parameters:
@@ -920,7 +924,7 @@ paths:
         - name: consumerDomain
           in: query
           required: false
-          description: The consumer domain whose coverage authorizes the read. Omit only as a platform role.
+          description: The consumer domain whose coverage authorizes the read. Omit only as a publisher of the producer domain.
           schema:
             type: string
       responses:

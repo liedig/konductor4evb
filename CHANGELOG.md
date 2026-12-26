@@ -7,6 +7,20 @@ Older rationale is available through the [decision index](docs/decisions/README.
 
 ## Unreleased
 
+- Fix `GET /schemas` paging, for every caller. A schema that existed in only
+  some of its producer's environments could be missing from every page.
+- Fix the schema catalog's filters for platform roles. Selecting a consumer
+  domain now lists only the schemas that domain is entitled to; since October
+  the API had ignored `consumerDomain` for `platform-admin` and
+  `platform-auditor`. A platform-role client that sends `consumerDomain` and
+  expects the full catalog must drop the parameter. In the console, platform
+  roles can return to "All domains", every active domain is offered as a
+  consumer and a producer, and an empty result explains itself. For every
+  user, choosing a producer or environment no longer removes the other
+  choices, and a failed domain list is reported instead of being shown as
+  "No active domains". A failed "Load more" keeps the schemas already listed.
+  See the
+  [decision](docs/decisions/catalog-consumer-filter.md).
 - Add the subscription transition protocol (`pr17-review-wave4/T2`). Queued
   state commands now use a per-environment acceptance-time command fence and
   bounded reconciliation, with fail-closed disables when coverage or a rule

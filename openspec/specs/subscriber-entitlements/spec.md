@@ -178,7 +178,7 @@ Revocation SHALL take effect for new decisions synchronously with the entitlemen
 
 ### Requirement: Schema catalog visibility follows entitlement coverage
 
-The consumer schema catalog SHALL expose exactly the schemas covered by the queried consumer domain's current entitlements, expanded across environments against the per-environment registries with overlapping coverage deduplicated. A consumer domain with no current entitlements SHALL receive an empty catalog list. Every catalog page and detail request SHALL re-evaluate current entitlements; continuation tokens SHALL be cursors only and SHALL NOT snapshot authorization state. `platform-admin` and `platform-auditor` SHALL bypass the entitlement filter for platform-wide inspection, with `platform-auditor` read-only. No catalog table SHALL be introduced; registries remain the source of truth.
+The consumer schema catalog SHALL expose exactly the schemas covered by the queried consumer domain's current entitlements, expanded across environments against the per-environment registries with overlapping coverage deduplicated. A consumer domain with no current entitlements SHALL receive an empty catalog list. Every catalog page and detail request SHALL re-evaluate current entitlements; continuation tokens SHALL be cursors only and SHALL NOT snapshot authorization state. `platform-admin` and `platform-auditor` SHALL receive the platform-wide catalog, unfiltered by entitlements, when they query no consumer domain, with `platform-auditor` read-only. No catalog table SHALL be introduced; registries remain the source of truth.
 
 #### Scenario: Catalog expands current entitlements
 
@@ -202,5 +202,5 @@ The consumer schema catalog SHALL expose exactly the schemas covered by the quer
 - **THEN** the response SHALL span all discoverable schemas unfiltered by entitlements
 - **AND THEN** `platform-auditor` SHALL NOT be able to perform any mutation
 - **WHEN** a `platform-admin` or `platform-auditor` caller requests the catalog with a consumer domain
-- **THEN** the response SHALL still span all discoverable schemas, unfiltered by that consumer domain's entitlements
-- **AND THEN** the consumer domain parameter SHALL continue to scope the response for non-platform callers
+- **THEN** the response SHALL contain only the schemas covered by that consumer domain's current entitlements
+- **AND THEN** no `subscriber` binding SHALL be required of the platform role
