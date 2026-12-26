@@ -7,6 +7,8 @@ Older rationale is available through the [decision index](docs/decisions/README.
 
 ## Unreleased
 
+- Fix `GET /schemas` paging, for every caller. A schema that existed in only
+  some of its producer's environments could be missing from every page.
 - Fix the schema catalog's filters for platform roles. Selecting a consumer
   domain now lists only the schemas that domain is entitled to; since October
   the API had ignored `consumerDomain` for `platform-admin` and

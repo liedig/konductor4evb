@@ -702,6 +702,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paging_reaches_schemas_found_only_in_a_later_environment() {
+        set_env();
+        let entitlements = entitlements_rule("billing", vec!["B", "C", "D", "E"]);
+        let domain = domain_rule("orders", vec!["dev", "prod"]);
+        let dev = registry_rule(
+            "acme-dev-orders-schema-registry",
+            vec![
+                "acme-orders@A",
+                "acme-orders@B",
+                "acme-orders@D",
+                "acme-orders@E",
+            ],
+        );
+        let prod = registry_rule("acme-prod-orders-schema-registry", vec!["acme-orders@C"]);
+        let describe = mock!(aws_sdk_schemas::Client::describe_schema)
+            .then_output(|| DescribeSchemaOutput::builder().schema_version("1").build());
+        let (ddb, schemas) = clients(&[&entitlements, &domain], &[&dev, &prod, &describe]);
+
+        let mut names: Vec<String> = Vec::new();
+        let mut params = json!({ "consumerDomain": "billing", "maxResults": "2" });
+        loop {
+            let page = handle(
+                &ddb,
+                &schemas,
+                request(oauth_platform_context("platform-admin"), params.clone()),
+            )
+            .await
+            .unwrap();
+            let page = body(&page);
+            names.extend(
+                page["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| item["schemaName"].as_str().unwrap().to_string()),
+            );
+            if page["nextToken"].is_null() {
+                break;
+            }
+            params["nextToken"] = page["nextToken"].clone();
+        }
+
+        assert_eq!(
+            names,
+            [
+                "acme-orders@B",
+                "acme-orders@C",
+                "acme-orders@D",
+                "acme-orders@E"
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn revoked_coverage_never_appears_in_a_later_page() {
         set_env();
         // Page 1: the grant covers both schemas; the first page emits

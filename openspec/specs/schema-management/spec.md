@@ -77,6 +77,7 @@ A caller holding a `publisher` binding on a producer domain SHALL be able to vie
 - **WHEN** a caller pages through the catalog with a continuation token
 - **THEN** entries SHALL be ordered by producer domain and schema name
 - **AND THEN** no schema SHALL appear twice within the page sequence
+- **AND THEN** a covered schema that exists in only some environments SHALL NOT be skipped
 
 #### Scenario: Items report the latest modification across environments
 
