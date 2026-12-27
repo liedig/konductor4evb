@@ -111,7 +111,7 @@ Konductor ships a role-gated web console (`web/`, Nuxt + Tailwind, statically ho
 ## Current Scope
 
 - **No domain deletion API.** Domain teardown is handled by `make teardown-domain`, which drives the same deprovisioning workflow used by the provisioning saga's rollback path. A domain whose registry still holds schemas, or whose platform or application bus still carries rules, needs those removed by hand first (see [domain recovery](docs/operations/domain-recovery.md#schemas-and-event-bus-rules-block-deprovisioning)). A `DELETE /domains` flow is planned.
-- **Schema discovery follows entitlement coverage.** The consumer catalog (`GET /schemas?consumerDomain=…`) shows exactly what a domain's entitlements cover — publishing and schema writes are gated by per-domain role bindings, and subscribing additionally requires a covering entitlement. Platform roles get the platform-wide view.
+- **Schema discovery follows entitlement coverage.** The consumer catalog (`GET /schemas?consumerDomain=…`) shows exactly what a domain's entitlements cover — publishing and schema writes are gated by per-domain role bindings, and subscribing additionally requires a covering entitlement. Platform roles get the platform-wide view when they name no consumer domain.
 
 ## Technology
 

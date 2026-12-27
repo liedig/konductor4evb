@@ -180,7 +180,7 @@ Konductor validates your `data` against the schema's latest version **before** a
 
 ## Discovering schemas
 
-`GET /schemas?consumerDomain={domain}` is the subscriber catalog: it expands that consumer domain's entitlements into the covered schemas with the latest version per environment—every listed entry is currently subscribable. `GET /schemas/{schemaName}?consumerDomain={domain}&domain={producer}` returns detail including content; uncovered targets answer `403`. Platform roles omit `consumerDomain` for the platform-wide view. See [Domain Management Guide — Discovering schemas](subscriptions.md#discovering-schemas).
+`GET /schemas?consumerDomain={domain}` is the subscriber catalog: it expands that consumer domain's entitlements into the covered schemas with the latest version per environment—every listed entry is currently subscribable. `GET /schemas/{schemaName}?consumerDomain={domain}&domain={producer}` returns detail including content; uncovered targets answer `403`. Platform roles omit `consumerDomain` for the platform-wide view, or name a consumer domain to list only what it is entitled to. See [Domain Management Guide — Discovering schemas](subscriptions.md#discovering-schemas).
 
 ## Inspecting composed contracts
 

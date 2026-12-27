@@ -138,26 +138,20 @@ pub async fn list_catalog(
             Some(_) => continue,
             None => domain.environments.clone(),
         };
+        // Every environment is read before the page is cut: a schema that exists
+        // only in a later environment can sort before names already collected,
+        // and the watermark would skip it for good.
         for env_name in &environments {
             let registry = format!("{organization}-{env_name}-{producer}-schema-registry");
-            for name in list_schema_names(schemas, &registry).await? {
-                if !covered(scope, patterns, &name) {
-                    continue;
-                }
-                let key = (producer.clone(), name);
-                if let Some((wp, ws)) = &query.watermark {
-                    if key <= (wp.clone(), ws.clone()) {
-                        continue;
-                    }
-                }
-                collected.insert(key);
-                if collected.len() >= query.limit {
-                    break;
-                }
-            }
-            if collected.len() >= query.limit {
-                break;
-            }
+            collected.extend(
+                list_schema_names(schemas, &registry)
+                    .await?
+                    .into_iter()
+                    .filter(|name| covered(scope, patterns, name))
+                    .map(|name| (producer.clone(), name))
+                    .filter(|key| query.watermark.as_ref().is_none_or(|mark| key > mark))
+                    .take(query.limit),
+            );
         }
         environments_by_producer.insert(producer.clone(), environments);
     }
