@@ -651,6 +651,7 @@ class DefaultApi:
             '202': "CommandAccepted",
             '400': "ErrorResponse",
             '403': "ErrorResponse",
+            '503': "ErrorResponse",
         }
         response_data = self.api_client.call_api(
             *_param,
@@ -720,6 +721,7 @@ class DefaultApi:
             '202': "CommandAccepted",
             '400': "ErrorResponse",
             '403': "ErrorResponse",
+            '503': "ErrorResponse",
         }
         response_data = self.api_client.call_api(
             *_param,
@@ -789,6 +791,7 @@ class DefaultApi:
             '202': "CommandAccepted",
             '400': "ErrorResponse",
             '403': "ErrorResponse",
+            '503': "ErrorResponse",
         }
         response_data = self.api_client.call_api(
             *_param,
@@ -930,6 +933,7 @@ class DefaultApi:
             '202': "CommandAccepted",
             '400': "ErrorResponse",
             '403': "ErrorResponse",
+            '503': "ErrorResponse",
         }
         response_data = self.api_client.call_api(
             *_param,
@@ -999,6 +1003,7 @@ class DefaultApi:
             '202': "CommandAccepted",
             '400': "ErrorResponse",
             '403': "ErrorResponse",
+            '503': "ErrorResponse",
         }
         response_data = self.api_client.call_api(
             *_param,
@@ -1068,6 +1073,7 @@ class DefaultApi:
             '202': "CommandAccepted",
             '400': "ErrorResponse",
             '403': "ErrorResponse",
+            '503': "ErrorResponse",
         }
         response_data = self.api_client.call_api(
             *_param,
