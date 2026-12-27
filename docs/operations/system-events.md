@@ -82,6 +82,10 @@ snapshots).
   depth alarm. These queues are separate from the projector's Lambda failure
   destination on purpose: one path protects projection, the other protects
   fan-out.
+- **Router failures** (the router runs and fails): after two Lambda retries the
+  event goes to `konductor-system-events-target-dlq`. Fix the cause, invoke
+  `konductor-system-event-router` with the message body as its payload, then
+  delete the message.
 - **Consumer endpoint delivery failures** (SNS cannot deliver to a subscriber's
   SQS queue or Lambda): the endpoint owner's responsibility; their
   subscription's own DLQ and redrive policy apply.

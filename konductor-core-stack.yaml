@@ -2171,6 +2171,9 @@ Resources:
           KONDUKTOR_EVENT_BUS: !GetAtt KonductorEventBus.Arn
           ENVIRONMENTS: !Join [",", !Ref Environments]
           REPIN_STATE_MACHINE_ARN: !Ref RepinSchemaEnvWorkflow
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt LambdaFailureDlq.Arn
       Policies:
         - Version: '2012-10-17'
           Statement:
@@ -2859,6 +2862,9 @@ Resources:
           ORGANIZATION: !Ref Organization
           PLATFORM_PARTITION: !Ref "AWS::Partition"
           PLATFORM_ACCOUNT_ID: !Ref "AWS::AccountId"
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt SystemEventTargetDlq.Arn
       Policies:
         - Version: '2012-10-17'
           Statement:
@@ -2912,6 +2918,26 @@ Resources:
     Properties:
       QueueName: !Sub "konductor-system-events-target-dlq"
       MessageRetentionPeriod: 1209600
+
+  SystemEventTargetDlqPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref SystemEventTargetDlq
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt SystemEventTargetDlq.Arn
+            Condition:
+              ArnLike:
+                # SchemaPromotionFailed email is routed from the control-plane bus.
+                "aws:SourceArn":
+                  - !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/${SystemEventBus}/*"
+                  - !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/${KonductorEventBus}/konductor-schema-promotion-failed-email"
 
   SystemEventTargetDlqDepthAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -4479,6 +4505,9 @@ Resources:
       Environment:
         Variables:
           ORGANIZATION: !Ref Organization
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt LambdaFailureDlq.Arn
       Policies:
         - Version: '2012-10-17'
           Statement:

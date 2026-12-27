@@ -891,3 +891,18 @@ the implemented behavior. Evidence:
 `control-plane/functions/entitlement-coverage-sweep/src/handler.rs`. The
 architecture page needs a technical review and correction; reported here
 rather than resolved silently.
+
+## D37
+
+**Failed system-event emails do not reach the system-event DLQ.** The
+[system events reference](system-events.md) says transient SES failures retry at
+the rule and land in the system-event DLQ, and the
+[subscriptions side-effect record](../development/side-effects/subscriptions.md)
+says the same of `system-event-notifier`. When the function itself fails, Lambda
+retries it and then uses the function's dead-letter queue, which the core
+template sets to `konductor-lambda-failure-dlq`. Only events EventBridge cannot
+hand to Lambda reach `konductor-system-events-target-dlq`. The
+[operations page](../operations/system-events.md) also says each target has its
+own dead-letter queue; the router and notifier rules share one. The messages are
+retained for 14 days either way. Reported here rather than resolved silently:
+either move the notifier's queue or correct the three pages.
