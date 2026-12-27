@@ -1,7 +1,7 @@
 ---
 name: rust-reviewer
 description: Reviews Rust Lambda functions and shared library code for correctness, error handling quality, and adherence to Konductor for Amazon EventBridge conventions. Catches DynamoDB misuse, serde gaps, event payload drift, sensitive data leakage, and architectural boundary violations that clippy cannot detect.
-model: kimi-k2.6
+model: glm-5.3
 tools: ["Read", "Grep", "Glob"]
 ---
 
