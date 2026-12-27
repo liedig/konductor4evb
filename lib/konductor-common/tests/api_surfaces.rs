@@ -1766,7 +1766,7 @@ fn subscription_command_queue_policies_deny_every_sender_except_the_api_role() {
             exempt,
             [
                 "KonductorApiSqsRole.Arn",
-                "arn:aws:sts::${AWS::AccountId}:assumed-role/konductor-apigw-sqs-role/*"
+                "arn:aws:sts::${AWS::AccountId}:assumed-role/${KonductorApiSqsRole}/*"
             ]
         );
     }

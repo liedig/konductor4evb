@@ -639,7 +639,7 @@ Resources:
               ArnNotLike:
                 aws:PrincipalArn:
                   - !GetAtt KonductorApiSqsRole.Arn
-                  - !Sub "arn:aws:sts::${AWS::AccountId}:assumed-role/konductor-apigw-sqs-role/*"
+                  - !Sub "arn:aws:sts::${AWS::AccountId}:assumed-role/${KonductorApiSqsRole}/*"
 
   SubscriptionsDlqAdmissionOnlyPolicy:
     Type: AWS::SQS::QueuePolicy
@@ -659,7 +659,7 @@ Resources:
               ArnNotLike:
                 aws:PrincipalArn:
                   - !GetAtt KonductorApiSqsRole.Arn
-                  - !Sub "arn:aws:sts::${AWS::AccountId}:assumed-role/konductor-apigw-sqs-role/*"
+                  - !Sub "arn:aws:sts::${AWS::AccountId}:assumed-role/${KonductorApiSqsRole}/*"
 
   PublishDlq:
     Type: AWS::SQS::Queue
