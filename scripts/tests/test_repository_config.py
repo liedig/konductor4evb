@@ -381,6 +381,23 @@ class MainIntegrityRulesetTest(unittest.TestCase):
         self.assertIs(self.rules["required_status_checks"]["strict_required_status_checks_policy"], False)
 
 
+class DroidWorkflowPermissionsTest(unittest.TestCase):
+    """droid-action publishes a "Droid Review" check run, and only warns when it cannot."""
+
+    def test_jobs_running_droid_action_can_publish_check_runs(self):
+        jobs = [
+            (path.name, job)
+            for path in (GITHUB_DIR / "workflows").glob("*.yml")
+            for job in load_yaml(path)["jobs"].values()
+            if any(step.get("uses", "").startswith("Factory-AI/droid-action@") for step in job.get("steps", []))
+        ]
+
+        self.assertTrue(jobs)
+        for file_name, job in jobs:
+            with self.subTest(workflow=file_name):
+                self.assertEqual(job["permissions"].get("checks"), "write")
+
+
 class IssueResolutionWorkflowTest(unittest.TestCase):
     """issues.yml resolves issues referenced by a merged pull request."""
 
