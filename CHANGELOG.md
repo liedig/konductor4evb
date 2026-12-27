@@ -7,6 +7,10 @@ Older rationale is available through the [decision index](docs/decisions/README.
 
 ## Unreleased
 
+- Fix a stack update that failed and rolled back on
+  `SubscriptionsQueueAdmissionOnlyPolicy`. SQS allows one resource in each policy
+  statement, so `SubscriptionsQueue` and `SubscriptionsDlq` now have a policy
+  each.
 - Fix `GET /schemas` paging, for every caller. A schema that existed in only
   some of its producer's environments could be missing from every page.
 - Fix the schema catalog's filters for platform roles. Selecting a consumer

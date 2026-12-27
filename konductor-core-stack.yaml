@@ -626,6 +626,25 @@ Resources:
     Properties:
       Queues:
         - !Ref SubscriptionsQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyNonApiSenders
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - sqs:SendMessage
+            Resource: !GetAtt SubscriptionsQueue.Arn
+            Condition:
+              ArnNotLike:
+                aws:PrincipalArn:
+                  - !GetAtt KonductorApiSqsRole.Arn
+                  - !Sub "arn:aws:sts::${AWS::AccountId}:assumed-role/${KonductorApiSqsRole}/*"
+
+  SubscriptionsDlqAdmissionOnlyPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
         - !Ref SubscriptionsDlq
       PolicyDocument:
         Version: "2012-10-17"
@@ -635,14 +654,12 @@ Resources:
             Principal: "*"
             Action:
               - sqs:SendMessage
-            Resource:
-              - !GetAtt SubscriptionsQueue.Arn
-              - !GetAtt SubscriptionsDlq.Arn
+            Resource: !GetAtt SubscriptionsDlq.Arn
             Condition:
               ArnNotLike:
                 aws:PrincipalArn:
                   - !GetAtt KonductorApiSqsRole.Arn
-                  - !Sub "arn:aws:sts::${AWS::AccountId}:assumed-role/konductor-apigw-sqs-role/*"
+                  - !Sub "arn:aws:sts::${AWS::AccountId}:assumed-role/${KonductorApiSqsRole}/*"
 
   PublishDlq:
     Type: AWS::SQS::Queue
