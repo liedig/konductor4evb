@@ -3102,6 +3102,40 @@ fn sqs_write_routes_report_a_failed_enqueue() {
     }
 }
 
+/// CloudFormation has no YAML aliases, so each route carries its own copy.
+#[test]
+fn sqs_write_routes_share_one_error_template() {
+    let mut templates = std::collections::BTreeSet::new();
+    for contract in [oauth_contract(), iam_contract()] {
+        for (path, method, _) in write_templates(&contract) {
+            let operation = at(at(at(&contract, "paths"), &path), &method);
+            let responses = at(
+                at(operation, "x-amazon-apigateway-integration"),
+                "responses",
+            );
+            let failure = at(responses, r"[45]\d{2}");
+            templates
+                .insert(text(at(at(failure, "responseTemplates"), "application/json")).to_string());
+        }
+    }
+    assert_eq!(
+        templates.len(),
+        1,
+        "the copies have drifted: {templates:#?}"
+    );
+}
+
+/// The queue also holds notification failures, which the router cannot redeliver.
+#[test]
+fn system_event_target_dlq_alarm_points_to_the_recovery_steps() {
+    let template = core_template();
+    let alarm = props(resource(&template, "SystemEventTargetDlqDepthAlarm"));
+    let description = text(at(alarm, "AlarmDescription"));
+
+    assert!(description.contains("docs/operations/system-events.md"));
+    assert!(!description.contains("redrive to the router"));
+}
+
 /// Resources of one CloudFormation type, by logical id.
 fn resources_of_type<'a>(doc: &'a Value, kind: &str) -> Vec<(&'a str, &'a Value)> {
     mapping(at(doc, "Resources"))

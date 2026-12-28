@@ -142,7 +142,8 @@ Updated 2026-12-22 for change `pr17-review-wave4/T2`.
   `LambdaFailureDlq` holds one the function fails to process.
 - **Failure walk:** transient SES failure (throttling) → the function fails,
   Lambda retries twice, then dead-letters the event to `LambdaFailureDlq` for
-  redrive per the [operations guide](../../operations/system-events.md). Permanent SES
+  manual recovery. The [operations guide](../../operations/system-events.md)
+  does not yet cover redrive from this shared Lambda queue. Permanent SES
   failure (`MessageRejected`, `BadRequestException` — e.g., an unverified
   sender) is acknowledged without retry: retrying cannot help, and machine
   consumers are unaffected. A missing domain record skips the email with a

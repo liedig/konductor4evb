@@ -85,16 +85,22 @@ snapshots).
 - **Router failures** (the router runs and fails): after two Lambda retries the
   event goes to the same `konductor-system-events-target-dlq`.
 - **Notification email failures** (the function runs and fails): after two
-  Lambda retries the event goes to `konductor-lambda-failure-dlq`.
+  Lambda retries the event goes to `konductor-lambda-failure-dlq`. Other
+  functions share that queue, and recovery from it is not documented yet.
 
 To recover a message from `konductor-system-events-target-dlq`:
 
 1. Read its message attributes to find the function that missed it.
    EventBridge sets `TARGET_ARN`. A message with `RequestID` and no
    `TARGET_ARN` came from the router.
-2. Fix the cause.
-3. Invoke that function synchronously with the message body as its payload.
-4. Delete the message only when the response has no `FunctionError`. A failed
+2. Check that the recipient is still the same domain. The event names it in
+   `detail.data.domain`, or in `detail.domain` for `SchemaPromotionFailed`.
+   Continue only if `GET /domains/{domainName}` returns a `createdAt` earlier
+   than the event's `time`. Otherwise the domain was removed, and its name may
+   now belong to someone else: leave the message in the queue.
+3. Fix the cause.
+4. Invoke that function synchronously with the message body as its payload.
+5. Delete the message only when the response has no `FunctionError`. A failed
    invocation still returns status 200.
 - **Consumer endpoint delivery failures** (SNS cannot deliver to a subscriber's
   SQS queue or Lambda): the endpoint owner's responsibility; their

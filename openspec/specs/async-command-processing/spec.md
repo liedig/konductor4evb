@@ -18,6 +18,17 @@ The control plane SHALL route domain write API operations (POST and PUT on `/dom
 - **AND THEN** path parameters (e.g., `domainName`) SHALL be injected into the message body by the API Gateway VTL mapping template
 - **AND THEN** API Gateway SHALL return `202 Accepted` with `{"requestId":"<SQS-MessageId>","message":"..."}` immediately, without waiting for the command to be processed
 
+#### Scenario: Queue rejects the command
+
+- **WHEN** SQS rejects the message from an SQS-backed write endpoint (domain or subscription, OAuth or IAM) with `InvalidParameterValue` or `InvalidMessageContents`
+- **THEN** API Gateway SHALL return `400 Bad Request` with `ValidationException`
+
+#### Scenario: Enqueue cannot be confirmed
+
+- **WHEN** enqueueing from an SQS-backed write endpoint (domain or subscription, OAuth or IAM) fails for any other reason
+- **THEN** API Gateway SHALL return `503 Service Unavailable` with `ServiceUnavailableException`, not `202 Accepted`
+- **AND THEN** the response SHALL NOT state that the command was not stored
+
 #### Scenario: Decide-registration handled synchronously
 
 - **WHEN** an authenticated caller sends a POST request to `/domains/registrations/decide`

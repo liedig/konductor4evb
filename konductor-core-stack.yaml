@@ -2943,7 +2943,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub "konductor-system-events-target-dlq-depth-alarm"
-      AlarmDescription: System event target invocations failed after retries — redrive to the router after fixing the cause; messages expire after 14 days
+      AlarmDescription: System event delivery or routing failed after retries - recover as described in docs/operations/system-events.md; messages expire after 14 days
       Namespace: AWS/SQS
       MetricName: ApproximateNumberOfMessagesVisible
       Dimensions:
