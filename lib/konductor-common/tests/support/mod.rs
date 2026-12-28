@@ -24,11 +24,24 @@ pub fn untag(v: &Value) -> &Value {
     }
 }
 
+/// Names a value's YAML type, so failure messages never echo its content.
+fn kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Sequence(_) => "sequence",
+        Value::Mapping(_) => "mapping",
+        Value::Tagged(_) => "tagged value",
+    }
+}
+
 /// Returns the value as a mapping, panicking with context otherwise.
 pub fn mapping(v: &Value) -> &Mapping {
     match untag(v) {
         Value::Mapping(m) => m,
-        other => panic!("expected mapping, got {other:?}"),
+        other => panic!("expected mapping, got {}", kind(other)),
     }
 }
 
@@ -36,7 +49,7 @@ pub fn mapping(v: &Value) -> &Mapping {
 pub fn seq(v: &Value) -> &Vec<Value> {
     match untag(v) {
         Value::Sequence(s) => s,
-        other => panic!("expected sequence, got {other:?}"),
+        other => panic!("expected sequence, got {}", kind(other)),
     }
 }
 
@@ -61,21 +74,21 @@ pub fn props(resource: &Value) -> &Value {
 pub fn text(v: &Value) -> &str {
     untag(v)
         .as_str()
-        .unwrap_or_else(|| panic!("expected string, got {v:?}"))
+        .unwrap_or_else(|| panic!("expected string, got {}", kind(v)))
 }
 
 /// Returns the value as a bool.
 pub fn boolean(v: &Value) -> bool {
     untag(v)
         .as_bool()
-        .unwrap_or_else(|| panic!("expected bool, got {v:?}"))
+        .unwrap_or_else(|| panic!("expected bool, got {}", kind(v)))
 }
 
 /// Returns the value as an i64.
 pub fn int(v: &Value) -> i64 {
     untag(v)
         .as_i64()
-        .unwrap_or_else(|| panic!("expected integer, got {v:?}"))
+        .unwrap_or_else(|| panic!("expected integer, got {}", kind(v)))
 }
 
 /// Loads any repository-root YAML file (OpenAPI contracts, SAM template) as a

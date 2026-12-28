@@ -270,6 +270,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
           description: Access denied
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          description: Queuing failed and acceptance is unconfirmed
       summary: Subscribe a consumer domain to a producer domain's event schema
   /subscriptions/{subscriptionId}:
     delete:
@@ -304,6 +310,12 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
           description: Access denied
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+          description: Queuing failed and acceptance is unconfirmed
       summary: Remove a subscription (event stream)
     get:
       operationId: DescribeSubscription

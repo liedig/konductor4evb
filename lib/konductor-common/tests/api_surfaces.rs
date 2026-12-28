@@ -3042,3 +3042,193 @@ fn system_event_emission_defaults_to_disabled() {
         .expect("gate parameter");
     assert_eq!(text(at(param, "Default")), "false");
 }
+
+/// Without its own integration response, an SQS error falls through to the
+/// default `202` and the caller believes a lost command was accepted.
+#[test]
+fn sqs_write_routes_report_a_failed_enqueue() {
+    for contract in [oauth_contract(), iam_contract()] {
+        for (path, method, _) in write_templates(&contract) {
+            let route = format!("{method} {path}");
+            let operation = at(at(at(&contract, "paths"), &path), &method);
+            let responses = mapping(at(
+                at(operation, "x-amazon-apigateway-integration"),
+                "responses",
+            ));
+            let failure = responses
+                .get(r"[45]\d{2}")
+                .unwrap_or_else(|| panic!("{route}: SQS errors map to the default response"));
+            assert_eq!(text(at(failure, "statusCode")), "503", "{route}");
+            let template = text(at(at(failure, "responseTemplates"), "application/json"));
+            assert!(
+                template.contains(r#"$input.body.contains("InvalidParameterValue")"#)
+                    && template.contains(r#"$input.body.contains("InvalidMessageContents")"#)
+                    && template.contains("$context.responseOverride.status = 400"),
+                "{route}: a rejection that no retry can fix must be a 400"
+            );
+            let bodies: Vec<serde_json::Value> = template
+                .lines()
+                .filter(|line| line.starts_with('{'))
+                .map(|line| serde_json::from_str(line).expect("error body is JSON"))
+                .collect();
+            assert_eq!(bodies.len(), 2, "{route}");
+            assert_eq!(bodies[0]["code"], "ValidationException", "{route}");
+            assert_eq!(bodies[1]["code"], "ServiceUnavailableException", "{route}");
+            assert!(
+                bodies[1]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("could not be confirmed")),
+                "{route}: SQS may have stored a command whose send failed"
+            );
+            assert!(
+                bodies
+                    .iter()
+                    .all(|b| b["requestId"] == "$context.requestId"),
+                "{route}"
+            );
+            let declared = mapping(at(operation, "responses"));
+            assert!(
+                declared.get("400").is_some(),
+                "{route}: 400 is not declared"
+            );
+            let unconfirmed = declared
+                .get("503")
+                .unwrap_or_else(|| panic!("{route}: 503 is not declared"));
+            assert!(
+                text(at(unconfirmed, "description")).contains("unconfirmed"),
+                "{route}"
+            );
+        }
+    }
+}
+
+/// CloudFormation has no YAML aliases, so each route carries its own copy.
+#[test]
+fn sqs_write_routes_share_one_error_template() {
+    let mut templates = std::collections::BTreeSet::new();
+    for contract in [oauth_contract(), iam_contract()] {
+        for (path, method, _) in write_templates(&contract) {
+            let operation = at(at(at(&contract, "paths"), &path), &method);
+            let responses = at(
+                at(operation, "x-amazon-apigateway-integration"),
+                "responses",
+            );
+            let failure = at(responses, r"[45]\d{2}");
+            templates
+                .insert(text(at(at(failure, "responseTemplates"), "application/json")).to_string());
+        }
+    }
+    assert_eq!(
+        templates.len(),
+        1,
+        "the copies have drifted: {templates:#?}"
+    );
+}
+
+/// The queue also holds notification failures, which the router cannot redeliver.
+#[test]
+fn system_event_target_dlq_alarm_points_to_the_recovery_steps() {
+    let template = core_template();
+    let alarm = props(resource(&template, "SystemEventTargetDlqDepthAlarm"));
+    let description = text(at(alarm, "AlarmDescription"));
+
+    assert!(description.contains("docs/operations/system-events.md"));
+    assert!(!description.contains("redrive to the router"));
+}
+
+/// Resources of one CloudFormation type, by logical id.
+fn resources_of_type<'a>(doc: &'a Value, kind: &str) -> Vec<(&'a str, &'a Value)> {
+    mapping(at(doc, "Resources"))
+        .iter()
+        .filter(|(_, body)| text(at(body, "Type")) == kind)
+        .map(|(logical_id, body)| (text(logical_id), body))
+        .collect()
+}
+
+/// A rule's dead-letter queue only holds events EventBridge cannot hand to
+/// Lambda. An event the function fails on needs the function's own queue.
+#[test]
+fn rule_targets_keep_events_they_fail_to_process() {
+    let doc = core_template();
+    let functions = resources_of_type(&doc, "AWS::Serverless::Function");
+    for (rule_id, rule) in resources_of_type(&doc, "AWS::Events::Rule") {
+        for target in seq(at(props(rule), "Targets")) {
+            let arn = text(at(target, "Arn"));
+            if let Some((function_id, function)) = functions
+                .iter()
+                .find(|(id, _)| arn.strip_suffix(".Arn") == Some(*id))
+            {
+                assert!(
+                    mapping(props(function)).get("DeadLetterQueue").is_some(),
+                    "{rule_id} -> {function_id} drops events it fails to process"
+                );
+            }
+        }
+    }
+    let router = props(resource(&doc, "SystemEventRouterFunction"));
+    assert_eq!(
+        text(at(at(router, "DeadLetterQueue"), "TargetArn")),
+        "SystemEventTargetDlq.Arn",
+        "router failures belong in the alarmed redrive queue"
+    );
+}
+
+/// A source pattern admits a rule by covering its whole bus or by referencing
+/// its ARN. A copied rule name would go stale silently on a rename.
+fn admits(pattern: &Value, rule_id: &str, rule: &Value, rules_on_bus: &str) -> bool {
+    let arn = format!("{rule_id}.Arn");
+    match untag(pattern) {
+        // !If [condition, !GetAtt Rule.Arn, !Ref AWS::NoValue]
+        Value::Sequence(branch) => {
+            mapping(rule)
+                .get("Condition")
+                .is_some_and(|condition| text(condition) == text(&branch[0]))
+                && text(&branch[1]) == arn
+        }
+        single => {
+            let source = text(single);
+            source == arn || (source.starts_with(rules_on_bus) && source.ends_with("/*"))
+        }
+    }
+}
+
+/// EventBridge cannot park an undeliverable event in a queue whose policy does
+/// not let the rule send to it.
+#[test]
+fn rule_dead_letter_queues_admit_their_rules() {
+    let doc = core_template();
+    let policies = resources_of_type(&doc, "AWS::SQS::QueuePolicy");
+    for (rule_id, rule) in resources_of_type(&doc, "AWS::Events::Rule") {
+        for target in seq(at(props(rule), "Targets")) {
+            let Some(dead_letter) = mapping(target).get("DeadLetterConfig") else {
+                continue;
+            };
+            let queue = text(at(dead_letter, "Arn"))
+                .strip_suffix(".Arn")
+                .expect("dead-letter queue ARN attribute");
+            let bus = text(at(props(rule), "EventBusName"));
+            let rules_on_bus =
+                format!("arn:aws:events:${{AWS::Region}}:${{AWS::AccountId}}:rule/${{{bus}}}/");
+            let admitted = policies
+                .iter()
+                .filter(|(_, policy)| text(&seq(at(props(policy), "Queues"))[0]) == queue)
+                .flat_map(|(_, policy)| seq(at(at(props(policy), "PolicyDocument"), "Statement")))
+                .filter(|statement| {
+                    text(at(statement, "Effect")) == "Allow"
+                        && text(at(at(statement, "Principal"), "Service")) == "events.amazonaws.com"
+                        && text(at(statement, "Action")) == "sqs:SendMessage"
+                })
+                .any(|statement| {
+                    let source = at(at(at(statement, "Condition"), "ArnLike"), "aws:SourceArn");
+                    let patterns = match untag(source) {
+                        Value::Sequence(patterns) => patterns.iter().collect(),
+                        single => vec![single],
+                    };
+                    patterns
+                        .into_iter()
+                        .any(|pattern| admits(pattern, rule_id, rule, &rules_on_bus))
+                });
+            assert!(admitted, "{rule_id} cannot send to {queue}");
+        }
+    }
+}

@@ -7,6 +7,13 @@ Older rationale is available through the [decision index](docs/decisions/README.
 
 ## Unreleased
 
+- Stop losing events and commands without a trace. The domain and subscription
+  write routes now answer `503` when SQS returns an error, and `400` for a
+  request that SQS rejects as too large or malformed; they answered `202` for
+  every SQS error. The system event router, subscription extender and
+  system topic manager now keep an event they fail to process in a dead-letter
+  queue for 14 days. `konductor-system-events-target-dlq` now lets EventBridge
+  send to it, so undeliverable system events are no longer dropped.
 - Fix a stack update that failed and rolled back on
   `SubscriptionsQueueAdmissionOnlyPolicy`. SQS allows one resource in each policy
   statement, so `SubscriptionsQueue` and `SubscriptionsDlq` now have a policy

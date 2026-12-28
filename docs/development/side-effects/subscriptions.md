@@ -58,8 +58,8 @@ Updated 2026-12-22 for change `pr17-review-wave4/T2`.
 
 - **Committed writes:** none—the invoked materialize function commits each merge. An AWAITING_PROMOTION entry uses materialize's existing-entry variant, which omits `enabled`; an absent entry uses the `attribute_not_exists(environments.#env)` whole-entry variant with the input value.
 - **Side effects:** per eligible stream, a synchronous `lambda:InvokeFunction`; on SUCCEEDED, `SubscriptionEnvironmentExtended` on the control-plane bus.
-- **Rubric:** (1) not applicable—the materialize merge is the durable record; (2) the extension event hangs on materialize's committed SUCCEEDED outcome; (3) replay finds an extended environment and skips it, while materialize's calls and merge variants are idempotent; (4) promotion extension tolerates asynchronous delivery; (5) not applicable; (6) yes—the bus rule retry/DLQ envelope drives the invocation.
-- **Failure walk:** transient query, lookup, or invoke failure retries the event and eventually dead-letters for replay. Materialize's stale `enabled` correction handles a newer disable that commits after the extender read an AWAITING_PROMOTION entry: variant 1 returns false and materialize puts the rule DISABLED. A crash before that correction leaves delivery enabled until the sweep or next command. Absent entries still use variant 2 because there is no stored owner of `enabled`. A materialization step failure is recorded as FAILED and healed by `update_state`; a missing consumer domain remains a non-retried data-integrity failure. A lost observational `SubscriptionEnvironmentExtended` emission remains accepted.
+- **Rubric:** (1) not applicable—the materialize merge is the durable record; (2) the extension event hangs on materialize's committed SUCCEEDED outcome; (3) replay finds an extended environment and skips it, while materialize's calls and merge variants are idempotent; (4) promotion extension tolerates asynchronous delivery; (5) not applicable; (6) yes—the bus rule retry/DLQ envelope drives the invocation, and the function's dead-letter queue keeps an event the extender keeps failing on.
+- **Failure walk:** transient query, lookup, or invoke failure retries the event and eventually dead-letters to `konductor-lambda-failure-dlq` for replay. Materialize's stale `enabled` correction handles a newer disable that commits after the extender read an AWAITING_PROMOTION entry: variant 1 returns false and materialize puts the rule DISABLED. A crash before that correction leaves delivery enabled until the sweep or next command. Absent entries still use variant 2 because there is no stored owner of `enabled`. A materialization step failure is recorded as FAILED and healed by `update_state`; a missing consumer domain remains a non-retried data-integrity failure. A lost observational `SubscriptionEnvironmentExtended` emission remains accepted.
 - **Re-pin addendum:** when the published environment is the authoring environment, the extender also starts `repin-schema-env` as `repin-{domain}-{eventName}-{env}-v{version}`. The execution name is the idempotency key, the committed schema version is durable, and start failure retries the event after extension has converged. Non-authoring environments advance through promotion.
 - **Decision:** ENVELOPE-DRIVEN.
 - **Rationale:** the bus envelope and materialize's conditional, idempotent merge provide durability without adding a second owner of desired state.
@@ -82,7 +82,8 @@ Updated 2026-12-22 for change `pr17-review-wave4/T2`.
   no-op; (4) yes — the marker may lag seconds without violating anything,
   and a lost stamp only means a stale unread dot; (5) n/a — no stream
   consumption; (6) yes — the bus rule's retry/DLQ envelope is the durable
-  source, and the stamp is a pure function of that envelope's payload.
+  source (router failures dead-letter to `SystemEventTargetDlq` too), and the
+  stamp is a pure function of that envelope's payload.
 - **Failure walk:** conditional-check failure (an equal or newer marker
   already recorded) → silent no-op. Any other `UpdateItem` error (throttle,
   dispatch, timeout) → warn-only; the handler never fails or republishes an
@@ -133,18 +134,20 @@ Updated 2026-12-22 for change `pr17-review-wave4/T2`.
   hang on committed state transitions (the conditional upgrade-phase write
   via the projector; the committed failure record for promotion); (3) yes —
   the event's deterministic `idempotencyKey` makes a redelivered email
-  byte-identical, and EventBridge target retries plus the rule DLQ bound
-  duplicates to transient windows; (4) yes — email is advisory, seconds of
+  byte-identical, and Lambda's two asynchronous retries bound duplicates to
+  transient windows; (4) yes — email is advisory, seconds of
   delay are within contract; (5) n/a — no stream consumption; (6) yes — the
-  rule's DLQ (`SystemEventTargetDlq`) plus two target retries is the durable
-  envelope.
-- **Failure walk:** transient SES failure (throttling) → returned to
-  EventBridge, retried, then dead-lettered for targeted redrive per the
-  [operations guide](../../operations/system-events.md). Permanent SES
+  triggering event is the durable envelope: the rule's DLQ
+  (`SystemEventTargetDlq`) holds one EventBridge cannot deliver, and
+  `LambdaFailureDlq` holds one the function fails to process.
+- **Failure walk:** transient SES failure (throttling) → the function fails,
+  Lambda retries twice, then dead-letters the event to `LambdaFailureDlq` for
+  manual recovery. The [operations guide](../../operations/system-events.md)
+  does not yet cover redrive from this shared Lambda queue. Permanent SES
   failure (`MessageRejected`, `BadRequestException` — e.g., an unverified
   sender) is acknowledged without retry: retrying cannot help, and machine
   consumers are unaffected. A missing domain record skips the email with a
   log line. Emails are never sent for authoring-triggered upgrades.
 - **Decision:** ENVELOPE-DRIVEN. **Rationale:** a read-plus-send consumer
-  whose durability comes from the bus rule's retry/DLQ envelope; identical
+  whose durability comes from the triggering event and its retry/DLQ envelope; identical
   event payloads make duplicate sends harmless to dedupe.
