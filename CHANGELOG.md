@@ -8,7 +8,7 @@ Older rationale is available through the [decision index](docs/decisions/README.
 ## Unreleased
 
 - Stop losing events and commands without a trace. The domain and subscription
-  write routes now answer `503` when queuing cannot be confirmed, and `400` for a
+  write routes now answer `503` when SQS returns an error, and `400` for a
   request that SQS rejects as too large or malformed; they answered `202` for
   every SQS error. The system event router, subscription extender and
   system topic manager now keep an event they fail to process in a dead-letter

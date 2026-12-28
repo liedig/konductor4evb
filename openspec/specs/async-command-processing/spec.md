@@ -25,9 +25,10 @@ The control plane SHALL route domain write API operations (POST and PUT on `/dom
 
 #### Scenario: Enqueue cannot be confirmed
 
-- **WHEN** enqueueing from an SQS-backed write endpoint (domain or subscription, OAuth or IAM) fails for any other reason
+- **WHEN** SQS returns any other HTTP error to an SQS-backed write endpoint (domain or subscription, OAuth or IAM)
 - **THEN** API Gateway SHALL return `503 Service Unavailable` with `ServiceUnavailableException`, not `202 Accepted`
 - **AND THEN** the response SHALL NOT state that the command was not stored
+- **AND THEN** an API Gateway integration timeout MAY instead return `504 Gateway Timeout`, with acceptance still unconfirmed
 
 #### Scenario: Decide-registration handled synchronously
 
