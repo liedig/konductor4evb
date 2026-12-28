@@ -2937,7 +2937,7 @@ Resources:
                 # SchemaPromotionFailed email is routed from the control-plane bus.
                 "aws:SourceArn":
                   - !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/${SystemEventBus}/*"
-                  - !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/${KonductorEventBus}/konductor-schema-promotion-failed-email"
+                  - !If [NotificationsEnabled, !GetAtt SchemaPromotionFailedEmailRule.Arn, !Ref 'AWS::NoValue']
 
   SystemEventTargetDlqDepthAlarm:
     Type: AWS::CloudWatch::Alarm

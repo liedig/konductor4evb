@@ -906,3 +906,8 @@ hand to Lambda reach `konductor-system-events-target-dlq`. The
 own dead-letter queue; the router and notifier rules share one. The messages are
 retained for 14 days either way. Reported here rather than resolved silently:
 either move the notifier's queue or correct the three pages.
+
+**Resolved 2026-12-28.** The three pages now describe the configured queues:
+`SystemEventNotifierFunction` dead-letters to `LambdaFailureDlq`, and the
+routing rule and both email rules use `SystemEventTargetDlq`
+(`konductor-core-stack.yaml`).

@@ -134,18 +134,19 @@ Updated 2026-12-22 for change `pr17-review-wave4/T2`.
   hang on committed state transitions (the conditional upgrade-phase write
   via the projector; the committed failure record for promotion); (3) yes —
   the event's deterministic `idempotencyKey` makes a redelivered email
-  byte-identical, and EventBridge target retries plus the rule DLQ bound
-  duplicates to transient windows; (4) yes — email is advisory, seconds of
+  byte-identical, and Lambda's two asynchronous retries bound duplicates to
+  transient windows; (4) yes — email is advisory, seconds of
   delay are within contract; (5) n/a — no stream consumption; (6) yes — the
-  rule's DLQ (`SystemEventTargetDlq`) plus two target retries is the durable
-  envelope.
-- **Failure walk:** transient SES failure (throttling) → returned to
-  EventBridge, retried, then dead-lettered for targeted redrive per the
-  [operations guide](../../operations/system-events.md). Permanent SES
+  triggering event is the durable envelope: the rule's DLQ
+  (`SystemEventTargetDlq`) holds one EventBridge cannot deliver, and
+  `LambdaFailureDlq` holds one the function fails to process.
+- **Failure walk:** transient SES failure (throttling) → the function fails,
+  Lambda retries twice, then dead-letters the event to `LambdaFailureDlq` for
+  redrive per the [operations guide](../../operations/system-events.md). Permanent SES
   failure (`MessageRejected`, `BadRequestException` — e.g., an unverified
   sender) is acknowledged without retry: retrying cannot help, and machine
   consumers are unaffected. A missing domain record skips the email with a
   log line. Emails are never sent for authoring-triggered upgrades.
 - **Decision:** ENVELOPE-DRIVEN. **Rationale:** a read-plus-send consumer
-  whose durability comes from the bus rule's retry/DLQ envelope; identical
+  whose durability comes from the triggering event and its retry/DLQ envelope; identical
   event payloads make duplicate sends harmless to dedupe.

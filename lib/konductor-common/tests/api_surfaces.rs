@@ -3059,16 +3059,44 @@ fn sqs_write_routes_report_a_failed_enqueue() {
                 .get(r"[45]\d{2}")
                 .unwrap_or_else(|| panic!("{route}: SQS errors map to the default response"));
             assert_eq!(text(at(failure, "statusCode")), "503", "{route}");
-            let body: serde_json::Value = serde_json::from_str(text(at(
-                at(failure, "responseTemplates"),
-                "application/json",
-            )))
-            .expect("error body is JSON");
-            assert_eq!(body["code"], "ServiceUnavailableException", "{route}");
-            assert_eq!(body["requestId"], "$context.requestId", "{route}");
+            let template = text(at(at(failure, "responseTemplates"), "application/json"));
             assert!(
-                mapping(at(operation, "responses")).get("503").is_some(),
-                "{route}: 503 is not declared"
+                template.contains(r#"$input.body.contains("InvalidParameterValue")"#)
+                    && template.contains(r#"$input.body.contains("InvalidMessageContents")"#)
+                    && template.contains("$context.responseOverride.status = 400"),
+                "{route}: a rejection that no retry can fix must be a 400"
+            );
+            let bodies: Vec<serde_json::Value> = template
+                .lines()
+                .filter(|line| line.starts_with('{'))
+                .map(|line| serde_json::from_str(line).expect("error body is JSON"))
+                .collect();
+            assert_eq!(bodies.len(), 2, "{route}");
+            assert_eq!(bodies[0]["code"], "ValidationException", "{route}");
+            assert_eq!(bodies[1]["code"], "ServiceUnavailableException", "{route}");
+            assert!(
+                bodies[1]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("could not be confirmed")),
+                "{route}: SQS may have stored a command whose send failed"
+            );
+            assert!(
+                bodies
+                    .iter()
+                    .all(|b| b["requestId"] == "$context.requestId"),
+                "{route}"
+            );
+            let declared = mapping(at(operation, "responses"));
+            assert!(
+                declared.get("400").is_some(),
+                "{route}: 400 is not declared"
+            );
+            let unconfirmed = declared
+                .get("503")
+                .unwrap_or_else(|| panic!("{route}: 503 is not declared"));
+            assert!(
+                text(at(unconfirmed, "description")).contains("unconfirmed"),
+                "{route}"
             );
         }
     }
@@ -3111,6 +3139,25 @@ fn rule_targets_keep_events_they_fail_to_process() {
     );
 }
 
+/// A source pattern admits a rule by covering its whole bus or by referencing
+/// its ARN. A copied rule name would go stale silently on a rename.
+fn admits(pattern: &Value, rule_id: &str, rule: &Value, rules_on_bus: &str) -> bool {
+    let arn = format!("{rule_id}.Arn");
+    match untag(pattern) {
+        // !If [condition, !GetAtt Rule.Arn, !Ref AWS::NoValue]
+        Value::Sequence(branch) => {
+            mapping(rule)
+                .get("Condition")
+                .is_some_and(|condition| text(condition) == text(&branch[0]))
+                && text(&branch[1]) == arn
+        }
+        single => {
+            let source = text(single);
+            source == arn || (source.starts_with(rules_on_bus) && source.ends_with("/*"))
+        }
+    }
+}
+
 /// EventBridge cannot park an undeliverable event in a queue whose policy does
 /// not let the rule send to it.
 #[test]
@@ -3139,12 +3186,13 @@ fn rule_dead_letter_queues_admit_their_rules() {
                 })
                 .any(|statement| {
                     let source = at(at(at(statement, "Condition"), "ArnLike"), "aws:SourceArn");
-                    match untag(source) {
-                        Value::Sequence(patterns) => {
-                            patterns.iter().any(|p| text(p).starts_with(&rules_on_bus))
-                        }
-                        single => text(single).starts_with(&rules_on_bus),
-                    }
+                    let patterns = match untag(source) {
+                        Value::Sequence(patterns) => patterns.iter().collect(),
+                        single => vec![single],
+                    };
+                    patterns
+                        .into_iter()
+                        .any(|pattern| admits(pattern, rule_id, rule, &rules_on_bus))
                 });
             assert!(admitted, "{rule_id} cannot send to {queue}");
         }
