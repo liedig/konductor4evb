@@ -66,7 +66,7 @@ aws-sdk-schemas = { version = "1", default-features = false, features = ["rt-tok
 aws-sdk-lambda = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 sha2 = "0.11"
 aws-sdk-cloudwatch = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
-jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 chrono = { version = "0.4", features = ["serde"] }
 lambda_runtime = "1"
