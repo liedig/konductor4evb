@@ -29,8 +29,15 @@ The publish API should perform as well as the platform allows. Its limits should
 - **Domain liveness cache.** Admission and delivery share a cache in `konductor-common` that remembers only `ACTIVE` domains. Its lifetime is configurable, defaults to 5 minutes, and a value of 0 turns caching off. `INACTIVE` and missing domains are never cached. **Behavior change:** disabling a domain now stops publishing and delivery within the configured lifetime, instead of on the next request. Re-enabling still takes effect immediately.
 - **Init pre-warm.** Admission opens its DynamoDB and SQS connections during Lambda init with best-effort calls, so the first request on a new instance doesn't pay for the TLS handshakes.
 - **Latency observability.** New metrics for admission latency, queue wait, and enqueue-to-delivery time, plus alarms on publish DLQ depth and on the age of the oldest queued message.
+- **Subscription state ordering and revocation repair.** Review of this change found that the queued `POST /subscriptions/state` handler, the entitlement revocation worker, and the hourly coverage sweep can race on the same subscription state. The change therefore also:
+  - orders state commands by their API Gateway acceptance time, so an older redelivered command cannot overwrite a newer one,
+  - converges EventBridge rules to the stored state; if the revocation worker cannot read entitlements, it disables the affected rules and keeps the stored state, while the sweep stops without disabling subscriptions in bulk,
+  - extends revocation and the sweep to every cross-domain stream that is not `REMOVED`, and adds sweep alarms and a run summary,
+  - allows only the API Gateway SQS role to send to the subscriptions queue and its DLQ, so replay goes through the API.
+
+  The rationale is in `docs/decisions/revocation-transition-protocol.md`.
 - **Documentation.**
-  - A decision record.
+  - A decision record for the publish path and one for the subscription transition protocol.
   - Updates to the publish-validation architecture page, the service-quotas page (which limits remain and how to size them), the configuration reference, the publishing guide, and the side-effects records.
   - A discrepancy entry for the undercounted activation burst in `service-quotas.md`.
   - A `CHANGELOG.md` entry.
@@ -39,7 +46,7 @@ The publish API should perform as well as the platform allows. Its limits should
 
 ### New Capabilities
 
-None. The behavior belongs to the existing event-publishing and domain-management capabilities.
+None. The behavior belongs to the existing capabilities listed below.
 
 ### Modified Capabilities
 
@@ -54,10 +61,12 @@ None. The behavior belongs to the existing event-publishing and domain-managemen
   - the platform configuration contract gains the six publish-path settings as updateable settings,
   - pre-deployment validation range-checks them,
   - aggregate quota validation enforces the publish capacity prerequisite.
+- `async-command-processing`: adds requirements for subscription state command ordering, timestamp validation, outcome events, rule convergence, retryable store read failures, and the queue sender policy.
+- `subscriber-entitlements`: revocation processes records concurrently and reaches every cross-domain stream that is not `REMOVED`; the coverage sweep repairs rule drift and reports every run.
 
 ## Impact
 
-- **Code:** `event-streams/functions/publish-events` (batching, throttle recovery, domain cache, latency fields), `event-streams/functions/publish-events-admission` (domain cache, init pre-warm), and a new shared liveness cache in `lib/konductor-common`.
+- **Code:** `event-streams/functions/publish-events` (batching, throttle recovery, domain cache, latency fields), `event-streams/functions/publish-events-admission` (domain cache, init pre-warm), and a new shared liveness cache in `lib/konductor-common`. The transition protocol changes the subscription command handler, `materialize-subscription-env`, `entitlement-revocation-worker`, `entitlement-coverage-sweep`, and shared reconciliation code in `lib/konductor-common`.
 - **Infrastructure:** `konductor-core-stack.yaml`:
   - new parameters,
   - publish method throttles on the authoring stages,
