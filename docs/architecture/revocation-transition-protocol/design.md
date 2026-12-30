@@ -234,7 +234,7 @@ Each `reason` is an exact string, emitted by `UpdateFailureReason`'s `Display`:
 | `retries exhausted` | The command did not finish; some environments may have committed. | Read the subscription and send the command again if needed; see the [contract](#contract-changes). |
 | `invalid command time` | The message's timestamps are malformed or out of bounds. Under the queue policy only a defect in the API template causes it. | None for callers; operators follow the runbook. |
 
-A command can produce more than one outcome event. The receive count is approximate, so "retries exhausted" can arrive before a final attempt that then succeeds, and a resend is a new command with its own event. Until the events carry `requestId` (follow-up), callers treat the latest event for a subscription as current.
+A command can produce more than one outcome event. The receive count is approximate, so "retries exhausted" can arrive before a final attempt that then succeeds, and a resend is a new command with its own event. The command fence orders writes, not outcome events, so a redelivered older command can report after a newer one. Until the events carry `requestId` (follow-up), callers cannot match an event to a request and read the subscription for its current state.
 
 The handler converges superseded and not-entitled environments with a rule on every delivery, not only on redeliveries, because it cannot reliably tell them apart: `ApproximateReceiveCount` is approximate. The call is idempotent and only applies stored state.
 

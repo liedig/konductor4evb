@@ -83,12 +83,14 @@ For `POST /subscriptions/state`, `UpdateSubscriptionSucceeded` SHALL report effe
 #### Scenario: Redeliveries can produce multiple outcome events
 
 - **WHEN** separate receives of a command produce outcome events
-- **THEN** consumers SHALL treat the latest event for the subscription as current until request correlation is available
+- **THEN** each event SHALL describe only the receive that produced it, and a redelivered older command MAY emit its outcome after a newer command's
+- **AND THEN** consumers SHALL read the subscription for its current state rather than infer it from event order
 
 #### Scenario: Retries exhausted on the final receive
 
-- **WHEN** a state command fails retryably on its final receive before the message dead-letters
-- **THEN** the handler SHALL emit `UpdateSubscriptionFailed` with reason `retries exhausted`
+- **WHEN** a state command fails retryably and its `ApproximateReceiveCount` has reached the queue's maximum receive count
+- **THEN** the handler SHALL attempt to emit `UpdateSubscriptionFailed` with reason `retries exhausted`
+- **AND THEN** because the count is approximate, that event MAY be missing or MAY precede a later attempt that succeeds
 - **AND THEN** desired state MAY already be committed for some environments, which the sweep or a resent command converges
 
 ### Requirement: Superseded and not-entitled state commands still converge existing rules
@@ -108,7 +110,7 @@ A superseded or not-entitled state command SHALL still converge every requested 
 
 ### Requirement: Subscription command store read failures are retryable
 
-When an authorization store read or a coverage read fails during a state command before any rule call, the handler SHALL treat the command as retryable through the queue's redrive policy and SHALL NOT report it as unauthorized. A command that exhausts its receives this way SHALL emit `UpdateSubscriptionFailed` with reason `retries exhausted`.
+When an authorization store read or a coverage read fails during a state command before any rule call, the handler SHALL treat the command as retryable through the queue's redrive policy and SHALL NOT report it as unauthorized. When the approximate receive count reaches the queue's maximum, the handler SHALL attempt to emit `UpdateSubscriptionFailed` with reason `retries exhausted`.
 
 #### Scenario: Authorization store error is not unauthorized
 
@@ -123,7 +125,7 @@ When an authorization store read or a coverage read fails during a state command
 
 ### Requirement: Subscription command queue admission policy
 
-`SubscriptionsQueue` and its DLQ SHALL deny `sqs:SendMessage` except to the API Gateway SQS role, matched by role and assumed-role ARNs. That role's trust SHALL allow only API Gateway, with no `aws:SourceAccount` or `aws:SourceArn` condition. The queue SHALL use a 180-second visibility timeout and keep three receives before dead-lettering. Replay SHALL be a new `POST /subscriptions/state` request, not DLQ redrive.
+`SubscriptionsQueue` and its DLQ SHALL deny `sqs:SendMessage` except to the API Gateway SQS role, matched by role and assumed-role ARNs. That role's trust SHALL allow only API Gateway, with no `aws:SourceAccount` or `aws:SourceArn` condition. The queue SHALL use a 180-second visibility timeout and keep three receives before dead-lettering. Replay SHALL be a new request to the command's original API route, not DLQ redrive.
 
 #### Scenario: Non-API sender is denied
 
@@ -131,6 +133,12 @@ When an authorization store read or a coverage read fails during a state command
 - **THEN** the queue policy SHALL deny the call
 
 #### Scenario: Replay goes through the API
+
+- **WHEN** an operator replays a failed create or unsubscribe command from the dead-letter queue
+- **THEN** the replay SHALL be sent as a new authenticated `POST /subscriptions` or `DELETE /subscriptions/{subscriptionId}` request respectively
+- **AND THEN** console and CLI dead-letter redrive SHALL be denied
+
+#### Scenario: State command replay gets a new acceptance time
 
 - **WHEN** an operator replays a failed state command from the dead-letter queue
 - **THEN** the replay SHALL be sent as a new `POST /subscriptions/state` request with the failed command's body
@@ -141,4 +149,5 @@ When an authorization store read or a coverage read fails during a state command
 
 - **WHEN** the subscriptions queue is deployed
 - **THEN** its visibility timeout SHALL be 180 seconds
-- **AND THEN** a second copy of a message SHALL NOT become visible while its first delivery may still be running
+- **AND THEN** the timeout SHALL outlast the handler's maximum runtime, so visibility expiry SHALL NOT redeliver a message while its first delivery is running
+- **AND THEN** the standard queue MAY still deliver a duplicate during that time

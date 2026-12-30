@@ -165,7 +165,7 @@ Revocation SHALL take effect for new decisions synchronously with entitlement de
 
 - **WHEN** a candidate subscription remains covered by another current entitlement at evaluation time
 - **THEN** the worker SHALL leave its desired state as stored
-- **AND THEN** it SHALL re-enable the rule of a covered ACTIVE environment on an ACTIVE stream when the rule's actual state is disabled
+- **AND THEN** it SHALL re-enable the rule of a covered ACTIVE environment on an ACTIVE stream only when its stored desired state is enabled and the rule's actual state is disabled
 
 #### Scenario: Worker failure retries and surfaces
 

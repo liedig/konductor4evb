@@ -139,7 +139,16 @@ acceptance time and outcome event.
 
 `SubscriptionsQueue` and `SubscriptionsDlq` accept `SendMessage` only from
 `KonductorApiSqsRole`. Console and CLI redrive are denied. **Replay means a new
-`POST /subscriptions/state` request; never redrive `SubscriptionsDlq`.**
+request to the original API route; never redrive `SubscriptionsDlq`.**
+
+The queue carries three commands. The message's `HttpMethod` and `Resource`
+attributes show which one failed. The steps below replay a state update. For
+the other two, check the current subscription first, then send:
+
+- **Create:** a new authenticated `POST /subscriptions` request, using the
+  value of the message's `body` field as the request body.
+- **Unsubscribe:** a new authenticated `DELETE /subscriptions/{subscriptionId}`
+  request, using the `subscriptionId` in the message's `body` field.
 
 1. Inspect the DLQ message body and attributes. Record the consumer, producer,
    schema, requested environments, original message ID, and failure logs.

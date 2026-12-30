@@ -11,7 +11,8 @@ The control plane SHALL let the platform team disable and re-enable an `ACTIVE`/
 - **WHEN** an OAuth-authenticated `platform-admin` calls `POST /domains/{domainName}/state` with action `disable` on an `ACTIVE` domain
 - **THEN** the control plane SHALL transition the domain to `INACTIVE`
 - **AND THEN** subsequent subscribe-activation attempts for the domain SHALL be rejected with a descriptive error
-- **AND THEN** publish attempts for the domain made after the domain liveness window has elapsed since the disable SHALL be rejected with a descriptive error, and no queued event for the domain SHALL be delivered after that point
+- **AND THEN** publish attempts for the domain made after the domain liveness window has elapsed since the disable SHALL be rejected with a descriptive error
+- **AND THEN** delivery SHALL NOT send a queued event for the domain when its pre-send liveness check starts after that point, though a send permitted by an earlier check MAY still complete
 
 #### Scenario: Platform admin re-enables a domain
 
