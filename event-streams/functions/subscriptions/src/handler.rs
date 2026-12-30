@@ -9,6 +9,7 @@ use crate::subscribe;
 use crate::unsubscribe;
 use crate::update_state;
 use konductor_common::entitlement_store::EntitlementStore;
+use konductor_common::envelope::published_at_from_sent_timestamp;
 use konductor_common::error::ControlPlaneError;
 use konductor_common::grant_engine::DynamoGrantEngine;
 use konductor_common::grant_store::BindingStore;
@@ -169,8 +170,7 @@ fn accepted_at(record: &Value) -> Result<DateTime<Utc>> {
         .get("attributes")
         .and_then(|a| a.get("SentTimestamp"))
         .and_then(|v| v.as_str())
-        .and_then(|v| v.parse().ok())
-        .and_then(DateTime::from_timestamp_millis)
+        .and_then(|v| published_at_from_sent_timestamp(v).ok())
         .context("missing or invalid attributes.SentTimestamp")
 }
 
@@ -184,7 +184,9 @@ mod tests {
     use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
     use aws_sdk_dynamodb::operation::put_item::{PutItemError, PutItemOutput};
     use aws_sdk_dynamodb::operation::query::{QueryError, QueryOutput};
-    use aws_sdk_dynamodb::operation::update_item::{UpdateItemError, UpdateItemOutput};
+    use aws_sdk_dynamodb::operation::update_item::{
+        UpdateItemError, UpdateItemInput, UpdateItemOutput,
+    };
     use aws_sdk_dynamodb::types::error::{
         ConditionalCheckFailedException, ResourceNotFoundException,
     };
@@ -2097,19 +2099,66 @@ mod tests {
         item
     }
 
-    fn with_removal_started(
+    fn with_workflow_started(
         mut item: HashMap<String, AttributeValue>,
         seconds_ago: i64,
     ) -> HashMap<String, AttributeValue> {
         let started = Utc::now().timestamp_millis() - seconds_ago * 1_000;
         item.insert(
-            "removalStartedAt".to_string(),
+            "workflowStartedAt".to_string(),
             AttributeValue::N(started.to_string()),
         );
         item
     }
 
-    fn capture_start_execution() -> (Rule, Arc<Mutex<Vec<(String, Value)>>>) {
+    fn with_command_at(
+        mut item: HashMap<String, AttributeValue>,
+        attribute: &str,
+        accepted_at: i64,
+    ) -> HashMap<String, AttributeValue> {
+        item.insert(
+            attribute.to_string(),
+            AttributeValue::N(accepted_at.to_string()),
+        );
+        item
+    }
+
+    type CapturedUpdates = Arc<Mutex<Vec<UpdateItemInput>>>;
+
+    fn capture_updates() -> (Rule, CapturedUpdates) {
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let captured = updates.clone();
+        let rule = mock!(aws_sdk_dynamodb::Client::update_item)
+            .match_requests(move |request| {
+                captured.lock().unwrap().push(request.clone());
+                true
+            })
+            .then_output(|| UpdateItemOutput::builder().build());
+        (rule, updates)
+    }
+
+    fn assert_releases_its_hold(updates: &CapturedUpdates) {
+        let updates = updates.lock().unwrap();
+        assert_eq!(updates.len(), 2, "one hold and one release");
+        let taken = updates[0].expression_attribute_values().unwrap()[":now"].clone();
+        let release = &updates[1];
+        assert_eq!(release.key(), updates[0].key());
+        assert_eq!(release.update_expression(), Some("REMOVE #hold"));
+        assert_eq!(release.condition_expression(), Some("#hold = :hold"));
+        assert_eq!(
+            release.expression_attribute_names().unwrap()["#hold"],
+            "workflowStartedAt"
+        );
+        assert_eq!(
+            release.expression_attribute_values().unwrap()[":hold"],
+            taken
+        );
+    }
+
+    /// Execution name and input of each captured start.
+    type Starts = Arc<Mutex<Vec<(String, Value)>>>;
+
+    fn capture_start_execution() -> (Rule, Starts) {
         let starts = Arc::new(Mutex::new(Vec::new()));
         let captured = starts.clone();
         let rule = mock!(aws_sdk_sfn::Client::start_execution)
@@ -2225,14 +2274,29 @@ mod tests {
     async fn create_resumes_activation_of_a_stored_pending_subscription() {
         let _env_guard = set_env().await;
         let stream = stream_rule(stored_subscription(StreamStatus::Pending));
+        let (update, updates) = capture_updates();
 
-        let run = run_create("msg-replay", &stream).await;
+        let run = run_command(
+            "msg-replay",
+            "POST",
+            "/subscriptions",
+            subscribe_body(),
+            &stream,
+            &put_stream_rule(),
+            &update,
+        )
+        .await;
 
         assert_eq!(run.failures, json!([]));
         assert_eq!(run.puts, 0, "the stored subscription must be kept");
+        assert_eq!(run.updates, 1, "the record must be held for the workflow");
+        let updates = updates.lock().unwrap();
+        let hold = updates[0].expression_attribute_values().unwrap()[":now"]
+            .as_n()
+            .unwrap();
         assert_eq!(run.starts.len(), 1, "activation must be started");
         let (name, input) = &run.starts[0];
-        assert_eq!(name, "activate-msg-original");
+        assert_eq!(name, "activate-msg-replay");
         assert_eq!(
             input,
             &json!({
@@ -2243,12 +2307,94 @@ mod tests {
                 "detailType": "OrderNotification",
                 "schemaName": "acme-orders@OrderNotification",
                 "ruleName": "checkout-OrderNotification",
-                "environments": [{ "name": "prod", "enabled": false }]
+                "environments": [{ "name": "prod", "enabled": false }],
+                "holdToken": hold
             }),
             "activation must use the stored environments and enabled flags"
         );
         assert_eq!(run.events.len(), 1);
         assert_eq!(run.events[0]["status"], "PENDING");
+        assert_eq!(run.events[0]["idempotent"], true);
+    }
+
+    #[tokio::test]
+    async fn create_that_loses_the_pending_subscription_does_not_activate_it() {
+        let _env_guard = set_env().await;
+        let conflict = mock!(aws_sdk_dynamodb::Client::update_item).then_error(|| {
+            UpdateItemError::ConditionalCheckFailedException(
+                ConditionalCheckFailedException::builder().build(),
+            )
+        });
+
+        let run = run_command(
+            "msg-stale",
+            "POST",
+            "/subscriptions",
+            subscribe_body(),
+            &stream_rule(stored_subscription(StreamStatus::Pending)),
+            &put_stream_rule(),
+            &conflict,
+        )
+        .await;
+
+        assert_eq!(run.failures, json!([{ "itemIdentifier": "msg-stale" }]));
+        assert!(run.starts.is_empty());
+        assert!(run.events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_older_than_the_last_unsubscribe_does_not_bring_it_back() {
+        let _env_guard = set_env().await;
+        for status in [
+            StreamStatus::Removed,
+            StreamStatus::Pending,
+            StreamStatus::Failed,
+        ] {
+            let stream = stream_rule(with_command_at(
+                stored_subscription(status),
+                "removeCommandAt",
+                SENT_MS + 1,
+            ));
+
+            let run = run_create("msg-superseded", &stream).await;
+
+            assert_eq!(run.failures, json!([]), "{status} must be acknowledged");
+            assert_eq!(run.puts + run.updates, 0, "{status} must not change");
+            assert!(run.starts.is_empty(), "{status} must not be activated");
+            assert_eq!(run.events.len(), 1);
+            assert_eq!(run.events[0]["reason"], "superseded by a newer unsubscribe");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_sent_after_the_last_unsubscribe_starts_a_new_subscription() {
+        let _env_guard = set_env().await;
+        let stream = stream_rule(with_command_at(
+            stored_subscription(StreamStatus::Removed),
+            "removeCommandAt",
+            SENT_MS - 1,
+        ));
+
+        let run = run_create("msg-fresh", &stream).await;
+
+        assert_eq!(run.failures, json!([]));
+        assert_eq!(run.puts, 1);
+        assert_eq!(run.starts[0].0, "activate-msg-fresh");
+    }
+
+    #[tokio::test]
+    async fn redelivered_create_keeps_the_result_of_its_failed_activation() {
+        let _env_guard = set_env().await;
+        let mut failed = stored_subscription(StreamStatus::Failed);
+        failed.insert("requestId".to_string(), s("msg-again"));
+
+        let run = run_create("msg-again", &stream_rule(failed)).await;
+
+        assert_eq!(run.failures, json!([]));
+        assert_eq!(run.puts + run.updates, 0, "the result must be kept");
+        assert!(run.starts.is_empty(), "the activation already ran");
+        assert_eq!(run.events.len(), 1);
+        assert_eq!(run.events[0]["status"], "FAILED");
         assert_eq!(run.events[0]["idempotent"], true);
     }
 
@@ -2275,6 +2421,7 @@ mod tests {
                 true
             })
             .then_output(|| PutItemOutput::builder().build());
+        let hold = update_rule();
         let binding = binding_rule("checkout");
         let orders = domain_rule("orders");
         let checkout = domain_rule("checkout");
@@ -2285,7 +2432,15 @@ mod tests {
                 aws_sdk_sfn::types::error::ExecutionLimitExceeded::builder().build(),
             )
         });
-        let ddb: &[&Rule] = &[&binding, &orders, &checkout, &stream, &entitlements, &put];
+        let ddb: &[&Rule] = &[
+            &binding,
+            &orders,
+            &checkout,
+            &stream,
+            &entitlements,
+            &put,
+            &hold,
+        ];
         let delivery = || {
             sqs_event(vec![record(
                 "msg-crash",
@@ -2297,6 +2452,8 @@ mod tests {
         let first = handle(&clients(ddb, &[&put_events], &[&throttled]), delivery())
             .await
             .unwrap();
+        let held = stored.lock().unwrap().take().unwrap();
+        *stored.lock().unwrap() = Some(with_workflow_started(held, 180));
         let (start, starts) = capture_start_execution();
         let second = handle(&clients(ddb, &[&put_events], &[&start]), delivery())
             .await
@@ -2315,17 +2472,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_reports_failure_when_a_pending_activation_already_ended() {
+    async fn create_reports_failure_when_its_earlier_activation_ended_early() {
         let _env_guard = set_env().await;
         let binding = binding_rule("checkout");
         let orders = domain_rule("orders");
         let checkout = domain_rule("checkout");
         let entitlements = entitlements_rule(true);
         let stream = stream_rule(stored_subscription(StreamStatus::Pending));
+        let (update, updates) = capture_updates();
         let (put_events, events) = capture_put_events();
         let taken = execution_name_taken_rule();
         let c = clients(
-            &[&binding, &orders, &checkout, &entitlements, &stream],
+            &[
+                &binding,
+                &orders,
+                &checkout,
+                &entitlements,
+                &stream,
+                &update,
+            ],
             &[&put_events],
             &[&taken],
         );
@@ -2342,17 +2507,18 @@ mod tests {
             json!([{ "itemIdentifier": "msg-ended" }])
         );
         assert!(events.lock().unwrap().is_empty());
+        assert_releases_its_hold(&updates);
     }
 
     #[tokio::test]
-    async fn create_waits_while_a_removal_is_running() {
+    async fn create_waits_while_a_workflow_is_running() {
         let _env_guard = set_env().await;
         for status in [
             StreamStatus::Active,
             StreamStatus::Pending,
             StreamStatus::Failed,
         ] {
-            let stream = stream_rule(with_removal_started(stored_subscription(status), 5));
+            let stream = stream_rule(with_workflow_started(stored_subscription(status), 5));
 
             let run = run_create("msg-early", &stream).await;
 
@@ -2364,13 +2530,14 @@ mod tests {
             assert_eq!(run.puts, 0, "{status} must not be replaced");
             assert!(run.starts.is_empty(), "{status} must not be activated");
             assert!(run.events.is_empty(), "{status} must not report success");
+            assert_eq!(run.updates, 0, "{status} must not be held twice");
         }
     }
 
     #[tokio::test]
     async fn create_replaces_a_failed_subscription_after_an_abandoned_removal_lapses() {
         let _env_guard = set_env().await;
-        let stream = stream_rule(with_removal_started(
+        let stream = stream_rule(with_workflow_started(
             stored_subscription(StreamStatus::Failed),
             3_600,
         ));
@@ -2408,16 +2575,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_records_when_the_command_was_accepted() {
+    async fn create_records_its_acceptance_time_and_holds_the_new_record() {
         let _env_guard = set_env().await;
+        let written = Arc::new(Mutex::new(None));
+        let captured = written.clone();
         let put = mock!(aws_sdk_dynamodb::Client::put_item)
-            .match_requests(|request| {
-                let created_at = request.item().unwrap()["createdAt"].as_s().unwrap();
-                created_at
-                    .parse::<chrono::DateTime<Utc>>()
-                    .unwrap()
-                    .timestamp_millis()
-                    == SENT_MS
+            .match_requests(move |request| {
+                *captured.lock().unwrap() = request.item().cloned();
+                true
             })
             .then_output(|| PutItemOutput::builder().build());
 
@@ -2433,14 +2598,25 @@ mod tests {
         .await;
 
         assert_eq!(run.failures, json!([]));
-        assert_eq!(run.puts, 1);
+        let item = written.lock().unwrap().take().unwrap();
+        assert_eq!(
+            item["createCommandAt"].as_n().unwrap(),
+            &SENT_MS.to_string()
+        );
+        assert_eq!(
+            json!(item["workflowStartedAt"].as_n().unwrap()),
+            run.starts[0].1["holdToken"]
+        );
     }
 
     #[tokio::test]
     async fn unsubscribe_keeps_a_subscription_created_after_the_command() {
         let _env_guard = set_env().await;
-        let mut newer = stored_subscription(StreamStatus::Active);
-        newer.insert("createdAt".to_string(), s("2023-11-14T22:13:21.001+00:00"));
+        let newer = with_command_at(
+            stored_subscription(StreamStatus::Active),
+            "createCommandAt",
+            SENT_MS + 1,
+        );
 
         let run = run_unsubscribe("msg-old", &stream_rule(newer), &update_rule()).await;
 
@@ -2452,27 +2628,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsubscribe_removes_a_subscription_that_is_not_known_to_be_newer() {
+        let _env_guard = set_env().await;
+        let mut without_acceptance_time = stored_subscription(StreamStatus::Active);
+        without_acceptance_time.insert("createdAt".to_string(), s("2023-11-14T22:13:26.000+00:00"));
+        let accepted_together = with_command_at(
+            stored_subscription(StreamStatus::Active),
+            "createCommandAt",
+            SENT_MS,
+        );
+
+        for stored in [without_acceptance_time, accepted_together] {
+            let run = run_unsubscribe("msg-remove", &stream_rule(stored), &update_rule()).await;
+
+            assert_eq!(run.failures, json!([]));
+            assert_eq!(run.starts.len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn unsubscribe_holds_the_subscription_it_read_before_removing_it() {
         let _env_guard = set_env().await;
         let stored = stored_subscription(StreamStatus::Active);
         let created_at = stored["createdAt"].clone();
-        let hold = mock!(aws_sdk_dynamodb::Client::update_item)
-            .match_requests(move |request| {
-                let names = request.expression_attribute_names().unwrap();
-                let values = request.expression_attribute_values().unwrap();
-                request.table_name() == Some("streams")
-                    && names.values().any(|name| name == "removalStartedAt")
-                    && values.values().any(|value| *value == created_at)
-                    && request.condition_expression().is_some()
-            })
-            .then_output(|| UpdateItemOutput::builder().build());
+        let (update, updates) = capture_updates();
 
-        let run = run_unsubscribe("msg-remove", &stream_rule(stored), &hold).await;
+        let run = run_unsubscribe("msg-remove", &stream_rule(stored), &update).await;
 
         assert_eq!(run.failures, json!([]));
-        assert_eq!(run.updates, 1);
+        let updates = updates.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        let values = updates[0].expression_attribute_values().unwrap();
+        assert_eq!(values[":createdAt"], created_at);
+        assert_eq!(
+            values[":removeCommand"],
+            AttributeValue::N(SENT_MS.to_string())
+        );
         assert_eq!(run.starts.len(), 1);
-        assert_eq!(run.starts[0].0, "remove-msg-remove");
+        let (name, input) = &run.starts[0];
+        assert_eq!(name, "remove-msg-remove");
+        assert_eq!(input["holdToken"], json!(values[":now"].as_n().unwrap()));
     }
 
     #[tokio::test]
@@ -2502,7 +2697,7 @@ mod tests {
         let binding = binding_rule("checkout");
         let producer = domain_rule("orders");
         let stream = stream_rule(stored_subscription(StreamStatus::Active));
-        let update = update_rule();
+        let (update, updates) = capture_updates();
         let (put_events, events) = capture_put_events();
         let taken = execution_name_taken_rule();
         let c = clients(
@@ -2523,5 +2718,6 @@ mod tests {
             json!([{ "itemIdentifier": "msg-again" }])
         );
         assert!(events.lock().unwrap().is_empty());
+        assert_releases_its_hold(&updates);
     }
 }

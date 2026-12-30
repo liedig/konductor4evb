@@ -2317,60 +2317,100 @@ fn activation_workflow_maps_materialize_without_compensation() {
 }
 
 #[test]
-fn removal_hold_outlives_the_removal_and_lapses_before_redelivery() {
+fn workflow_hold_outlives_each_workflow_and_lapses_before_redelivery() {
     let doc = core_template();
-    let removal = repo_yaml("event-streams/state-machines/remove-subscription.asl.yaml");
-    let function = props(resource(&doc, "SubscriptionsFunction"));
-    let handler_timeout = mapping(function).get("Timeout").map_or_else(
-        || int(at(at(at(&doc, "Globals"), "Function"), "Timeout")),
-        int,
-    );
+    let default_timeout = int(at(at(at(&doc, "Globals"), "Function"), "Timeout"));
+    let timeout_of = |function: &str| {
+        mapping(props(resource(&doc, function)))
+            .get("Timeout")
+            .map_or(default_timeout, int)
+    };
+    let workflow_timeout = |workflow: &str| {
+        let asl = repo_yaml(&format!("event-streams/state-machines/{workflow}.asl.yaml"));
+        int(at(&asl, "TimeoutSeconds"))
+    };
+    let handler = timeout_of("SubscriptionsFunction");
+    let hold = konductor_common::streams_db::lifetime::WORKFLOW_HOLD_SECONDS;
     let visibility = int(at(
         props(resource(&doc, "SubscriptionsQueue")),
         "VisibilityTimeout",
     ));
-    let hold = konductor_common::streams_db::lifetime::REMOVAL_HOLD_SECONDS;
 
     assert!(
-        hold >= handler_timeout + int(at(&removal, "TimeoutSeconds")),
+        hold >= handler + workflow_timeout("remove-subscription"),
         "a removal must not still run after its hold lapses"
     );
     assert!(
-        visibility >= handler_timeout + hold,
-        "a redelivered unsubscribe must find its own hold lapsed"
+        hold >= handler
+            + workflow_timeout("activate-subscription")
+            + timeout_of("MaterializeSubscriptionEnvFunction"),
+        "a materialize call can outlive a timed-out activation, but not the hold"
+    );
+    assert!(
+        visibility >= handler + hold,
+        "a redelivered command must find its own hold lapsed"
     );
 }
 
 #[test]
-fn removal_workflow_releases_its_hold_when_it_marks_the_record_removed() {
-    let removal = repo_yaml("event-streams/state-machines/remove-subscription.asl.yaml");
-    let mark = at(at(&removal, "States"), "MarkStreamRemoved");
+fn subscription_workflows_finish_only_while_they_hold_the_record() {
+    use konductor_common::streams_db::lifetime::{CREATE_COMMAND_AT, WORKFLOW_STARTED_AT};
 
-    let expression = text(at(at(mark, "Arguments"), "UpdateExpression"));
-
-    assert!(expression.ends_with(&format!(
-        " REMOVE {}",
-        konductor_common::streams_db::lifetime::REMOVAL_STARTED_AT
-    )));
-}
-
-#[test]
-fn activation_that_ends_after_a_removal_clears_the_removal_expiry() {
-    let activation = repo_yaml("event-streams/state-machines/activate-subscription.asl.yaml");
-
-    for state in ["UpdateStreamActive", "UpdateStreamFailed"] {
-        let update = at(at(&activation, "States"), state);
-        let expression = text(at(at(update, "Arguments"), "UpdateExpression"));
-        let removed = expression
+    for (workflow, state, next) in [
+        (
+            "activate-subscription",
+            "UpdateStreamActive",
+            "EmitSubscriptionActivated",
+        ),
+        (
+            "activate-subscription",
+            "UpdateStreamFailed",
+            "EmitSubscriptionActivationFailed",
+        ),
+        (
+            "remove-subscription",
+            "MarkStreamRemoved",
+            "EmitSubscriptionRemoved",
+        ),
+    ] {
+        let asl = repo_yaml(&format!("event-streams/state-machines/{workflow}.asl.yaml"));
+        let update = at(at(&asl, "States"), state);
+        let arguments = at(update, "Arguments");
+        let released = text(at(arguments, "UpdateExpression"))
             .split_once(" REMOVE ")
             .map_or("", |(_, removed)| removed);
 
-        for attribute in ["removedAt", "expiresAt"] {
-            assert!(
-                removed.split(", ").any(|name| name == attribute),
-                "{state} must clear {attribute}, or DynamoDB later deletes a live subscription"
-            );
-        }
+        assert_eq!(
+            text(at(arguments, "ConditionExpression")),
+            format!("{WORKFLOW_STARTED_AT} = :hold OR attribute_not_exists({CREATE_COMMAND_AT})"),
+            "{state}"
+        );
+        assert!(
+            text(at(
+                at(at(arguments, "ExpressionAttributeValues"), ":hold"),
+                "N"
+            ))
+            .contains("$states.input.holdToken"),
+            "{state}"
+        );
+        assert!(
+            released.split(", ").any(|name| name == WORKFLOW_STARTED_AT),
+            "{state} must release the hold"
+        );
+        let catch = &seq(at(update, "Catch"))[0];
+        assert_eq!(
+            seq(at(catch, "ErrorEquals"))
+                .iter()
+                .map(text)
+                .collect::<Vec<_>>(),
+            ["DynamoDB.ConditionalCheckFailedException"],
+            "{state}"
+        );
+        assert_eq!(
+            text(at(catch, "Next")),
+            next,
+            "{state} already committed, so only its event is missing"
+        );
     }
 }
 

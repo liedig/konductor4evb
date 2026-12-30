@@ -37,7 +37,9 @@ The `DomainProvisioningFailed` payload carries `failedEnvironment` (or `null` fo
 
 All three promotion events share a base payload: `promotionId`, `domain`, `schemaName` (the event name, not the registry's full name), `sourceEnvironment`, `targetEnvironment`, and `toVersion`, plus `fromVersion` once the replay prefix is known. `SchemaPromotionCompleted` adds a `repin` summary (`matched`, `repinned`, `failed`) when the re-pin phase ran; `SchemaPromotionFailed` adds `reason` (`DIVERGED` or `REPLAY_FAILED`) and `failedVersion` when the replay produced a partial prefix. They are emitted by the stream consumer off committed promotions-table transitions, so they are at-least-once and can arrive seconds after the transition.
 
-### Unsubscribe payloads
+### Subscribe and unsubscribe payloads
+
+`SubscribeSucceeded` with `idempotent: true` means the subscription already existed and keeps its settings; `status` reports the stored status. `SubscribeFailed` with the reason `superseded by a newer unsubscribe` means that an unsubscribe accepted after this create was processed first, so the create changed nothing.
 
 `UnsubscribeSucceeded` with `idempotent: true` means the command changed nothing: the subscription was already `REMOVED`, or the current one was created after SQS accepted the command. Without that field, the removal has started, and `SubscriptionRemoved` reports its completion.
 

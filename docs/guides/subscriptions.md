@@ -42,7 +42,7 @@ Key things to know:
 
 Track progress with `GET /subscriptions/{consumerDomain}.{producerDomain}.{eventName}`—status moves `PENDING → ACTIVE`, or to `FAILED` with error detail when no environment materializes. Each environment entry carries its own status (`ACTIVE`, `AWAITING_PROMOTION`, or `FAILED`). List your domain's streams with `GET /subscriptions?domain=checkout&direction=inbound` (or `direction=outbound` as a producer).
 
-How you retry depends on the subscription's overall status. In an `ACTIVE` subscription, re-enable a `FAILED` environment with `POST /subscriptions/state` to retry it. A subscription that is `FAILED` as a whole accepts no state changes: correct the cause, then send `POST /subscriptions` again, which starts a new activation. Konductor retries an interrupted create itself for several minutes. If a subscription is still `PENDING` after 10 minutes, send the same request again: it starts the activation if that never happened, with the settings from the first request. If the subscription is still `PENDING` 10 minutes later, unsubscribe and subscribe again.
+How you retry depends on the subscription's overall status. In an `ACTIVE` subscription, re-enable a `FAILED` environment with `POST /subscriptions/state` to retry it. A subscription that is `FAILED` as a whole accepts no state changes: correct the cause, then send `POST /subscriptions` again, which starts a new activation. Konductor retries an interrupted create itself for several minutes. If a subscription is still `PENDING` after 10 minutes, send the same request again. This restarts the activation, with the settings from the first request.
 
 ### Consuming events
 
@@ -68,7 +68,7 @@ Disabling flips the delivery rule off atomically—the subscription, its pinned 
 awscurl -X DELETE "${API_URL}/subscriptions/checkout.orders.OrderNotification" --region "${AWS_REGION}"
 ```
 
-Konductor removes the platform-side delivery rules in every environment; the subscription record is retained for 90 days for audit. If you subscribe to the same event again straight away, the new subscription can take about three minutes to appear, because it waits for the removal to finish. **Any integration rules you created on your own bus are yours to clean up**—the platform never modifies your bus.
+Konductor removes the platform-side delivery rules in every environment; the subscription record is retained for 90 days for audit. Konductor runs one change at a time for each subscription. If you subscribe again right after unsubscribing, or unsubscribe right after subscribing, the second request can take about three minutes longer. **Any integration rules you created on your own bus are yours to clean up**—the platform never modifies your bus.
 
 ## Event contract
 

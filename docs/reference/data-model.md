@@ -68,6 +68,7 @@ The `konductor-event-streams` table is the **source of intent** for subscription
 | `environments` | Map<env, {pinnedVersion, ruleName, ruleArn, enabled, status}> | Not applicable |
 | `upgradeEvents` | Map<env, upgrade snapshot> | Not applicable |
 | `createdAt` / `updatedAt` / `removedAt` | String (ISO 8601) | Not applicable |
+| `createCommandAt` / `removeCommandAt` / `workflowStartedAt` | Number (epoch milliseconds) | Not applicable |
 | `expiresAt` | Number (epoch) | TTL (removal + 90 days) |
 
 `upgradeEvents` holds the latest committed upgrade phase snapshot per
@@ -80,6 +81,12 @@ snapshot lands in the same `UpdateItem` as the pin (or failure marker) it
 describes. The table's stream projector turns snapshots into the public
 [system events](system-events.md); snapshots live outside `environments` so
 materialization merges cannot erase them.
+
+`createCommandAt` and `removeCommandAt` are the times at which SQS accepted the
+create and the newest unsubscribe that acted on the record. `workflowStartedAt`
+is present while an activation or removal may be running. They order the commands
+for one subscription ([decision](../decisions/subscription-lifetimes.md)) and are
+not returned by the API.
 
 | Pattern | Index | Key condition |
 |---------|-------|---------------|

@@ -8,7 +8,16 @@ Comment: >-
   one environment materializes, and FAILED when the schema exists in no
   producer environment (almost always a caller typo) or every
   materialization fails.
+
+  The create handler holds the record before it starts this workflow, and the
+  final status write releases that hold. The timeout must end the workflow,
+  and any materialize call it leaves running, before the hold lapses
+  (WORKFLOW_HOLD_SECONDS in konductor-common).
+
+  A record without createCommandAt was written by an earlier release, whose
+  handler does not send a holdToken, so its status write is not checked.
 QueryLanguage: JSONata
+TimeoutSeconds: 90
 StartAt: MaterializeEnvironments
 States:
 
@@ -98,7 +107,8 @@ States:
           S: "{% $states.input.producerDomain %}"
         schemaConsumer:
           S: "{% $states.input.schemaName & '#' & $states.input.consumerDomain %}"
-      UpdateExpression: "SET #s = :status, updatedAt = :now REMOVE errorDetail, removedAt, expiresAt"
+      UpdateExpression: "SET #s = :status, updatedAt = :now REMOVE errorDetail, workflowStartedAt"
+      ConditionExpression: "workflowStartedAt = :hold OR attribute_not_exists(createCommandAt)"
       ExpressionAttributeNames:
         "#s": status
       ExpressionAttributeValues:
@@ -106,6 +116,8 @@ States:
           S: ACTIVE
         ":now":
           S: "{% $states.context.State.EnteredTime %}"
+        ":hold":
+          N: "{% $exists($states.input.holdToken) ? $states.input.holdToken : '0' %}"
     Retry:
       - ErrorEquals:
           - DynamoDB.ThrottlingException
@@ -116,6 +128,12 @@ States:
         MaxAttempts: 3
         BackoffRate: 2.0
         JitterStrategy: FULL
+    # The write already committed before a retry, so only the event is missing.
+    Catch:
+      - ErrorEquals:
+          - DynamoDB.ConditionalCheckFailedException
+        Next: EmitSubscriptionActivated
+        Output: "{% $states.input %}"
     Output: "{% $states.input %}"
     Next: EmitSubscriptionActivated
 
@@ -149,7 +167,8 @@ States:
           S: "{% $states.input.producerDomain %}"
         schemaConsumer:
           S: "{% $states.input.schemaName & '#' & $states.input.consumerDomain %}"
-      UpdateExpression: "SET #s = :status, errorDetail = :err, updatedAt = :now REMOVE removedAt, expiresAt"
+      UpdateExpression: "SET #s = :status, errorDetail = :err, updatedAt = :now REMOVE workflowStartedAt"
+      ConditionExpression: "workflowStartedAt = :hold OR attribute_not_exists(createCommandAt)"
       ExpressionAttributeNames:
         "#s": status
       ExpressionAttributeValues:
@@ -162,6 +181,8 @@ States:
               : 'schema ' & $states.input.schemaName & ' not found in any environment of producer ' & $states.input.producerDomain %}
         ":now":
           S: "{% $states.context.State.EnteredTime %}"
+        ":hold":
+          N: "{% $exists($states.input.holdToken) ? $states.input.holdToken : '0' %}"
     Retry:
       - ErrorEquals:
           - DynamoDB.ThrottlingException
@@ -172,6 +193,12 @@ States:
         MaxAttempts: 3
         BackoffRate: 2.0
         JitterStrategy: FULL
+    # The write already committed before a retry, so only the event is missing.
+    Catch:
+      - ErrorEquals:
+          - DynamoDB.ConditionalCheckFailedException
+        Next: EmitSubscriptionActivationFailed
+        Output: "{% $states.input %}"
     Output: "{% $states.input %}"
     Next: EmitSubscriptionActivationFailed
 

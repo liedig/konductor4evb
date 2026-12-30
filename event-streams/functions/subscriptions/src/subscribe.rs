@@ -1,18 +1,21 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
 
 use crate::handler::Clients;
 use crate::outcome;
 use crate::validate::{self, DomainLookup};
+use crate::workflow::{self, WorkflowStart};
 use konductor_common::envelope::{rule_name, SchemaName};
 use konductor_common::grant_engine::actions;
 use konductor_common::principal::{ResourceAuthorizer, TrustedPrincipal};
 use konductor_common::streams::{EnvStream, EventStream, StreamStatus};
-use konductor_common::streams_db::lifetime::{create_stream, get_stored_stream};
+use konductor_common::streams_db::lifetime::{
+    create_stream, get_stored_stream, hold_for_activation, WorkflowHold,
+};
 use konductor_common::subscription_resource::SubscriptionResource;
 
 #[derive(Debug, Deserialize)]
@@ -103,10 +106,7 @@ pub async fn handle(
             return emit_failed(reason).await;
         }
     };
-    let FoundOrCreated {
-        stream,
-        already_exists,
-    } = find_or_create(
+    let claim = claim_subscription(
         clients,
         &streams_table,
         body,
@@ -115,17 +115,22 @@ pub async fn handle(
         accepted_at,
     )
     .await?;
+    let (stream, hold, already_exists) = match claim {
+        Claim::Superseded => {
+            return emit_failed("superseded by a newer unsubscribe".to_string()).await;
+        }
+        Claim::Unchanged(stream) => (stream, None, true),
+        Claim::Resumed(stream, hold) => (stream, Some(hold), true),
+        Claim::Created(stream, hold) => (stream, Some(hold), false),
+    };
 
-    if stream.status == StreamStatus::Pending {
-        start_activation_workflow(
-            clients,
-            &state_machine_arn,
-            &stream,
-            &validated.rule_name,
-            &validated.consumer.owner_account_id,
-            request_id,
-        )
-        .await?;
+    if let Some(hold) = hold {
+        let activation = WorkflowStart {
+            state_machine_arn: &state_machine_arn,
+            name: format!("activate-{request_id}"),
+            input: activation_input(&stream, &validated),
+        };
+        workflow::start(clients, &streams_table, &stream, hold, activation).await?;
     }
 
     let mut detail = json!({
@@ -143,23 +148,26 @@ pub async fn handle(
     outcome::emit(&clients.eb, &cp_bus, "SubscribeSucceeded", detail).await
 }
 
-struct FoundOrCreated {
-    stream: EventStream,
-    already_exists: bool,
+enum Claim {
+    Created(EventStream, WorkflowHold),
+    Resumed(EventStream, WorkflowHold),
+    Unchanged(EventStream),
+    Superseded,
 }
 
-/// Returns the live subscription with this identity, or creates it.
+/// Decides what this create applies to, and holds a record that still needs
+/// its activation.
 ///
-/// Losing the record to a running removal or to another command is an error,
-/// so SQS redelivers this command once the other one has finished.
-async fn find_or_create(
+/// Losing the record to another command is an error, so SQS redelivers this
+/// command once the other one has finished.
+async fn claim_subscription(
     clients: &Clients,
     streams_table: &str,
     body: &SubscribeBody,
     validated: &Validated,
     request_id: &str,
     accepted_at: DateTime<Utc>,
-) -> Result<FoundOrCreated> {
+) -> Result<Claim> {
     let now = Utc::now();
     let stored = get_stored_stream(
         &clients.ddb,
@@ -171,25 +179,33 @@ async fn find_or_create(
     .await?;
 
     if let Some(stored) = stored {
-        if stored.removal_in_progress(now) {
-            bail!(
-                "an unsubscribe for '{}' is still running",
-                stored.stream.subscription_id()
-            );
+        let subscription_id = stored.stream.subscription_id();
+        if stored.unsubscribed_after(accepted_at) {
+            tracing::info!(%subscription_id, "subscribe superseded by an unsubscribe");
+            return Ok(Claim::Superseded);
         }
-        if matches!(
-            stored.stream.status,
-            StreamStatus::Active | StreamStatus::Pending
-        ) {
-            tracing::info!(
-                subscription_id = %stored.stream.subscription_id(),
-                status = %stored.stream.status,
-                "subscription already exists; keeping it"
-            );
-            return Ok(FoundOrCreated {
-                stream: stored.stream,
-                already_exists: true,
-            });
+        if stored.is_held(now) {
+            bail!("another command for '{subscription_id}' is still running");
+        }
+        match stored.stream.status {
+            StreamStatus::Active => {
+                tracing::info!(%subscription_id, "subscription is already active; keeping it");
+                return Ok(Claim::Unchanged(stored.stream));
+            }
+            StreamStatus::Failed if stored.stream.request_id.as_deref() == Some(request_id) => {
+                tracing::info!(%subscription_id, "this command's activation already failed; keeping its result");
+                return Ok(Claim::Unchanged(stored.stream));
+            }
+            StreamStatus::Pending => {
+                tracing::info!(%subscription_id, "resuming the activation of a pending subscription");
+                return hold_for_activation(&clients.ddb, streams_table, &stored, now)
+                    .await?
+                    .map(|hold| Claim::Resumed(stored.stream, hold))
+                    .with_context(|| {
+                        format!("subscription '{subscription_id}' changed before it was activated")
+                    });
+            }
+            _ => {}
         }
     }
 
@@ -199,18 +215,14 @@ async fn find_or_create(
         &validated.rule_name,
         &validated.producer.environments,
         request_id,
-        accepted_at,
     );
-    if !create_stream(&clients.ddb, streams_table, &stream, now).await? {
-        bail!(
-            "subscription '{}' changed while it was being created",
-            stream.subscription_id()
-        );
-    }
-    Ok(FoundOrCreated {
-        stream,
-        already_exists: false,
-    })
+    let subscription_id = stream.subscription_id();
+    create_stream(&clients.ddb, streams_table, &stream, accepted_at, now)
+        .await?
+        .map(|hold| Claim::Created(stream, hold))
+        .with_context(|| {
+            format!("subscription '{subscription_id}' changed while it was being created")
+        })
 }
 
 fn build_pending_stream(
@@ -219,8 +231,8 @@ fn build_pending_stream(
     derived_rule_name: &str,
     environments: &[String],
     request_id: &str,
-    accepted_at: DateTime<Utc>,
 ) -> EventStream {
+    let now = Utc::now();
     let env_map: HashMap<String, EnvStream> = environments
         .iter()
         .map(|env_name| {
@@ -254,63 +266,35 @@ fn build_pending_stream(
         environments: env_map,
         upgrade_events: None,
         request_id: Some(request_id.to_string()),
-        created_at: accepted_at,
-        updated_at: Utc::now(),
+        created_at: now,
+        updated_at: now,
         removed_at: None,
         expires_at: None,
     }
 }
 
-/// Starts the activation of a `PENDING` record, or finds it already running.
-///
-/// The name and input come from the stored record, so a redelivered or repeated
-/// create reaches the same execution. Step Functions accepts a repeated start
-/// only while that execution runs. Once it has ended the start fails, and the
-/// retry then reads the status that the execution left behind.
-async fn start_activation_workflow(
-    clients: &Clients,
-    state_machine_arn: &str,
-    stream: &EventStream,
-    derived_rule_name: &str,
-    consumer_account_id: &str,
-    request_id: &str,
-) -> Result<()> {
+/// Builds the activation input from the stored record, so that a repeated
+/// create keeps the environments and enabled flags of the original one.
+fn activation_input(stream: &EventStream, validated: &Validated) -> Value {
     let mut environments: Vec<(&String, bool)> = stream
         .environments
         .iter()
         .map(|(name, environment)| (name, environment.enabled))
         .collect();
     environments.sort();
-    let workflow_input = json!({
+    json!({
         "producerDomain": stream.producer_domain,
         "consumerDomain": stream.consumer_domain,
-        "consumerAccountId": consumer_account_id,
+        "consumerAccountId": validated.consumer.owner_account_id,
         "source": stream.source,
         "detailType": stream.detail_type,
         "schemaName": stream.schema_name,
-        "ruleName": derived_rule_name,
+        "ruleName": validated.rule_name,
         "environments": environments
             .iter()
             .map(|(name, enabled)| json!({"name": name, "enabled": enabled}))
             .collect::<Vec<_>>(),
-    });
-    let creating_request_id = stream.request_id.as_deref().unwrap_or(request_id);
-
-    clients
-        .sfn
-        .start_execution()
-        .state_machine_arn(state_machine_arn)
-        .name(format!("activate-{creating_request_id}"))
-        .input(workflow_input.to_string())
-        .send()
-        .await
-        .map_err(|e| {
-            konductor_common::error::ControlPlaneError::StepFunctions(
-                e.into_service_error().to_string(),
-            )
-        })?;
-
-    Ok(())
+    })
 }
 
 #[derive(Debug)]

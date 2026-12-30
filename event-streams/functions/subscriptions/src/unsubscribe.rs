@@ -1,11 +1,12 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::env;
 
 use crate::handler::Clients;
 use crate::outcome;
+use crate::workflow::{self, WorkflowStart};
 use konductor_common::dynamodb::{get_string_list, s};
 use konductor_common::envelope::rule_name;
 use konductor_common::grant_engine::actions;
@@ -96,7 +97,7 @@ pub async fn handle(
 
     let stream = &stored.stream;
 
-    let created_after_command = stream.created_at > accepted_at;
+    let created_after_command = stored.created_after(accepted_at);
     if stream.status == StreamStatus::Removed || created_after_command {
         tracing::info!(
             subscription_id,
@@ -112,34 +113,32 @@ pub async fn handle(
         .await;
     }
 
-    if !hold_for_removal(&clients.ddb, &streams_table, &stored, Utc::now()).await? {
-        bail!("subscription '{subscription_id}' changed or is already being removed");
-    }
-
-    start_removal_workflow(
-        clients,
-        &state_machine_arn,
-        stream,
-        &subscription_id,
-        request_id,
+    let removal = WorkflowStart {
+        state_machine_arn: &state_machine_arn,
+        name: format!("remove-{request_id}"),
+        input: removal_input(clients, stream, &subscription_id).await?,
+    };
+    let hold = hold_for_removal(
+        &clients.ddb,
+        &streams_table,
+        &stored,
+        accepted_at,
+        Utc::now(),
     )
-    .await?;
+    .await?
+    .with_context(|| {
+        format!("subscription '{subscription_id}' changed or another command is still running")
+    })?;
+    workflow::start(clients, &streams_table, stream, hold, removal).await?;
 
     outcome::emit(&clients.eb, &cp_bus, "UnsubscribeSucceeded", json!({"subscriptionId": subscription_id, "producerDomain": stream.producer_domain, "consumerDomain": stream.consumer_domain, "schemaName": stream.schema_name})).await
 }
 
-/// Starts the removal of a record this command holds.
-///
-/// Holding the record means no removal is running, so a name that is already
-/// taken belongs to an earlier attempt that ended without finishing. That is an
-/// error: reporting success would leave the subscription in place.
-async fn start_removal_workflow(
+async fn removal_input(
     clients: &Clients,
-    state_machine_arn: &str,
     stream: &EventStream,
     subscription_id: &str,
-    request_id: &str,
-) -> Result<()> {
+) -> Result<Value> {
     let derived = rule_name(&stream.consumer_domain, &stream.detail_type).ok();
     let rule = derived.or_else(|| {
         stream
@@ -167,30 +166,14 @@ async fn start_removal_workflow(
     }
     environments.sort();
 
-    let workflow_input = json!({
+    Ok(json!({
         "producerDomain": stream.producer_domain,
         "consumerDomain": stream.consumer_domain,
         "detailType": stream.detail_type,
         "schemaName": stream.schema_name,
         "ruleName": rule,
         "environments": environments,
-    });
-
-    clients
-        .sfn
-        .start_execution()
-        .state_machine_arn(state_machine_arn)
-        .name(format!("remove-{request_id}"))
-        .input(workflow_input.to_string())
-        .send()
-        .await
-        .map_err(|e| {
-            konductor_common::error::ControlPlaneError::StepFunctions(
-                e.into_service_error().to_string(),
-            )
-        })?;
-
-    Ok(())
+    }))
 }
 
 /// Producer environments for teardown coverage. Status is irrelevant here —

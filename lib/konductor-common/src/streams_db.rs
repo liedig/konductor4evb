@@ -234,6 +234,26 @@ async fn get_stream_consistency(
     consumer_domain: &str,
     consistent: bool,
 ) -> Result<Option<EventStream>> {
+    let item = get_stream_item(
+        ddb,
+        table,
+        producer_domain,
+        schema_name,
+        consumer_domain,
+        consistent,
+    )
+    .await?;
+    Ok(item.as_ref().and_then(item_to_stream))
+}
+
+async fn get_stream_item(
+    ddb: &aws_sdk_dynamodb::Client,
+    table: &str,
+    producer_domain: &str,
+    schema_name: &str,
+    consumer_domain: &str,
+    consistent: bool,
+) -> Result<Option<HashMap<String, AttributeValue>>> {
     let output = ddb
         .get_item()
         .table_name(table)
@@ -243,7 +263,7 @@ async fn get_stream_consistency(
         .send()
         .await
         .context("failed to get event stream record")?;
-    Ok(output.item.as_ref().and_then(item_to_stream))
+    Ok(output.item)
 }
 
 /// Version census: every subscriber of a schema, with per-env pinned

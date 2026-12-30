@@ -126,7 +126,7 @@ A subscription SHALL be identified by the triple (consumerDomain, producerDomain
 
 ### Requirement: Interrupted activation is resumed
 
-A create command for a `PENDING` subscription SHALL ensure that activation has been started before it reports success. The activation SHALL use the stored subscription, including its enabled settings, not the settings in the repeated command. If the activation has already ended and the subscription is still `PENDING`, the command SHALL fail for retry and SHALL NOT report success.
+A create command for a `PENDING` subscription SHALL ensure that activation has been started before it reports success. The activation SHALL use the stored subscription, including its enabled settings, not the settings in the repeated command. If the command's own activation has already ended and the subscription is still `PENDING`, the command SHALL fail for retry and SHALL NOT report success.
 
 #### Scenario: Redelivered create starts the missing activation
 
@@ -134,16 +134,27 @@ A create command for a `PENDING` subscription SHALL ensure that activation has b
 - **THEN** the handler SHALL start the activation of the stored subscription
 - **AND THEN** it SHALL emit `SubscribeSucceeded` with `idempotent: true`
 
-#### Scenario: Repeated create does not start a second activation
+#### Scenario: Repeated create waits for a running activation
 
 - **WHEN** a caller subscribes again while the activation of the `PENDING` subscription is running
 - **THEN** the running activation SHALL continue and no second one SHALL start
+- **AND THEN** the repeated command SHALL be retried after the activation has ended
+
+#### Scenario: Repeated create restarts an activation that ended early
+
+- **WHEN** an activation ends without updating a `PENDING` subscription and the caller subscribes again
+- **THEN** a new activation of the stored subscription SHALL start
 
 #### Scenario: Ended activation is not reported as success
 
-- **WHEN** a create command finds a `PENDING` subscription whose activation has already ended
+- **WHEN** a create command is redelivered after its own activation ended and the subscription is still `PENDING`
 - **THEN** the message SHALL be retried and, if nothing changes, moved to the subscriptions DLQ
 - **AND THEN** `SubscribeSucceeded` SHALL NOT be emitted for that command
+
+#### Scenario: Redelivered create keeps a failed result
+
+- **WHEN** a create command is redelivered after its own activation marked the subscription `FAILED`
+- **THEN** the subscription SHALL remain `FAILED` and no new activation SHALL start
 
 ### Requirement: Event streams registry
 
@@ -215,9 +226,9 @@ Unsubscribing SHALL remove the subscription's rules (targets, then rule) from th
 - **THEN** the control plane SHALL NOT modify or delete those rules
 - **AND THEN** the application team SHALL manage their own bus's rule hygiene
 
-### Requirement: Unsubscribe applies to the subscription it was sent for
+### Requirement: Create and unsubscribe apply in acceptance order
 
-A subscription identity can be used again after a removal or a failed activation. An unsubscribe command SHALL remove a subscription only if SQS accepted its create no later than the unsubscribe. The control plane SHALL NOT replace a subscription while its removal could still be deleting rules; the create SHALL be retried instead. A removal that ends early SHALL NOT block later commands permanently.
+A subscription identity can be used again after a removal or a failed activation. The control plane SHALL order create and unsubscribe commands by the time SQS accepted them: a command older than the one that last changed the subscription SHALL NOT change it. At most one activation or removal SHALL run per subscription, and other creates and unsubscribes SHALL be retried meanwhile. A workflow that ends early SHALL NOT block later commands permanently.
 
 #### Scenario: Late unsubscribe keeps a newer subscription
 
@@ -225,11 +236,22 @@ A subscription identity can be used again after a removal or a failed activation
 - **THEN** the newer subscription and its rules SHALL remain unchanged
 - **AND THEN** the handler SHALL emit `UnsubscribeSucceeded` with `idempotent: true`
 
-#### Scenario: Create waits for a running removal
+#### Scenario: Late create does not undo a newer unsubscribe
 
-- **WHEN** a create command is processed while a removal for the same identity is running
-- **THEN** no subscription SHALL be stored and no success SHALL be reported
-- **AND THEN** the command SHALL be retried after the removal has ended
+- **WHEN** a create command is processed after an unsubscribe that SQS accepted later has removed the subscription
+- **THEN** no subscription SHALL be stored
+- **AND THEN** the handler SHALL emit `SubscribeFailed` with a reason that names the newer unsubscribe
+
+#### Scenario: Command waits for a running workflow
+
+- **WHEN** a create or unsubscribe is processed while an activation or removal of the same subscription is running
+- **THEN** the subscription SHALL NOT change and no success SHALL be reported
+- **AND THEN** the command SHALL be retried after the workflow has ended
+
+#### Scenario: Repeated status write leaves a newer subscription alone
+
+- **WHEN** a workflow's final status write is retried after it succeeded and a newer subscription has replaced the record
+- **THEN** the newer subscription SHALL remain unchanged
 
 #### Scenario: Removal that ended early can be repeated
 

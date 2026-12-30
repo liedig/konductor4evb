@@ -5,10 +5,13 @@ Comment: >-
   audit TTL. Never touches the consumer's app-side bus — integration rules
   there are the application team's responsibility.
 
-  The unsubscribe handler holds the record (removalStartedAt) before it
-  starts this workflow, so no create can replace the subscription while its
-  rules are being deleted. The timeout must end the workflow before that
-  hold lapses (REMOVAL_HOLD_SECONDS in konductor-common).
+  The unsubscribe handler holds the record before it starts this workflow, so
+  no create can replace or activate the subscription while its rules are being
+  deleted. The final status write releases that hold. The timeout must end the
+  workflow before the hold lapses (WORKFLOW_HOLD_SECONDS in konductor-common).
+
+  A record without createCommandAt was written by an earlier release, whose
+  handler does not send a holdToken, so its status write is not checked.
 QueryLanguage: JSONata
 TimeoutSeconds: 120
 StartAt: RemoveEnvironments
@@ -88,7 +91,8 @@ States:
           S: "{% $states.input.producerDomain %}"
         schemaConsumer:
           S: "{% $states.input.schemaName & '#' & $states.input.consumerDomain %}"
-      UpdateExpression: "SET #s = :status, removedAt = :now, expiresAt = :ttl, updatedAt = :now REMOVE removalStartedAt"
+      UpdateExpression: "SET #s = :status, removedAt = :now, expiresAt = :ttl, updatedAt = :now REMOVE workflowStartedAt"
+      ConditionExpression: "workflowStartedAt = :hold OR attribute_not_exists(createCommandAt)"
       ExpressionAttributeNames:
         "#s": status
       ExpressionAttributeValues:
@@ -96,6 +100,8 @@ States:
           S: REMOVED
         ":now":
           S: "{% $states.context.State.EnteredTime %}"
+        ":hold":
+          N: "{% $exists($states.input.holdToken) ? $states.input.holdToken : '0' %}"
         ":ttl":
           N: "{% $string($floor($toMillis($states.context.State.EnteredTime) / 1000) + 7776000) %}"
     Retry:
@@ -108,6 +114,12 @@ States:
         MaxAttempts: 3
         BackoffRate: 2.0
         JitterStrategy: FULL
+    # The write already committed before a retry, so only the event is missing.
+    Catch:
+      - ErrorEquals:
+          - DynamoDB.ConditionalCheckFailedException
+        Next: EmitSubscriptionRemoved
+        Output: "{% $states.input %}"
     Output: "{% $states.input %}"
     Next: EmitSubscriptionRemoved
 
