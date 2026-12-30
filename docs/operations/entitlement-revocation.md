@@ -10,8 +10,8 @@ The protocol and its accepted limits are explained in the
 ## Access, ownership, and escalation
 
 Platform operators own the alarms and recovery procedures on this page. They
-need read access to CloudWatch alarms and logs, Lambda, DynamoDB, SQS, and
-CloudTrail. Changing an alarm for the notification check, redriving the
+need read access to CloudWatch alarms and logs, Lambda, DynamoDB, SQS, Step
+Functions executions, and CloudTrail. Changing an alarm for the notification check, redriving the
 revocation DLQ, invoking the sweep, or removing a command-fence entry also
 requires the corresponding write permission. Documentation does not grant that
 access.
@@ -139,7 +139,30 @@ acceptance time and outcome event.
 
 `SubscriptionsQueue` and `SubscriptionsDlq` accept `SendMessage` only from
 `KonductorApiSqsRole`. Console and CLI redrive are denied. **Replay means a new
-`POST /subscriptions/state` request; never redrive `SubscriptionsDlq`.**
+request to the original API route; never redrive `SubscriptionsDlq`.**
+
+The queue carries three commands. The message's `HttpMethod` and `Resource`
+attributes show which one failed. The numbered steps below replay a state
+update. For the other two, read the current subscription first:
+
+- **Create:** a create for a `PENDING` or `ACTIVE` subscription only reports
+  idempotent success, so do not replay it. If the subscription is `PENDING`,
+  look in the `konductor-activate-subscription` state machine for the execution
+  named `activate-<requestId>`, using the `requestId` stored on the subscription
+  record. If it is running, wait for it to end and read the subscription again.
+  If there is no execution, or it has ended and the subscription is still
+  `PENDING`, escalate. An access error does not mean the execution is missing;
+  get access and look again. In any other state,
+  if the subscription is still wanted, send a new authenticated
+  `POST /subscriptions` request with the value of the message's `body` field as
+  the request body.
+- **Unsubscribe:** the handler removes whatever subscription currently has that
+  ID, including one created after the failed command. Compare the
+  subscription's `createdAt` with the message's `SentTimestamp`. If it was
+  created later, or is already `REMOVED`, do not replay. If you cannot tell,
+  escalate. Otherwise, if removal is still wanted, send a new authenticated
+  `DELETE /subscriptions/{subscriptionId}` request with the `subscriptionId`
+  from the message's `body` field.
 
 1. Inspect the DLQ message body and attributes. Record the consumer, producer,
    schema, requested environments, original message ID, and failure logs.

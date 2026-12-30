@@ -41,6 +41,21 @@ def load_template():
     return yaml.load(TEMPLATE.read_text(), Loader=CfnLoader)
 
 
+def read_change(relative_path):
+    changes = REPO / "openspec/changes"
+    candidates = [
+        changes / "tune-publish-path" / relative_path,
+        *sorted(
+            (changes / "archive").glob(f"*-tune-publish-path/{relative_path}"),
+            reverse=True,
+        ),
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate.read_text()
+    raise AssertionError(f"tune-publish-path {relative_path} is neither active nor archived")
+
+
 def openspec_scenario(document, title):
     scenario = document.split(f"#### Scenario: {title}", 1)[1]
     scenario = scenario.split("\n#### Scenario:", 1)[0].split("\n### Requirement:", 1)[0]
@@ -356,15 +371,12 @@ class PublishPathTemplateTest(unittest.TestCase):
                 "evaluated five-minute periods",
             ),
             "OpenSpec design": (
-                (REPO / "openspec/changes/tune-publish-path/design.md").read_text(),
+                read_change("design.md"),
                 "`publishdeliveryretryalarm`",
             ),
             "OpenSpec event-publishing spec": (
                 openspec_scenario(
-                    (
-                        REPO
-                        / "openspec/changes/tune-publish-path/specs/event-publishing/spec.md"
-                    ).read_text(),
+                    read_change("specs/event-publishing/spec.md"),
                     "Sparse delivery retry periods raise an alarm",
                 ),
                 "- **when** delivery reports at least one publish message for retry",
@@ -389,10 +401,7 @@ class PublishPathTemplateTest(unittest.TestCase):
 
     def test_sparse_alarm_openspec_scenario_rejects_consecutive_periods(self):
         scenario = openspec_scenario(
-            (
-                REPO
-                / "openspec/changes/tune-publish-path/specs/event-publishing/spec.md"
-            ).read_text(),
+            read_change("specs/event-publishing/spec.md"),
             "Sparse delivery retry periods raise an alarm",
         )
         contradictory = scenario.replace(
@@ -405,10 +414,7 @@ class PublishPathTemplateTest(unittest.TestCase):
 
     def test_sparse_alarm_openspec_scenario_rejects_deleted_outcome(self):
         scenario = openspec_scenario(
-            (
-                REPO
-                / "openspec/changes/tune-publish-path/specs/event-publishing/spec.md"
-            ).read_text(),
+            read_change("specs/event-publishing/spec.md"),
             "Sparse delivery retry periods raise an alarm",
         )
         deleted_outcome = scenario.replace(
@@ -422,10 +428,7 @@ class PublishPathTemplateTest(unittest.TestCase):
 
     def test_sparse_alarm_openspec_scenario_rejects_wrong_outcome(self):
         scenario = openspec_scenario(
-            (
-                REPO
-                / "openspec/changes/tune-publish-path/specs/event-publishing/spec.md"
-            ).read_text(),
+            read_change("specs/event-publishing/spec.md"),
             "Sparse delivery retry periods raise an alarm",
         )
         wrong_outcome = scenario.replace(
