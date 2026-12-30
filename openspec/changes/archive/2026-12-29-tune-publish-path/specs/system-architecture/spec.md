@@ -11,6 +11,7 @@ The platform SHALL classify every customer-supplied setting as fixed-at-setup or
 - **WHEN** an operator deploys with an organisation identifier, environment list, namespace pattern, or AWS Organization ARN that differs from the deployed stack
 - **THEN** deployment tooling SHALL refuse before any resource change
 - **AND THEN** the refusal SHALL name the differing setting and state that changing it requires a new deployment
+- **AND THEN** tooling SHALL NOT rename, replace, orphan, or delete existing resources
 
 #### Scenario: Updateable setting changes by redeployment
 

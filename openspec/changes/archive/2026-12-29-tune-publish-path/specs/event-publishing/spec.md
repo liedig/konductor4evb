@@ -167,7 +167,7 @@ When EventBridge throttles delivery, the consumer SHALL retry the throttled entr
 
 ### Requirement: Bounded domain liveness caching on the publish path
 
-Admission and delivery SHALL each reuse a confirmation that a domain is `ACTIVE` for no longer than the configured domain liveness window, defaulting to 300 seconds; a window of 0 SHALL disable reuse. `INACTIVE` and missing results SHALL NOT be reused. For a domain disabled at time t0, no event SHALL be admitted or delivered after t0 plus the window.
+Admission and delivery SHALL each reuse a confirmation that a domain is `ACTIVE` for no longer than the configured domain liveness window, defaulting to 300 seconds; a window of 0 SHALL disable reuse. `INACTIVE` and missing results SHALL NOT be reused. For a domain disabled at time t0, no liveness check that starts after t0 plus the window SHALL permit an enqueue or send. An enqueue or send permitted by an earlier check MAY complete after that point.
 
 #### Scenario: Cached confirmation avoids a read
 
@@ -177,8 +177,8 @@ Admission and delivery SHALL each reuse a confirmation that a domain is `ACTIVE`
 #### Scenario: Disable takes effect within the window
 
 - **WHEN** a platform admin disables a domain at time t0
-- **THEN** every publish request admitted after t0 plus the window SHALL instead receive `404 Not Found`
-- **AND THEN** every message for that domain processed by delivery after t0 plus the window SHALL be reported for retry without being sent, following the existing retry and DLQ handling
+- **THEN** every publish request whose liveness check starts after t0 plus the window SHALL receive `404 Not Found`
+- **AND THEN** every message for that domain whose pre-send liveness check starts after t0 plus the window SHALL be reported for retry without being sent, following the existing retry and DLQ handling
 
 #### Scenario: A lapsed confirmation is re-checked before sending
 

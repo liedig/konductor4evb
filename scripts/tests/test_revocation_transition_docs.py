@@ -21,6 +21,21 @@ def read(relative_path):
     return (REPO / relative_path).read_text()
 
 
+def read_publish_path_change(relative_path):
+    changes = REPO / "openspec/changes"
+    candidates = [
+        changes / "tune-publish-path" / relative_path,
+        *sorted(
+            (changes / "archive").glob(f"*-tune-publish-path/{relative_path}"),
+            reverse=True,
+        ),
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate.read_text()
+    raise AssertionError(f"tune-publish-path {relative_path} is neither active nor archived")
+
+
 def section(text, heading):
     headings = list(re.finditer(r"^(#{1,6}) +(.+?) *$", text, re.MULTILINE))
     for index, match in enumerate(headings):
@@ -259,17 +274,17 @@ def test_transition_side_effect_records_use_the_standard_shape():
 
 def test_openspec_requirements_fit_strict_length_and_keep_named_scenarios():
     for relative_path in (
-        "openspec/changes/tune-publish-path/specs/async-command-processing/spec.md",
-        "openspec/changes/tune-publish-path/specs/subscriber-entitlements/spec.md",
+        "specs/async-command-processing/spec.md",
+        "specs/subscriber-entitlements/spec.md",
     ):
-        text = read(relative_path)
+        text = read_publish_path_change(relative_path)
         requirements = list(re.finditer(r"^### Requirement: .+$", text, re.MULTILINE))
         for index, requirement in enumerate(requirements):
             end = requirements[index + 1].start() if index + 1 < len(requirements) else len(text)
             body = text[requirement.end() : end].split("#### Scenario:", 1)[0]
             assert len(body.strip()) <= 500, requirement.group(0)
 
-    entitlements = read("openspec/changes/tune-publish-path/specs/subscriber-entitlements/spec.md")
+    entitlements = read_publish_path_change("specs/subscriber-entitlements/spec.md")
     assert "#### Scenario: Reconciliation sweep disables uncovered drift" in entitlements
 
 
@@ -312,7 +327,7 @@ def test_api_role_trust_documents_no_source_condition_keys():
     design = flat(read("docs/architecture/revocation-transition-protocol/design.md"))
     admission = flat(
         section(
-            read("openspec/changes/tune-publish-path/specs/async-command-processing/spec.md"),
+            read_publish_path_change("specs/async-command-processing/spec.md"),
             "Requirement: Subscription command queue admission policy",
         )
     )
@@ -327,7 +342,7 @@ def test_api_role_trust_documents_no_source_condition_keys():
 
 
 def test_openspec_worker_retry_reapplies_disable_and_never_enables_failed_environments():
-    spec = read("openspec/changes/tune-publish-path/specs/subscriber-entitlements/spec.md")
+    spec = read_publish_path_change("specs/subscriber-entitlements/spec.md")
     retry = flat(section(spec, "Scenario: Retry reapplies the disable when intent is already stored"))
     failed = flat(section(spec, "Scenario: Revocation reaches rules on failed streams"))
 

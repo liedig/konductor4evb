@@ -62,6 +62,7 @@ The registration decision endpoint (`POST /domains/registrations/decide`) SHALL 
 - **WHEN** the control-plane APIs are deployed with the environment list `["sandbox", "qa", "live"]`
 - **THEN** each API SHALL serve stages named `sandbox`, `qa`, and `live`
 - **AND THEN** no stage named `dev`, `staging`, or `prod` SHALL exist
+
 ### Requirement: Lambda runtime and tooling
 
 All Lambda functions SHALL be compiled with cargo-lambda and deployed using the `provided.al2023` custom runtime. Functions SHALL use the raw Lambda event handler (not an HTTP framework adapter). Each function SHALL be a separate binary target.
@@ -204,19 +205,24 @@ The system SHALL assume one AWS account per domain for application-side resource
 
 ### Requirement: Platform configuration contract
 
-The platform SHALL define a configuration contract covering every customer-supplied setting: organisation identifier, AWS Organization ARN, domain environment list, resource namespace pattern, notification sender and operator recipient addresses, access-token validity, and OAuth callback/logout URLs. Each setting SHALL be classified as fixed-at-setup or updateable. The organisation identifier, AWS Organization ARN, domain environment list, and namespace pattern SHALL be fixed at setup. Notification addresses, access-token validity, and OAuth URLs SHALL be updateable by redeployment with new values. The platform SHALL remain a single organisation-level control plane; the environment list SHALL describe domain environments only, not separate platform instances.
-
-Deployment tooling SHALL refuse to apply a changed fixed-at-setup value to an existing installation and SHALL report which setting changed and that a new deployment is required. Tooling SHALL NOT rename, replace, orphan, or delete existing resources as a side effect of such a change.
+The platform SHALL classify every customer-supplied setting as fixed-at-setup or updateable. Organisation identifier, AWS Organization ARN, domain environment list, and resource namespace pattern SHALL be fixed at setup. Notification addresses, access-token validity, OAuth URLs, and publish-path capacity settings SHALL be updateable by redeployment. The environment list SHALL describe domain environments only, not separate platform instances.
 
 #### Scenario: Fixed-at-setup change is rejected
 
 - **WHEN** an operator deploys with an organisation identifier, environment list, namespace pattern, or AWS Organization ARN that differs from the deployed stack
 - **THEN** deployment tooling SHALL refuse before any resource change
 - **AND THEN** the refusal SHALL name the differing setting and state that changing it requires a new deployment
+- **AND THEN** tooling SHALL NOT rename, replace, orphan, or delete existing resources
 
 #### Scenario: Updateable setting changes by redeployment
 
 - **WHEN** an operator redeploys with new notification addresses, token validity, or OAuth URLs
+- **THEN** the new values SHALL be validated
+- **AND THEN** the update SHALL apply without a fixed-at-setup rejection
+
+#### Scenario: Publish-path capacity settings change by redeployment
+
+- **WHEN** an operator redeploys with new publish throttle rate or burst, control-plane reserved concurrency, admission concurrency cap, delivery concurrency limit, or domain liveness window
 - **THEN** the new values SHALL be validated
 - **AND THEN** the update SHALL apply without a fixed-at-setup rejection
 
@@ -228,7 +234,7 @@ Deployment tooling SHALL refuse to apply a changed fixed-at-setup value to an ex
 
 ### Requirement: Pre-deployment validation with actionable feedback
 
-The platform SHALL provide a supported pre-deployment validation step that checks every contract setting and reports actionable errors before any deployment occurs. Validation SHALL cover: environment entry syntax, uniqueness, and count; namespace pattern required placeholders; organisation identifier syntax; AWS Organization ARN format; notification address pairing and SES verification prerequisites; and HTTPS for OAuth URLs outside local development. Deployment through the supported path SHALL NOT proceed when validation fails.
+The platform SHALL validate every contract setting before deployment and report actionable errors. Validation SHALL cover environment syntax, uniqueness, and count; namespace placeholders; organisation identifier syntax; AWS Organization ARN format; notification pairing and SES prerequisites; OAuth HTTPS rules outside local development; and publish-path capacity ranges. The supported deployment path SHALL NOT proceed when validation fails.
 
 #### Scenario: Invalid environment entry fails before deploy
 
@@ -242,6 +248,12 @@ The platform SHALL provide a supported pre-deployment validation step that check
 - **THEN** validation SHALL fail with an actionable message
 - **WHEN** both notification addresses are empty
 - **THEN** validation SHALL pass and report that notifications are disabled
+
+#### Scenario: Out-of-range publish-path setting fails before deploy
+
+- **WHEN** a publish-path capacity setting is outside its documented range, for example a delivery concurrency limit below 2
+- **THEN** validation SHALL fail before any deployment
+- **AND THEN** the error SHALL name the setting and its allowed range
 
 ### Requirement: Customer configuration kept out of version control
 
@@ -284,3 +296,47 @@ The order of the domain environment list SHALL define the schema promotion pipel
 
 - **WHEN** an operator redeploys with the same environments in a different order
 - **THEN** deployment tooling SHALL refuse the change as a changed fixed-at-setup setting
+
+### Requirement: Aggregate publish quota enforcement
+
+Validation SHALL fail unless aggregate publish rate across both API surfaces plus 4,000-rps headroom fits the observed Regional account throttle. Errors SHALL report aggregate, required, and observed quota. An unavailable bounded lookup SHALL remain non-fatal with an explicit unverified warning.
+
+#### Scenario: Default configuration fits exact boundary
+
+- **WHEN** six stages each publish at 1,000 requests per second and the observed quota is 10,000
+- **THEN** validation SHALL accept 6,000 plus 4,000 headroom at the exact boundary
+
+#### Scenario: Undersized observed quota fails
+
+- **WHEN** the same default configuration observes a 9,999-rps quota
+- **THEN** validation SHALL fail and report aggregate 6,000, required quota 10,000, and observed quota 9,999
+
+#### Scenario: Custom environment count and rate
+
+- **WHEN** two environments on both API surfaces use 750 rps per stage
+- **THEN** aggregate SHALL be 3,000 and required quota SHALL be 7,000
+
+#### Scenario: Quota cannot be observed
+
+- **WHEN** neither Service Quotas lookup observes the applied quota, including timeout
+- **THEN** validation SHALL preserve its non-fatal fallback and warn that the configured prerequisite is unverified
+- **AND THEN** the warning SHALL report the requirement calculated from the deployed environment count and publish rate, using 10,000 rps only as the default-configuration example
+
+#### Scenario: Custom prerequisite cannot be observed
+
+- **WHEN** six stages use 1,500 rps or two environments on both surfaces use 750 rps and no applied quota can be observed
+- **THEN** validation SHALL remain non-fatal and report a required quota of 13,000 rps or 7,000 rps respectively
+
+### Requirement: Independent publish burst advisory
+
+Independently of aggregate-rate enforcement, validation SHALL warn without failing when the configured publish burst exceeds half the observed Regional account rate quota, which is the estimated account burst. The warning SHALL report the configured burst and estimated account burst. An AWS default quota SHALL NOT be treated as an observed quota.
+
+#### Scenario: Burst above the estimated account burst warns
+
+- **WHEN** the configured burst is 6,000 and the observed rate quota is 10,000
+- **THEN** validation SHALL exit successfully and warn that configured burst 6,000 exceeds the estimated account burst of 5,000
+
+#### Scenario: Burst advisory requires an observed quota
+
+- **WHEN** no applied Regional account rate quota is observed
+- **THEN** validation SHALL NOT evaluate the configured burst against an AWS default or another unobserved value
