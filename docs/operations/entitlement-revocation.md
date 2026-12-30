@@ -148,10 +148,12 @@ update. For the other two, read the current subscription first:
 - **Create:** a create for a `PENDING` or `ACTIVE` subscription only reports
   idempotent success, so do not replay it. If the subscription is `PENDING`,
   look for the activation execution named `activate-<requestId>`, using the
-  `requestId` stored on the subscription record. If there is none, activation
-  never started: escalate. In any other state, if the subscription is still
-  wanted, send a new authenticated `POST /subscriptions` request with the value
-  of the message's `body` field as the request body.
+  `requestId` stored on the subscription record. If it is running, wait for it
+  to end and read the subscription again. If there is no execution, or it has
+  ended and the subscription is still `PENDING`, escalate. In any other state,
+  if the subscription is still wanted, send a new authenticated
+  `POST /subscriptions` request with the value of the message's `body` field as
+  the request body.
 - **Unsubscribe:** the handler removes whatever subscription currently has that
   ID, including one created after the failed command. Compare the
   subscription's `createdAt` with the message's `SentTimestamp`. If it was
