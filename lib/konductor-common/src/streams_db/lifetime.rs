@@ -61,6 +61,13 @@ impl StoredStream {
             .is_some_and(|created| created > command.timestamp_millis())
     }
 
+    /// Whether the subscription comes from a create that SQS accepted at or
+    /// after this command. Equal-time creates share their activation result.
+    pub fn created_at_or_after(&self, command: DateTime<Utc>) -> bool {
+        self.create_command_at
+            .is_some_and(|created| created >= command.timestamp_millis())
+    }
+
     /// Whether SQS accepted an unsubscribe for this record after this command.
     pub fn unsubscribed_after(&self, command: DateTime<Utc>) -> bool {
         self.remove_command_at
@@ -381,9 +388,11 @@ mod tests {
             let removed = stored(&[(REMOVE_COMMAND_AT, ACCEPTED_MS + offset)]);
 
             assert_eq!(created.created_after(at(ACCEPTED_MS)), newer);
+            assert_eq!(created.created_at_or_after(at(ACCEPTED_MS)), offset >= 0);
             assert_eq!(removed.unsubscribed_after(at(ACCEPTED_MS)), newer);
         }
         assert!(!stored(&[]).created_after(at(ACCEPTED_MS)));
+        assert!(!stored(&[]).created_at_or_after(at(ACCEPTED_MS)));
         assert!(!stored(&[]).unsubscribed_after(at(ACCEPTED_MS)));
     }
 

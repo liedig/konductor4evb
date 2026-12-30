@@ -2436,6 +2436,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn equal_time_resumer_redelivery_keeps_the_original_owners_failed_result() {
+        let _env_guard = set_env().await;
+        let failed = with_command_at(
+            stored_subscription(StreamStatus::Failed),
+            "createCommandAt",
+            SENT_MS,
+        );
+
+        let run = run_create("msg-equal-resumer", &stream_rule(failed)).await;
+
+        assert_eq!(run.failures, json!([]));
+        assert_eq!(run.puts + run.updates, 0, "the failed result must be kept");
+        assert!(run.starts.is_empty());
+        assert_eq!(run.events[0]["status"], "FAILED");
+        assert_eq!(run.events[0]["idempotent"], true);
+    }
+
+    #[tokio::test]
     async fn create_older_than_a_failed_one_keeps_the_newer_result() {
         let _env_guard = set_env().await;
         let failed = with_command_at(

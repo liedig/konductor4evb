@@ -156,6 +156,12 @@ A create command for a `PENDING` subscription SHALL ensure that activation has b
 - **WHEN** a create command is redelivered after its own activation, new or resumed, marked the subscription `FAILED`
 - **THEN** the subscription SHALL remain `FAILED` and no new activation SHALL start
 
+#### Scenario: Equal-time create redeliveries keep a failed result
+
+- **WHEN** two create commands were accepted in the same millisecond and the resumed activation marked the subscription `FAILED`
+- **THEN** redelivery of either command SHALL leave the `FAILED` result unchanged
+- **AND THEN** no replacement activation SHALL start
+
 ### Requirement: Event streams registry
 
 All event streams SHALL be registered in a dedicated `konductor-event-streams` DynamoDB table — the source of intent, of which EventBridge rules are the materialization. Topology questions SHALL be answerable from the table without enumerating AWS resources. The table SHALL use partition key `producerDomain` and sort key `{schemaName}#{consumerDomain}`, with a GSI keyed by `consumerDomain`. Each record SHALL store the subscription metadata, overall status, and a per-environment map of `{pinnedVersion, ruleName, ruleArn, enabled, status, errorDetail?}`. Every producer environment SHALL appear in the map: materialized environments carry their pinned version, rule ARN, and `ACTIVE` (or per-environment `FAILED` with the cause in that entry's `errorDetail`); environments where the schema has not landed SHALL carry status `AWAITING_PROMOTION` with no rule ARN or pinned version.

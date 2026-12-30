@@ -194,7 +194,7 @@ async fn claim_subscription(
             }
             StreamStatus::Failed
                 if stored.stream.request_id.as_deref() == Some(request_id)
-                    || stored.created_after(accepted_at) =>
+                    || stored.created_at_or_after(accepted_at) =>
             {
                 tracing::info!(%subscription_id, "this create or a newer one already failed; keeping its result");
                 return Ok(Claim::Unchanged(stored.stream));

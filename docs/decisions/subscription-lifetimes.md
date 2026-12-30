@@ -94,7 +94,8 @@ again ([`StartExecution`](https://docs.aws.amazon.com/step-functions/latest/apir
   still create the subscription.
 - Acceptance times have millisecond precision. A create and an unsubscribe
   accepted in the same millisecond have no order that a caller could rely on, and
-  the subscription is removed.
+  the subscription is removed. Creates accepted in the same millisecond share a
+  `FAILED` result, so redelivery of either one leaves that result unchanged.
 - A new unsubscribe request applies to the subscription that exists when it is
   accepted. An operator who repeats an old failed unsubscribe must first compare
   the record's `createCommandAt` with the failed message's `SentTimestamp`. If
