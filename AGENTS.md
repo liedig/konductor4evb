@@ -3,12 +3,12 @@
 ## Code Style
 
 - No inline `//` comments explaining *what* code does — write self-explanatory code with clear, intention-revealing names. Exceptions: `///` doc comments on `konductor-common` public items, and brief *why*-comments for non-obvious decisions
-- Import grouping: external crates first, then `konductor_common`/local modules, separated by a blank line; ordering within groups is rustfmt's job (`make check`)
+- Import grouping: `std` first, then external crates, then `konductor_common`/local modules, separated by blank lines; ordering within groups is rustfmt's job (`make check`)
 - Aim for files under 300 production lines, excluding `#[cfg(test)]` modules, and split by role when it improves clarity. This is a review guideline, not a gate; several existing files exceed it (under review, see D22 in `docs/reference/documentation-discrepancies.md`)
 - Make invalid states unrepresentable: enums over stringly-typed values (`DomainStatus`, `Decision`), narrow purpose-built types over primitives
 - Separation of concerns without over-engineering; start simple, add complexity only when clearly required
-- Errors: typed variants via `thiserror` in `konductor-common` (`ControlPlaneError`) for control flow; `anyhow` with specific `.context()` only at Lambda binary edges
-- No `unwrap()`/`expect()` in handler code paths — handle the `Option`/`Result`; panicking is acceptable only in tests
+- Errors: typed variants via `thiserror` in `konductor-common` (e.g., `ControlPlaneError`) wherever a caller acts on the error; `anyhow` with specific `.context()` at Lambda binary edges, and in `konductor-common` only where callers just propagate the failure
+- No `unwrap()`/`expect()` in handler code paths on anything that can fail at runtime — handle the `Option`/`Result`. Outside tests, `expect()` is acceptable only for missing configuration at cold start and for operations that cannot fail, with a message that says what was expected
 - No `unsafe`. If a future need arises, it requires a `// SAFETY:` comment and review sign-off
 
 ## Web UI
@@ -113,7 +113,9 @@ The four issue forms (bug report, feature request, documentation, question) auto
 
 ## Golden Rule
 
-**Always prefix commands with `rtk`**. If RTK has a dedicated filter, it uses it. If not, it passes through unchanged. This means RTK is always safe to use.
+**Prefix external programs with `rtk`**. If RTK has a dedicated filter, it uses it. If not, it passes the program through unchanged. This is safe for programs you would run from `PATH`.
+
+Do not prefix shell builtins or keywords: `test`, `[`, `read`, `cd`, `echo`, `export`, `eval`, `source`, `printf`. Commands such as `test`, `read`, and `env` also have RTK subcommands with different meanings; invoke the native command directly when you need it.
 
 **Important**: Even in command chains with `&&`, use `rtk`:
 
@@ -150,7 +152,7 @@ rtk playwright test     # Playwright failures only (94%)
 rtk pytest              # Python test failures only (90%)
 rtk rake test           # Ruby test failures only (90%)
 rtk rspec               # RSpec test failures only (60%)
-rtk test <cmd>          # Generic test wrapper - failures only
+rtk test <cmd> [args...] # Generic test wrapper - failures only
 ```
 
 ### Git (59-80% savings)
@@ -182,7 +184,7 @@ rtk gh issue list       # Compact issue list (80%)
 rtk gh api              # Compact API responses (26%)
 ```
 
-### JavaScript/TypeScript Tooling (70-90% savings)
+### JavaScript/TypeScript and Python Tooling (70-90% savings)
 
 ```bash
 rtk pnpm list           # Compact dependency tree (70%)
@@ -191,28 +193,31 @@ rtk pnpm install        # Compact install output (90%)
 rtk npm run <script>    # Compact npm script output
 rtk npx <cmd>           # Compact npx command output
 rtk prisma              # Prisma without ASCII art (88%)
+rtk uv run <cmd>        # Compact uv project command output
 ```
 
 ### Files & Search (60-75% savings)
 
 ```bash
-rtk ls <path>           # Tree format, compact (65%)
-rtk read <file>         # Code reading with filtering (60%)
-rtk grep <pattern>      # Search grouped by file (75%)
+rtk ls <path>           # Compact listing (65%)
+rtk read <file>         # Full file by default; -l aggressive keeps signatures only
+rtk grep <pattern>      # Search grouped by file (75%). Format flags (-c, -l, -L, -o, -Z) run raw
 rtk find <pattern>      # Find grouped by directory (70%)
 ```
 
 ### Analysis & Debug (70-90% savings)
 
 ```bash
-rtk err <cmd>           # Filter errors only from any command
+rtk err <cmd> [args...] # Errors only from any command
 rtk log <file>          # Deduplicated logs with counts
-rtk json <file>         # JSON structure without values
+rtk json <file>         # Compact JSON, values included; --keys-only for structure
 rtk deps                # Dependency overview
 rtk env                 # Environment variables compact
-rtk summary <cmd>       # Smart summary of command output
-rtk diff                # Ultra-compact diffs
+rtk summary <cmd> [args...] # Smart summary of command output
+rtk diff <a> <b>        # Ultra-compact diff of two files; `-` reads a piped diff
 ```
+
+`rtk err`, `rtk test` and `rtk summary` run the program directly. To use shell syntax (`&&`, `|`, `*`, `$VAR`), pass a script: `rtk err --shell sh 'npm run build && npm test'`.
 
 ### Infrastructure (85% savings)
 
@@ -237,9 +242,9 @@ rtk wget <url>          # Compact download output (65%)
 rtk gain                # View token savings statistics
 rtk gain --history      # View command history with savings
 rtk discover            # Analyze Claude Code sessions for missed RTK usage
-rtk proxy <cmd>         # Run command without filtering (for debugging)
+rtk bypass <cmd>        # Run command without filtering (for debugging)
 rtk init                # Add RTK instructions to CLAUDE.md
-rtk init --global       # Add RTK to ~/.claude/CLAUDE.md
+rtk init --global       # Install the Claude Code hook and ~/.claude/RTK.md
 ```
 
 ## Token Savings Overview
