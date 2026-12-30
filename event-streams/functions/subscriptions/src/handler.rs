@@ -2291,9 +2291,13 @@ mod tests {
         assert_eq!(run.puts, 0, "the stored subscription must be kept");
         assert_eq!(run.updates, 1, "the record must be held for the workflow");
         let updates = updates.lock().unwrap();
-        let hold = updates[0].expression_attribute_values().unwrap()[":now"]
-            .as_n()
-            .unwrap();
+        let values = updates[0].expression_attribute_values().unwrap();
+        let hold = values[":now"].as_n().unwrap();
+        assert_eq!(
+            values.get(":requestId"),
+            Some(&s("msg-replay")),
+            "a redelivery must recognize the result of this activation"
+        );
         assert_eq!(run.starts.len(), 1, "activation must be started");
         let (name, input) = &run.starts[0];
         assert_eq!(name, "activate-msg-replay");
@@ -2394,6 +2398,24 @@ mod tests {
         assert_eq!(run.puts + run.updates, 0, "the result must be kept");
         assert!(run.starts.is_empty(), "the activation already ran");
         assert_eq!(run.events.len(), 1);
+        assert_eq!(run.events[0]["status"], "FAILED");
+        assert_eq!(run.events[0]["idempotent"], true);
+    }
+
+    #[tokio::test]
+    async fn create_older_than_a_failed_one_keeps_the_newer_result() {
+        let _env_guard = set_env().await;
+        let failed = with_command_at(
+            stored_subscription(StreamStatus::Failed),
+            "createCommandAt",
+            SENT_MS + 1,
+        );
+
+        let run = run_create("msg-older", &stream_rule(failed)).await;
+
+        assert_eq!(run.failures, json!([]));
+        assert_eq!(run.puts + run.updates, 0, "the newer result must be kept");
+        assert!(run.starts.is_empty());
         assert_eq!(run.events[0]["status"], "FAILED");
         assert_eq!(run.events[0]["idempotent"], true);
     }
@@ -2660,10 +2682,7 @@ mod tests {
         assert_eq!(updates.len(), 1);
         let values = updates[0].expression_attribute_values().unwrap();
         assert_eq!(values[":createdAt"], created_at);
-        assert_eq!(
-            values[":removeCommand"],
-            AttributeValue::N(SENT_MS.to_string())
-        );
+        assert_eq!(values[":command"], AttributeValue::N(SENT_MS.to_string()));
         assert_eq!(run.starts.len(), 1);
         let (name, input) = &run.starts[0];
         assert_eq!(name, "remove-msg-remove");

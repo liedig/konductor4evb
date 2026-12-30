@@ -83,7 +83,7 @@ describes. The table's stream projector turns snapshots into the public
 materialization merges cannot erase them.
 
 `createCommandAt` and `removeCommandAt` are the times at which SQS accepted the
-create and the newest unsubscribe that acted on the record. `workflowStartedAt`
+newest create and the newest unsubscribe that acted on the record. `workflowStartedAt`
 is present while an activation or removal may be running. They order the commands
 for one subscription ([decision](../decisions/subscription-lifetimes.md)) and are
 not returned by the API.

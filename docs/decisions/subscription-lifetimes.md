@@ -12,8 +12,8 @@ A subscription ID can be used again, so the ID alone does not say which
 subscription a queued command was meant for. Three rules now decide that:
 
 1. **Commands are ordered by when SQS accepted them.** The record stores that
-   time for the create (`createCommandAt`) and for the newest unsubscribe that
-   acted on it (`removeCommandAt`). An unsubscribe that is older than the create
+   time for the newest create (`createCommandAt`) and the newest unsubscribe
+   (`removeCommandAt`) that acted on it. An unsubscribe that is older than the create
    changes nothing and reports `UnsubscribeSucceeded` with `idempotent: true`. A
    create that is older than the last unsubscribe changes nothing and reports
    `SubscribeFailed`.
@@ -24,7 +24,9 @@ subscription a queued command was meant for. Three rules now decide that:
    record still carries that hold.
 3. **A create never reports success for a missing activation.** A create that
    finds a `PENDING` subscription without an active hold starts its activation,
-   with the stored settings, before it reports success.
+   with the stored settings, before it reports success. It also records itself on
+   the subscription, so that its redelivery keeps a `FAILED` result instead of
+   starting over.
 
 ## Why
 
@@ -53,7 +55,7 @@ lapses:
 | Removal | 30 s | 120 s | None | 150 s |
 
 An abandoned workflow therefore never blocks a subscription for good. The
-queue's 180-second visibility timeout is longer than the handler timeout plus the
+queue's 180-second visibility timeout is at least the handler timeout plus the
 hold, so a retried command is not blocked by its own first attempt. A template
 test fails if these values stop fitting together.
 
@@ -95,10 +97,25 @@ again ([`StartExecution`](https://docs.aws.amazon.com/step-functions/latest/apir
   the subscription is removed.
 - A new unsubscribe request applies to the subscription that exists when it is
   accepted. An operator who repeats an old failed unsubscribe must first compare
-  the subscription's `createdAt` with the failed message's `SentTimestamp`.
-- A record without `createCommandAt` was written by an earlier release. Its last
-  status write is not checked, because a workflow that the earlier handler
-  started has no hold to present.
+  the record's `createCommandAt` with the failed message's `SentTimestamp`. If
+  `createCommandAt` is later, or either value is missing, do not assume that the
+  message was meant for this subscription. `createdAt` is not a substitute: it is
+  the processing time, which can be later than an unsubscribe that was meant for
+  this subscription.
+- Only the last status write is checked, not each rule change. A failed execution
+  that an operator restarts with a Step Functions redrive runs after its hold has
+  lapsed, so it could change the rules of a newer subscription or report a result
+  that was never stored. Do not redrive these workflows. Send the original
+  request again, which takes a new hold.
+- The hold covers creates and unsubscribes only. Enabling a `FAILED` environment,
+  or publishing a schema to an environment that was waiting for it, can recreate
+  a delivery rule while a removal is running. That rule then stays after the
+  subscription is `REMOVED`. This was already possible before this decision.
+- An activation or removal that the earlier release's handler started has no hold
+  to present, so its last status write is not checked on a record from that
+  release. If such an activation is still running during deployment, it can bring
+  back a subscription that is removed at that moment. Unsubscribe again once it
+  has ended.
 
 ## Consequences
 

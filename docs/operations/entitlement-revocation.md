@@ -155,6 +155,11 @@ acceptance time and outcome event.
 5. Delete the inspected DLQ message only through the authorized operator path
    after the new command has converged and the audit record is complete.
 
+The same rule applies to a failed execution of the activate or remove
+subscription state machine: do not redrive it. It could change the rules of a
+newer subscription. Send the original create or unsubscribe request again
+instead ([why](../decisions/subscription-lifetimes.md#limits-that-remain)).
+
 ## Entitlement store outage
 
 An entitlement read failure is not proof of revocation. The update handler

@@ -10,8 +10,11 @@ Comment: >-
   deleted. The final status write releases that hold. The timeout must end the
   workflow before the hold lapses (WORKFLOW_HOLD_SECONDS in konductor-common).
 
-  A record without createCommandAt was written by an earlier release, whose
-  handler does not send a holdToken, so its status write is not checked.
+  Do not redrive a failed execution. Its hold has lapsed, so it could change the
+  rules of a newer subscription. Send the original API request again instead.
+
+  An execution without a holdToken was started by the handler of an earlier
+  release, so its status write is not checked on a record from that release.
 QueryLanguage: JSONata
 TimeoutSeconds: 120
 StartAt: RemoveEnvironments
@@ -92,7 +95,10 @@ States:
         schemaConsumer:
           S: "{% $states.input.schemaName & '#' & $states.input.consumerDomain %}"
       UpdateExpression: "SET #s = :status, removedAt = :now, expiresAt = :ttl, updatedAt = :now REMOVE workflowStartedAt"
-      ConditionExpression: "workflowStartedAt = :hold OR attribute_not_exists(createCommandAt)"
+      ConditionExpression: >-
+        {% $exists($states.input.holdToken)
+          ? 'workflowStartedAt = :hold'
+          : 'workflowStartedAt = :hold OR attribute_not_exists(createCommandAt)' %}
       ExpressionAttributeNames:
         "#s": status
       ExpressionAttributeValues:

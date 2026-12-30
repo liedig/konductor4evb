@@ -18,7 +18,9 @@ Older rationale is available through the [decision index](docs/decisions/README.
   subscription, so a create or unsubscribe sent while another one is still
   running takes about three minutes longer. Activations now time out after 90
   seconds and removals after 120; sending the request again repeats the work.
-  See the [decision](docs/decisions/subscription-lifetimes.md).
+  Do not redrive a failed activation or removal execution, because its hold has
+  lapsed; send the original request again. See the
+  [decision](docs/decisions/subscription-lifetimes.md).
 - Stop losing events and commands without a trace. The domain and subscription
   write routes now answer `503` when SQS returns an error, and `400` for a
   request that SQS rejects as too large or malformed; they answered `202` for

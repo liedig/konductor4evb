@@ -2381,9 +2381,16 @@ fn subscription_workflows_finish_only_while_they_hold_the_record() {
             .map_or("", |(_, removed)| removed);
 
         assert_eq!(
-            text(at(arguments, "ConditionExpression")),
-            format!("{WORKFLOW_STARTED_AT} = :hold OR attribute_not_exists({CREATE_COMMAND_AT})"),
-            "{state}"
+            text(at(arguments, "ConditionExpression"))
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            format!(
+                "{{% $exists($states.input.holdToken) \
+                 ? '{WORKFLOW_STARTED_AT} = :hold' \
+                 : '{WORKFLOW_STARTED_AT} = :hold OR attribute_not_exists({CREATE_COMMAND_AT})' %}}"
+            ),
+            "{state}: only a workflow without a hold may skip the check"
         );
         assert!(
             text(at(

@@ -153,7 +153,7 @@ A create command for a `PENDING` subscription SHALL ensure that activation has b
 
 #### Scenario: Redelivered create keeps a failed result
 
-- **WHEN** a create command is redelivered after its own activation marked the subscription `FAILED`
+- **WHEN** a create command is redelivered after its own activation, new or resumed, marked the subscription `FAILED`
 - **THEN** the subscription SHALL remain `FAILED` and no new activation SHALL start
 
 ### Requirement: Event streams registry

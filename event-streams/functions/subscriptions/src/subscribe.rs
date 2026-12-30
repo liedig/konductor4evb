@@ -192,18 +192,28 @@ async fn claim_subscription(
                 tracing::info!(%subscription_id, "subscription is already active; keeping it");
                 return Ok(Claim::Unchanged(stored.stream));
             }
-            StreamStatus::Failed if stored.stream.request_id.as_deref() == Some(request_id) => {
-                tracing::info!(%subscription_id, "this command's activation already failed; keeping its result");
+            StreamStatus::Failed
+                if stored.stream.request_id.as_deref() == Some(request_id)
+                    || stored.created_after(accepted_at) =>
+            {
+                tracing::info!(%subscription_id, "this create or a newer one already failed; keeping its result");
                 return Ok(Claim::Unchanged(stored.stream));
             }
             StreamStatus::Pending => {
                 tracing::info!(%subscription_id, "resuming the activation of a pending subscription");
-                return hold_for_activation(&clients.ddb, streams_table, &stored, now)
-                    .await?
-                    .map(|hold| Claim::Resumed(stored.stream, hold))
-                    .with_context(|| {
-                        format!("subscription '{subscription_id}' changed before it was activated")
-                    });
+                return hold_for_activation(
+                    &clients.ddb,
+                    streams_table,
+                    &stored,
+                    request_id,
+                    accepted_at,
+                    now,
+                )
+                .await?
+                .map(|hold| Claim::Resumed(stored.stream, hold))
+                .with_context(|| {
+                    format!("subscription '{subscription_id}' changed before it was activated")
+                });
             }
             _ => {}
         }

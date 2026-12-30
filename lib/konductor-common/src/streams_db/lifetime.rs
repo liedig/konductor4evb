@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use aws_sdk_dynamodb::operation::put_item::PutItemError;
+use aws_sdk_dynamodb::operation::update_item::builders::UpdateItemFluentBuilder;
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::types::AttributeValue;
 use chrono::{DateTime, Utc};
@@ -20,7 +21,8 @@ use crate::streams::{EventStream, StreamStatus};
 /// workflow deletes it with its final status write.
 pub const WORKFLOW_STARTED_AT: &str = "workflowStartedAt";
 
-/// Epoch milliseconds at which SQS accepted the create that wrote the record.
+/// Epoch milliseconds at which SQS accepted the newest create that wrote the
+/// record or resumed its activation.
 /// Records from releases before this attribute existed do not have it.
 pub const CREATE_COMMAND_AT: &str = "createCommandAt";
 
@@ -116,8 +118,8 @@ pub async fn get_stored_stream(
 }
 
 /// Writes a new subscription and holds it for its activation. Returns `None`
-/// when a live subscription, a running workflow or a newer unsubscribe is in
-/// the way.
+/// when a live subscription, a running workflow or a newer command is in the
+/// way.
 pub async fn create_stream(
     ddb: &aws_sdk_dynamodb::Client,
     table: &str,
@@ -136,11 +138,12 @@ pub async fn create_stream(
         .item(WORKFLOW_STARTED_AT, n(hold.started_at))
         .item(CREATE_COMMAND_AT, accepted.clone())
         .condition_expression(
-            "attribute_not_exists(#pk) OR (NOT (#status IN (:active, :pending)) AND (attribute_not_exists(#hold) OR #hold <= :lapsed) AND (attribute_not_exists(#removeCommand) OR #removeCommand <= :createCommand))",
+            "attribute_not_exists(#pk) OR (NOT (#status IN (:active, :pending)) AND (attribute_not_exists(#hold) OR #hold <= :lapsed) AND (attribute_not_exists(#createCommand) OR #createCommand <= :createCommand) AND (attribute_not_exists(#removeCommand) OR #removeCommand <= :createCommand))",
         )
         .expression_attribute_names("#pk", PK)
         .expression_attribute_names("#status", "status")
         .expression_attribute_names("#hold", WORKFLOW_STARTED_AT)
+        .expression_attribute_names("#createCommand", CREATE_COMMAND_AT)
         .expression_attribute_names("#removeCommand", REMOVE_COMMAND_AT)
         .expression_attribute_values(":active", s(StreamStatus::Active.as_str()))
         .expression_attribute_values(":pending", s(StreamStatus::Pending.as_str()))
@@ -162,15 +165,25 @@ pub async fn create_stream(
     }
 }
 
-/// Holds the subscription that was read, so that its activation can start.
-/// Returns `None` when the record changed or another workflow holds it.
+/// Holds the subscription that was read, so that this create can start its
+/// activation. Records the create, so that its redelivery can recognize the
+/// result. Returns `None` when the record changed or another workflow holds it.
 pub async fn hold_for_activation(
     ddb: &aws_sdk_dynamodb::Client,
     table: &str,
     stored: &StoredStream,
+    request_id: &str,
+    accepted_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<Option<WorkflowHold>> {
-    hold(ddb, table, stored, None, now).await
+    let request = ddb
+        .update_item()
+        .update_expression("SET #hold = :now, #command = :command, #requestId = :requestId")
+        .expression_attribute_names("#command", CREATE_COMMAND_AT)
+        .expression_attribute_names("#requestId", "requestId")
+        .expression_attribute_values(":command", newest(stored.create_command_at, accepted_at))
+        .expression_attribute_values(":requestId", s(request_id));
+    hold(request, table, stored, now).await
 }
 
 /// Holds the subscription that was read, so that its removal can start, and
@@ -183,26 +196,29 @@ pub async fn hold_for_removal(
     accepted_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<Option<WorkflowHold>> {
-    let newest = stored
-        .remove_command_at
-        .map_or(accepted_at.timestamp_millis(), |previous| {
-            previous.max(accepted_at.timestamp_millis())
-        });
-    hold(ddb, table, stored, Some(newest), now).await
+    let request = ddb
+        .update_item()
+        .update_expression("SET #hold = :now, #command = :command")
+        .expression_attribute_names("#command", REMOVE_COMMAND_AT)
+        .expression_attribute_values(":command", newest(stored.remove_command_at, accepted_at));
+    hold(request, table, stored, now).await
+}
+
+fn newest(previous: Option<i64>, accepted_at: DateTime<Utc>) -> AttributeValue {
+    let accepted = accepted_at.timestamp_millis();
+    n(previous.map_or(accepted, |previous| previous.max(accepted)))
 }
 
 async fn hold(
-    ddb: &aws_sdk_dynamodb::Client,
+    request: UpdateItemFluentBuilder,
     table: &str,
     stored: &StoredStream,
-    remove_command_at: Option<i64>,
     now: DateTime<Utc>,
 ) -> Result<Option<WorkflowHold>> {
     let hold = WorkflowHold {
         started_at: now.timestamp_millis(),
     };
-    let mut request = ddb
-        .update_item()
+    let result = request
         .table_name(table)
         .set_key(Some(stream_key(&stored.stream)))
         .condition_expression(
@@ -214,15 +230,10 @@ async fn hold(
         .expression_attribute_values(":now", n(hold.started_at))
         .expression_attribute_values(":createdAt", s(&stored.created_at))
         .expression_attribute_values(":status", s(stored.stream.status.as_str()))
-        .expression_attribute_values(":lapsed", n(lapsed_before(now)));
-    request = match remove_command_at {
-        Some(accepted) => request
-            .update_expression("SET #hold = :now, #removeCommand = :removeCommand")
-            .expression_attribute_names("#removeCommand", REMOVE_COMMAND_AT)
-            .expression_attribute_values(":removeCommand", n(accepted)),
-        None => request.update_expression("SET #hold = :now"),
-    };
-    match request.send().await {
+        .expression_attribute_values(":lapsed", n(lapsed_before(now)))
+        .send()
+        .await;
+    match result {
         Ok(_) => Ok(Some(hold)),
         Err(error) if is_condition_failure(&error) => Ok(None),
         Err(error) => Err(error).context("failed to hold event stream record"),
@@ -403,6 +414,7 @@ mod tests {
             format!(
                 "attribute_not_exists(producerDomain) OR (NOT (status IN (ACTIVE, PENDING)) \
                  AND (attribute_not_exists(workflowStartedAt) OR workflowStartedAt <= {}) \
+                 AND (attribute_not_exists(createCommandAt) OR createCommandAt <= {ACCEPTED_MS}) \
                  AND (attribute_not_exists(removeCommandAt) OR removeCommandAt <= {ACCEPTED_MS}))",
                 NOW_MS - 150_000
             )
@@ -421,7 +433,15 @@ mod tests {
             NOW_MS - 150_000
         );
         let activation = captured_update(async |ddb| {
-            hold_for_activation(&ddb, "streams", &stored(&[]), at(NOW_MS)).await
+            hold_for_activation(
+                &ddb,
+                "streams",
+                &stored(&[]),
+                "msg-2",
+                at(ACCEPTED_MS),
+                at(NOW_MS),
+            )
+            .await
         })
         .await;
         let removal = captured_update(async |ddb| {
@@ -430,7 +450,7 @@ mod tests {
         .await;
 
         for (request, update) in [
-            (activation, format!("SET workflowStartedAt = {NOW_MS}")),
+            (activation, format!("SET workflowStartedAt = {NOW_MS}, createCommandAt = {ACCEPTED_MS}, requestId = msg-2")),
             (
                 removal,
                 format!("SET workflowStartedAt = {NOW_MS}, removeCommandAt = {ACCEPTED_MS}"),
@@ -448,23 +468,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_unsubscribe_keeps_the_newest_unsubscribe_time() {
+    async fn late_command_keeps_the_newest_acceptance_time() {
         let newest = ACCEPTED_MS + 500;
-        let request = captured_update(async |ddb| {
-            hold_for_removal(
+        let record = stored(&[(CREATE_COMMAND_AT, newest), (REMOVE_COMMAND_AT, newest)]);
+        let activation = captured_update(async |ddb| {
+            hold_for_activation(
                 &ddb,
                 "streams",
-                &stored(&[(REMOVE_COMMAND_AT, newest)]),
+                &record,
+                "msg-2",
                 at(ACCEPTED_MS),
                 at(NOW_MS),
             )
             .await
         })
         .await;
+        let removal = captured_update(async |ddb| {
+            hold_for_removal(&ddb, "streams", &record, at(ACCEPTED_MS), at(NOW_MS)).await
+        })
+        .await;
 
-        assert_eq!(
-            request.expression_attribute_values().unwrap()[":removeCommand"],
-            n(newest)
-        );
+        for request in [activation, removal] {
+            assert_eq!(
+                request.expression_attribute_values().unwrap()[":command"],
+                n(newest)
+            );
+        }
     }
 }
