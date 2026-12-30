@@ -6,13 +6,15 @@ Dated records from the [side-effects audit](README.md). These are rationale and 
 
 ## `subscriptions/subscribe.rs`
 
-- **Committed writes:** unconditional `PutItem` of the stream record (`PENDING`, per-env entries, `requestId = SQS messageId`), guarded only by a non-atomic read-before-write idempotency check.
-- **Side effects:** `start_execution` of the activation workflow (name `activate-{messageId}`, idempotent per message), then `SubscribeSucceeded` (`idempotent: true` variant on replay). Denials emit `SubscribeFailed` with no committed write.
-- **Rubric:** (1) yes—the record carries every field of the workflow input except `consumerAccountId`, which a consumer may read from the durable domain record; (2) mixed, as with registration—success hangs on the `PENDING` commit, failures stay explicit; (3) yes; (4) yes—SQS-async; (5) needs an event-streams-table stream consumer (the table has TTL'd rows; the stream sees them, which is fine—inserts/MODIFYs are what matter); (6) partially—the envelope exists and execution names dedupe same-message redeliveries, but see the failure walk.
-- **Failure walk:** commit → crash before `start_execution` → redelivery hits the idempotency check, sees `PENDING`, emits an idempotent success and acks **without ever starting the workflow**—the subscription is stranded with no rule created, uncovered. Two concurrent subscribes can both pass the check-then-put (last-writer-wins on the item, two executions against one record). Post-start crash → covered (replay emits idempotent success).
-- **Decision:** MIGRATE.
-- **Rationale:** the stranded-PENDING window is an uncovered partial state produced by conflating "record exists" with "workflow started"; a stream consumer starting the workflow from the committed record removes the ordering dependency entirely, and the migration naturally replaces the non-atomic check-then-put with a conditional put. `SubscribeSucceeded` remains a business event translated from the committed change record; `SubscribeFailed` stays handler-emitted.
-- **Follow-up:** `stream-subscription-outcomes`.
+Updated 2026-12-30 for the interrupted-activation fix. The original audit classified this path as MIGRATE because a crash between the write and the workflow start left the subscription `PENDING` for good.
+
+- **Committed writes:** one conditional `PutItem` of the stream record (`PENDING`, per-env entries, `requestId` = SQS message ID, `createdAt` = `SentTimestamp`). The condition refuses to replace an `ACTIVE` or `PENDING` record, or one that a removal still holds. A create for an existing `ACTIVE` or `PENDING` record writes nothing.
+- **Side effects:** `start_execution` of the activation workflow for every record that is `PENDING`, new or stored, then `SubscribeSucceeded` (`idempotent: true` for an existing record). The execution name is `activate-{requestId}` and the input comes from the stored record, except `consumerAccountId`, which comes from the consumer's domain record. Denials emit `SubscribeFailed` with no committed write.
+- **Rubric:** (1) yes, except `consumerAccountId`; (2) success hangs on the `PENDING` commit, failures stay explicit; (3) yes, the execution name is the idempotency key; (4) yes, the command is asynchronous; (5) yes in principle; (6) yes, the SQS command supplies three receives and a DLQ.
+- **Failure walk:** a crash after the commit and before the start is recovered by redelivery, or by any later create, which finds `PENDING` and starts the same execution. Step Functions accepts a repeated start with the same name and input while the execution runs, so no second activation starts. After it ends, the start returns `ExecutionAlreadyExists`; the handler fails, and the next delivery reads the status that the activation left. If that is still `PENDING`, the command reaches the DLQ instead of reporting success, and recovery is an unsubscribe followed by a create. A create that loses the conditional write to another command fails and is redelivered.
+- **Decision:** STAY.
+- **Rationale:** the workflow start is now derived from the committed record on every delivery, so the command envelope covers the partial state that a stream consumer was meant to cover. A consumer would add a second owner of activation and would still need the domain record.
+- **Follow-up:** none. The `stream-subscription-outcomes` change named by the original audit is no longer needed for this path.
 
 ## `subscriptions/update_state.rs`
 
@@ -28,12 +30,15 @@ Updated 2026-12-22 for change `pr17-review-wave4/T2`.
 
 ## `subscriptions/unsubscribe.rs`
 
-- **Committed writes:** none in the handler (the removal workflow marks the record `REMOVED` with a 90-day TTL).
-- **Side effects:** `start_execution` of the removal workflow, then `UnsubscribeSucceeded`; denials emit `UnsubscribeFailed`.
-- **Failure walk:** crash between start and event → redelivery re-reads the record (not yet `REMOVED`—the workflow just started) and starts a **second** execution: the execution name embeds a unix timestamp (`remove-{id}-{ts}`), defeating Step Functions name idempotency. Duplicate removal executions are possible; whether the workflow tolerates them is unverified.
+Updated 2026-12-30 for the subscription-lifetime fix, which also completes `fix-unsubscribe-execution-idempotency`.
+
+- **Committed writes:** one conditional `UpdateItem` that sets `removalStartedAt` on the exact record that was read (same `createdAt`, not `REMOVED`, not held by another removal). The removal workflow later marks the record `REMOVED` with a 90-day TTL and deletes `removalStartedAt`.
+- **Side effects:** `start_execution` of the removal workflow as `remove-{messageId}`, then `UnsubscribeSucceeded`. A record that is already `REMOVED`, or was created after SQS accepted the command, gets `UnsubscribeSucceeded` with `idempotent: true` and no write. Denials emit `UnsubscribeFailed`.
+- **Rubric:** (1) no, the producer's environments come from the domain record; (2) yes, the removal starts only after the hold commits; (3) yes, the execution name is the idempotency key; (4) no, see the rationale; (5) yes in principle; (6) yes, the SQS command supplies three receives and a DLQ.
+- **Failure walk:** the hold lasts 150 seconds: the 30-second handler timeout plus the 120-second workflow timeout. It lapses before the 180-second visibility timeout redelivers the command. A crash after the hold and before the start is recovered by redelivery under the same name. A crash after the start and before the event finds `REMOVED` and reports idempotent success. If the removal ended early, redelivery gets `ExecutionAlreadyExists` and fails rather than reporting success; a new unsubscribe has a new message ID and starts a new removal. A create that arrives while the hold is active fails and is redelivered after it lapses.
 - **Decision:** STAY.
-- **Rationale:** there is no committed write in this handler for a stream to carry—the fix is not a migration but restoring the established execution-name idempotency convention.
-- **Follow-up:** `fix-unsubscribe-execution-idempotency` (deterministic name, for example, `remove-{subscriptionId}` or the SQS messageId; verify the removal workflow's reentrancy).
+- **Rationale:** the hold must commit before the workflow deletes any rule, and a create must see it at once. A stream consumer would start the removal later without removing the need for the hold.
+- **Follow-up:** two ordering limits, described in the [decision](../../decisions/subscription-lifetimes.md#limits-that-remain).
 
 ## `materialize-subscription-env` (`follow-schema-promotion`, 2026-09-08; `mode: repin` added by `promote-schema-versions`, 2026-02-11; upgrade phase commits added by `domain-system-events`, 2026-10-20; create merge updated 2026-12-22 by `pr17-review-wave4/T2`)
 

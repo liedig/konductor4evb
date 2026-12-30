@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use crate::dynamodb::{get_s, s};
 use crate::streams::{EnvStream, EventStream, StreamStatus, REMOVED_RETENTION_DAYS};
 
+pub mod lifetime;
 pub mod materialize;
 
 pub const PK: &str = "producerDomain";
@@ -162,20 +163,6 @@ pub fn item_to_stream(item: &HashMap<String, AttributeValue>) -> Option<EventStr
         removed_at: get_dt(item, "removedAt"),
         expires_at: get_n(item, "expiresAt"),
     })
-}
-
-pub async fn put_stream(
-    ddb: &aws_sdk_dynamodb::Client,
-    table: &str,
-    stream: &EventStream,
-) -> Result<()> {
-    ddb.put_item()
-        .table_name(table)
-        .set_item(Some(stream_to_item(stream)))
-        .send()
-        .await
-        .context("failed to put event stream record")?;
-    Ok(())
 }
 
 /// Merges one materialized environment, preserving `enabled` on an existing

@@ -37,9 +37,9 @@ The index summarizes the classification and rationale for each write path.
 | `decide-registration` | STAY | Not applicable |
 | `send-approval-request-notification` | STAY |—(risk noted) |
 | Outcome/notification email handlers (5) | ENVELOPE-DRIVEN | Not applicable |
-| `subscriptions/subscribe.rs` | MIGRATE | `stream-subscription-outcomes` |
+| `subscriptions/subscribe.rs` | STAY (was MIGRATE; updated 2026-12-30: redelivery resumes activation from the stored record) | Not applicable |
 | `subscriptions/update_state.rs` | STAY (confirmed 2026-12-22, `pr17-review-wave4/T2`: fenced commit and convergence) | V34, V44, V68, V78, outcome-event request correlation |
-| `subscriptions/unsubscribe.rs` | STAY | `fix-unsubscribe-execution-idempotency` |
+| `subscriptions/unsubscribe.rs` | STAY (updated 2026-12-30: record hold and message-derived execution name) | Ordering limits in the [decision](../../decisions/subscription-lifetimes.md#limits-that-remain) |
 | `materialize-subscription-env` | ENVELOPE-DRIVEN (confirmed 2026-12-22, `pr17-review-wave4/T2`: conditional merge preserves stored intent) | V44, V68, materialize compensation, repin race |
 | `subscription-extender` | ENVELOPE-DRIVEN (confirmed 2026-12-22, `pr17-review-wave4/T2`: merge variants and stale-enabled correction) | V44, materialize compensation, repin race |
 | `publish-events` | ENVELOPE-DRIVEN (confirmed 2026-11-02, `tune-publish-path`: batching, throttle recovery, liveness cache) | Not applicable |

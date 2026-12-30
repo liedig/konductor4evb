@@ -62,6 +62,14 @@ PENDING ──any env materializes──> ACTIVE ──unsubscribe──> REMOVE
 
 Per-environment entries carry their own status, which may diverge from the overall status and from each other. The statuses are `PENDING`, `ACTIVE`, `AWAITING_PROMOTION` (schema not yet in that environment; extends automatically when it arrives), and `FAILED` (materialization failed; heal by re-enabling while the stream is `ACTIVE`).
 
+A subscription ID can be used again after a removal or a failed activation, so create and unsubscribe commands also check which subscription they apply to:
+
+- `createdAt` is the time SQS accepted the create. An unsubscribe that SQS accepted earlier than that belongs to a previous subscription and changes nothing.
+- An unsubscribe holds the record for up to 150 seconds before its workflow deletes any rule. A create that arrives in that time is retried, about three minutes later, instead of being removed with the old subscription.
+- A create for a `PENDING` subscription starts its activation if it is missing, using the stored settings.
+
+See the [decision](../decisions/subscription-lifetimes.md) for the reasons and the remaining limits.
+
 ## Schema discovery (subscriber catalog)
 
 `GET /schemas?consumerDomain={domain}` is the **subscriber catalog**: the caller's current entitlements are expanded against the producers' per-environment registries—`*` grants list the whole registry, prefix grants list and filter, exact grants look the schema up directly. Overlapping grants deduplicate into one entry per schema reporting the latest version per environment, so version skew is visible before subscribing. Every entry is, by construction, currently subscribable by the caller.

@@ -124,6 +124,27 @@ A subscription SHALL be identified by the triple (consumerDomain, producerDomain
 - **WHEN** a caller subscribes and a `REMOVED` record exists for the same triple
 - **THEN** a new subscription SHALL be created, re-resolving the latest schema versions at this point in time
 
+### Requirement: Interrupted activation is resumed
+
+A create command for a `PENDING` subscription SHALL ensure that activation has been started before it reports success. The activation SHALL use the stored subscription, including its enabled settings, not the settings in the repeated command. If the activation has already ended and the subscription is still `PENDING`, the command SHALL fail for retry and SHALL NOT report success.
+
+#### Scenario: Redelivered create starts the missing activation
+
+- **WHEN** a create command stores a `PENDING` subscription, stops before starting activation, and is redelivered
+- **THEN** the handler SHALL start the activation of the stored subscription
+- **AND THEN** it SHALL emit `SubscribeSucceeded` with `idempotent: true`
+
+#### Scenario: Repeated create does not start a second activation
+
+- **WHEN** a caller subscribes again while the activation of the `PENDING` subscription is running
+- **THEN** the running activation SHALL continue and no second one SHALL start
+
+#### Scenario: Ended activation is not reported as success
+
+- **WHEN** a create command finds a `PENDING` subscription whose activation has already ended
+- **THEN** the message SHALL be retried and, if nothing changes, moved to the subscriptions DLQ
+- **AND THEN** `SubscribeSucceeded` SHALL NOT be emitted for that command
+
 ### Requirement: Event streams registry
 
 All event streams SHALL be registered in a dedicated `konductor-event-streams` DynamoDB table — the source of intent, of which EventBridge rules are the materialization. Topology questions SHALL be answerable from the table without enumerating AWS resources. The table SHALL use partition key `producerDomain` and sort key `{schemaName}#{consumerDomain}`, with a GSI keyed by `consumerDomain`. Each record SHALL store the subscription metadata, overall status, and a per-environment map of `{pinnedVersion, ruleName, ruleArn, enabled, status, errorDetail?}`. Every producer environment SHALL appear in the map: materialized environments carry their pinned version, rule ARN, and `ACTIVE` (or per-environment `FAILED` with the cause in that entry's `errorDetail`); environments where the schema has not landed SHALL carry status `AWAITING_PROMOTION` with no rule ARN or pinned version.
@@ -193,6 +214,27 @@ Unsubscribing SHALL remove the subscription's rules (targets, then rule) from th
 - **WHEN** a subscription is removed and the consumer's app-side bus still carries integration rules for the removed stream
 - **THEN** the control plane SHALL NOT modify or delete those rules
 - **AND THEN** the application team SHALL manage their own bus's rule hygiene
+
+### Requirement: Unsubscribe applies to the subscription it was sent for
+
+A subscription identity can be used again after a removal or a failed activation. An unsubscribe command SHALL remove a subscription only if SQS accepted its create no later than the unsubscribe. The control plane SHALL NOT replace a subscription while its removal could still be deleting rules; the create SHALL be retried instead. A removal that ends early SHALL NOT block later commands permanently.
+
+#### Scenario: Late unsubscribe keeps a newer subscription
+
+- **WHEN** an unsubscribe is processed after a newer subscription with the same identity was created
+- **THEN** the newer subscription and its rules SHALL remain unchanged
+- **AND THEN** the handler SHALL emit `UnsubscribeSucceeded` with `idempotent: true`
+
+#### Scenario: Create waits for a running removal
+
+- **WHEN** a create command is processed while a removal for the same identity is running
+- **THEN** no subscription SHALL be stored and no success SHALL be reported
+- **AND THEN** the command SHALL be retried after the removal has ended
+
+#### Scenario: Removal that ended early can be repeated
+
+- **WHEN** a removal ends before the subscription is marked `REMOVED` and the caller sends a new unsubscribe
+- **THEN** a new removal SHALL start
 
 ### Requirement: Subscription validation and grant authorization
 

@@ -98,7 +98,7 @@ States:
           S: "{% $states.input.producerDomain %}"
         schemaConsumer:
           S: "{% $states.input.schemaName & '#' & $states.input.consumerDomain %}"
-      UpdateExpression: "SET #s = :status, updatedAt = :now REMOVE errorDetail"
+      UpdateExpression: "SET #s = :status, updatedAt = :now REMOVE errorDetail, removedAt, expiresAt"
       ExpressionAttributeNames:
         "#s": status
       ExpressionAttributeValues:
@@ -106,6 +106,16 @@ States:
           S: ACTIVE
         ":now":
           S: "{% $states.context.State.EnteredTime %}"
+    Retry:
+      - ErrorEquals:
+          - DynamoDB.ThrottlingException
+          - DynamoDB.ProvisionedThroughputExceededException
+          - DynamoDB.InternalServerError
+          - DynamoDB.RequestLimitExceeded
+        IntervalSeconds: 1
+        MaxAttempts: 3
+        BackoffRate: 2.0
+        JitterStrategy: FULL
     Output: "{% $states.input %}"
     Next: EmitSubscriptionActivated
 
@@ -139,7 +149,7 @@ States:
           S: "{% $states.input.producerDomain %}"
         schemaConsumer:
           S: "{% $states.input.schemaName & '#' & $states.input.consumerDomain %}"
-      UpdateExpression: "SET #s = :status, errorDetail = :err, updatedAt = :now"
+      UpdateExpression: "SET #s = :status, errorDetail = :err, updatedAt = :now REMOVE removedAt, expiresAt"
       ExpressionAttributeNames:
         "#s": status
       ExpressionAttributeValues:
@@ -152,6 +162,16 @@ States:
               : 'schema ' & $states.input.schemaName & ' not found in any environment of producer ' & $states.input.producerDomain %}
         ":now":
           S: "{% $states.context.State.EnteredTime %}"
+    Retry:
+      - ErrorEquals:
+          - DynamoDB.ThrottlingException
+          - DynamoDB.ProvisionedThroughputExceededException
+          - DynamoDB.InternalServerError
+          - DynamoDB.RequestLimitExceeded
+        IntervalSeconds: 1
+        MaxAttempts: 3
+        BackoffRate: 2.0
+        JitterStrategy: FULL
     Output: "{% $states.input %}"
     Next: EmitSubscriptionActivationFailed
 

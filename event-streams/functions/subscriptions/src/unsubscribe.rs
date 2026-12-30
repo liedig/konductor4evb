@@ -1,4 +1,5 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use std::env;
@@ -10,7 +11,7 @@ use konductor_common::envelope::rule_name;
 use konductor_common::grant_engine::actions;
 use konductor_common::principal::{ResourceAuthorizer, TrustedPrincipal};
 use konductor_common::streams::{EventStream, StreamStatus, SubscriptionId};
-use konductor_common::streams_db;
+use konductor_common::streams_db::lifetime::{get_stored_stream, hold_for_removal};
 use konductor_common::subscription_resource::SubscriptionResource;
 
 #[derive(Debug, Deserialize)]
@@ -30,6 +31,8 @@ pub async fn handle(
     authorizer: &impl ResourceAuthorizer,
     message: &UnsubscribeMessage,
     principal: &TrustedPrincipal,
+    request_id: &str,
+    accepted_at: DateTime<Utc>,
 ) -> Result<()> {
     let cp_bus = env::var("KONDUKTOR_EVENT_BUS").context("KONDUKTOR_EVENT_BUS not set")?;
     let streams_table = env::var("EVENT_STREAMS_TABLE").context("EVENT_STREAMS_TABLE not set")?;
@@ -47,7 +50,7 @@ pub async fn handle(
             json!({
                 "subscriptionId": subscription_id,
                 "reason": reason,
-                "failedAt": chrono::Utc::now().to_rfc3339(),
+                "failedAt": Utc::now().to_rfc3339(),
             }),
         )
     };
@@ -79,7 +82,7 @@ pub async fn handle(
     }
 
     let schema_name = format!("{organization}-{}@{}", id.producer_domain, id.detail_type);
-    let Some(stream) = streams_db::get_stream(
+    let Some(stored) = get_stored_stream(
         &clients.ddb,
         &streams_table,
         &id.producer_domain,
@@ -91,10 +94,14 @@ pub async fn handle(
         return emit_failed(format!("subscription '{subscription_id}' not found")).await;
     };
 
-    if stream.status == StreamStatus::Removed {
+    let stream = &stored.stream;
+
+    let created_after_command = stream.created_at > accepted_at;
+    if stream.status == StreamStatus::Removed || created_after_command {
         tracing::info!(
             subscription_id,
-            "subscription already removed; idempotent no-op"
+            created_after_command,
+            "the subscription this command applies to is already gone; idempotent no-op"
         );
         return outcome::emit(
             &clients.eb,
@@ -105,16 +112,33 @@ pub async fn handle(
         .await;
     }
 
-    start_removal_workflow(clients, &state_machine_arn, &stream, &subscription_id).await?;
+    if !hold_for_removal(&clients.ddb, &streams_table, &stored, Utc::now()).await? {
+        bail!("subscription '{subscription_id}' changed or is already being removed");
+    }
+
+    start_removal_workflow(
+        clients,
+        &state_machine_arn,
+        stream,
+        &subscription_id,
+        request_id,
+    )
+    .await?;
 
     outcome::emit(&clients.eb, &cp_bus, "UnsubscribeSucceeded", json!({"subscriptionId": subscription_id, "producerDomain": stream.producer_domain, "consumerDomain": stream.consumer_domain, "schemaName": stream.schema_name})).await
 }
 
+/// Starts the removal of a record this command holds.
+///
+/// Holding the record means no removal is running, so a name that is already
+/// taken belongs to an earlier attempt that ended without finishing. That is an
+/// error: reporting success would leave the subscription in place.
 async fn start_removal_workflow(
     clients: &Clients,
     state_machine_arn: &str,
     stream: &EventStream,
     subscription_id: &str,
+    request_id: &str,
 ) -> Result<()> {
     let derived = rule_name(&stream.consumer_domain, &stream.detail_type).ok();
     let rule = derived.or_else(|| {
@@ -156,11 +180,7 @@ async fn start_removal_workflow(
         .sfn
         .start_execution()
         .state_machine_arn(state_machine_arn)
-        .name(format!(
-            "remove-{}-{}",
-            sanitize_execution_name(subscription_id),
-            chrono::Utc::now().timestamp()
-        ))
+        .name(format!("remove-{request_id}"))
         .input(workflow_input.to_string())
         .send()
         .await
@@ -202,30 +222,5 @@ async fn producer_environments(clients: &Clients, producer_domain: &str) -> Vec<
             );
             Vec::new()
         }
-    }
-}
-
-fn sanitize_execution_name(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .take(60)
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn execution_name_replaces_dots_and_truncates() {
-        let name = sanitize_execution_name("checkout.orders.OrderNotification");
-        assert_eq!(name, "checkout-orders-OrderNotification");
-        assert!(sanitize_execution_name(&"x".repeat(100)).len() <= 60);
     }
 }

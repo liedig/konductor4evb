@@ -40,6 +40,7 @@ before treating an older claim as a current requirement.
 - [Publisher APIs and environment-named stages](add-publisher-apis.md)
 - [Validate at ingest, not at delivery](validate-at-ingest.md)
 - [Independent per-environment subscription materialization](follow-schema-promotion.md)
+- [Create and unsubscribe act on the subscription they were sent for](subscription-lifetimes.md)
 - [Replay-based schema promotion with aligned version numbers](promote-schema-versions.md)
 - [Fail-closed schema compatibility proof](harden-schema-compatibility-checker.md)
 - [Refuse inexact multipleOf divisors at authoring](refuse-inexact-multiple-of-divisors.md)

@@ -7,6 +7,16 @@ Older rationale is available through the [decision index](docs/decisions/README.
 
 ## Unreleased
 
+- Fix two ways a subscription command could go wrong. A create that was
+  interrupted after storing the subscription left it `PENDING` for good while
+  reporting success; the retry, or a repeated create, now starts the missing
+  activation. An unsubscribe that was processed late could remove a newer
+  subscription with the same ID; it now leaves that subscription alone and
+  reports `UnsubscribeSucceeded` with `idempotent: true`. A create sent while an
+  unsubscribe is still running is now retried after about three minutes instead
+  of being removed with the old subscription. A subscription's `createdAt` is now
+  the time the request was accepted, not the time it was processed. See the
+  [decision](docs/decisions/subscription-lifetimes.md).
 - Stop losing events and commands without a trace. The domain and subscription
   write routes now answer `503` when SQS returns an error, and `400` for a
   request that SQS rejects as too large or malformed; they answered `202` for

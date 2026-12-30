@@ -4,7 +4,13 @@ Comment: >-
   gone" is a no-op), then marks the stream record REMOVED with a 90-day
   audit TTL. Never touches the consumer's app-side bus — integration rules
   there are the application team's responsibility.
+
+  The unsubscribe handler holds the record (removalStartedAt) before it
+  starts this workflow, so no create can replace the subscription while its
+  rules are being deleted. The timeout must end the workflow before that
+  hold lapses (REMOVAL_HOLD_SECONDS in konductor-common).
 QueryLanguage: JSONata
+TimeoutSeconds: 120
 StartAt: RemoveEnvironments
 States:
 
@@ -82,7 +88,7 @@ States:
           S: "{% $states.input.producerDomain %}"
         schemaConsumer:
           S: "{% $states.input.schemaName & '#' & $states.input.consumerDomain %}"
-      UpdateExpression: "SET #s = :status, removedAt = :now, expiresAt = :ttl, updatedAt = :now"
+      UpdateExpression: "SET #s = :status, removedAt = :now, expiresAt = :ttl, updatedAt = :now REMOVE removalStartedAt"
       ExpressionAttributeNames:
         "#s": status
       ExpressionAttributeValues:
@@ -92,6 +98,16 @@ States:
           S: "{% $states.context.State.EnteredTime %}"
         ":ttl":
           N: "{% $string($floor($toMillis($states.context.State.EnteredTime) / 1000) + 7776000) %}"
+    Retry:
+      - ErrorEquals:
+          - DynamoDB.ThrottlingException
+          - DynamoDB.ProvisionedThroughputExceededException
+          - DynamoDB.InternalServerError
+          - DynamoDB.RequestLimitExceeded
+        IntervalSeconds: 1
+        MaxAttempts: 3
+        BackoffRate: 2.0
+        JitterStrategy: FULL
     Output: "{% $states.input %}"
     Next: EmitSubscriptionRemoved
 

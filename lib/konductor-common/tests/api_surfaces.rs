@@ -2317,6 +2317,88 @@ fn activation_workflow_maps_materialize_without_compensation() {
 }
 
 #[test]
+fn removal_hold_outlives_the_removal_and_lapses_before_redelivery() {
+    let doc = core_template();
+    let removal = repo_yaml("event-streams/state-machines/remove-subscription.asl.yaml");
+    let function = props(resource(&doc, "SubscriptionsFunction"));
+    let handler_timeout = mapping(function).get("Timeout").map_or_else(
+        || int(at(at(at(&doc, "Globals"), "Function"), "Timeout")),
+        int,
+    );
+    let visibility = int(at(
+        props(resource(&doc, "SubscriptionsQueue")),
+        "VisibilityTimeout",
+    ));
+    let hold = konductor_common::streams_db::lifetime::REMOVAL_HOLD_SECONDS;
+
+    assert!(
+        hold >= handler_timeout + int(at(&removal, "TimeoutSeconds")),
+        "a removal must not still run after its hold lapses"
+    );
+    assert!(
+        visibility >= handler_timeout + hold,
+        "a redelivered unsubscribe must find its own hold lapsed"
+    );
+}
+
+#[test]
+fn removal_workflow_releases_its_hold_when_it_marks_the_record_removed() {
+    let removal = repo_yaml("event-streams/state-machines/remove-subscription.asl.yaml");
+    let mark = at(at(&removal, "States"), "MarkStreamRemoved");
+
+    let expression = text(at(at(mark, "Arguments"), "UpdateExpression"));
+
+    assert!(expression.ends_with(&format!(
+        " REMOVE {}",
+        konductor_common::streams_db::lifetime::REMOVAL_STARTED_AT
+    )));
+}
+
+#[test]
+fn activation_that_ends_after_a_removal_clears_the_removal_expiry() {
+    let activation = repo_yaml("event-streams/state-machines/activate-subscription.asl.yaml");
+
+    for state in ["UpdateStreamActive", "UpdateStreamFailed"] {
+        let update = at(at(&activation, "States"), state);
+        let expression = text(at(at(update, "Arguments"), "UpdateExpression"));
+        let removed = expression
+            .split_once(" REMOVE ")
+            .map_or("", |(_, removed)| removed);
+
+        for attribute in ["removedAt", "expiresAt"] {
+            assert!(
+                removed.split(", ").any(|name| name == attribute),
+                "{state} must clear {attribute}, or DynamoDB later deletes a live subscription"
+            );
+        }
+    }
+}
+
+#[test]
+fn subscription_workflows_retry_their_final_status_write() {
+    for (workflow, state) in [
+        ("activate-subscription", "UpdateStreamActive"),
+        ("activate-subscription", "UpdateStreamFailed"),
+        ("remove-subscription", "MarkStreamRemoved"),
+    ] {
+        let asl = repo_yaml(&format!("event-streams/state-machines/{workflow}.asl.yaml"));
+        let retry = seq(at(at(at(&asl, "States"), state), "Retry"));
+        let errors: Vec<&str> = seq(at(&retry[0], "ErrorEquals")).iter().map(text).collect();
+
+        assert_eq!(
+            errors,
+            [
+                "DynamoDB.ThrottlingException",
+                "DynamoDB.ProvisionedThroughputExceededException",
+                "DynamoDB.InternalServerError",
+                "DynamoDB.RequestLimitExceeded",
+            ],
+            "{workflow} {state}"
+        );
+    }
+}
+
+#[test]
 fn promotion_extender_is_wired_to_schema_publication() {
     let doc = core_template();
 
