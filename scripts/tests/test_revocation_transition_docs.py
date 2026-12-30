@@ -111,6 +111,22 @@ def test_replay_section_uses_the_nested_api_body_and_never_redrives():
     assert "new acceptance-time fence" in replay
 
 
+def test_create_and_unsubscribe_replay_compare_command_acceptance_times():
+    replay = flat(runbook_section("Replay a failed subscription command"))
+    lifetime = (REPO / "lib/konductor-common/src/streams_db/lifetime.rs").read_text()
+    hold_seconds = re.search(r"WORKFLOW_HOLD_SECONDS: i64 = (\d+);", lifetime).group(1)
+    create = replay.split("**Create:**")[1].split("**Unsubscribe:**")[0]
+    unsubscribe = replay.split("**Unsubscribe:**")[1].split("1. Inspect")[0]
+
+    assert "strongly consistent `GetItem`" in replay
+    assert f"`workflowStartedAt` is less than {hold_seconds} seconds old" in replay
+    assert "If `removeCommandAt` is later than the message's `SentTimestamp`" in create
+    assert "For a `PENDING` subscription, this starts activation again" in create
+    assert "do not replay it" not in create
+    assert "Compare the item's `createCommandAt` with the message's `SentTimestamp`" in unsubscribe
+    assert "`createdAt` is not a substitute" in unsubscribe
+
+
 def test_entitlement_outage_distinguishes_worker_and_sweep_fail_closed_behavior():
     outage = runbook_section("Entitlement store outage")
     for expected in (
