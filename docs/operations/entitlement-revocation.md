@@ -142,13 +142,23 @@ acceptance time and outcome event.
 request to the original API route; never redrive `SubscriptionsDlq`.**
 
 The queue carries three commands. The message's `HttpMethod` and `Resource`
-attributes show which one failed. The steps below replay a state update. For
-the other two, check the current subscription first, then send:
+attributes show which one failed. The numbered steps below replay a state
+update. For the other two, read the current subscription first:
 
-- **Create:** a new authenticated `POST /subscriptions` request, using the
-  value of the message's `body` field as the request body.
-- **Unsubscribe:** a new authenticated `DELETE /subscriptions/{subscriptionId}`
-  request, using the `subscriptionId` in the message's `body` field.
+- **Create:** a create for a `PENDING` or `ACTIVE` subscription only reports
+  idempotent success, so do not replay it. If the subscription is `PENDING`,
+  look for the activation execution named `activate-<requestId>`, using the
+  `requestId` stored on the subscription record. If there is none, activation
+  never started: escalate. In any other state, if the subscription is still
+  wanted, send a new authenticated `POST /subscriptions` request with the value
+  of the message's `body` field as the request body.
+- **Unsubscribe:** the handler removes whatever subscription currently has that
+  ID, including one created after the failed command. Compare the
+  subscription's `createdAt` with the message's `SentTimestamp`. If it was
+  created later, or is already `REMOVED`, do not replay. If you cannot tell,
+  escalate. Otherwise, if removal is still wanted, send a new authenticated
+  `DELETE /subscriptions/{subscriptionId}` request with the `subscriptionId`
+  from the message's `body` field.
 
 1. Inspect the DLQ message body and attributes. Record the consumer, producer,
    schema, requested environments, original message ID, and failure logs.
