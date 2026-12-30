@@ -24,9 +24,9 @@ subscription a queued command was meant for. Three rules now decide that:
    record still carries that hold.
 3. **A create never reports success for a missing activation.** A create that
    finds a `PENDING` subscription without an active hold starts its activation,
-   with the stored settings, before it reports success. It also records itself on
-   the subscription, so that its redelivery keeps a `FAILED` result instead of
-   starting over.
+   with the stored settings, before it reports success. The record keeps the
+   newest create's identity even when an older create performs the resume, so
+   redelivery keeps a `FAILED` result instead of starting over.
 
 ## Why
 

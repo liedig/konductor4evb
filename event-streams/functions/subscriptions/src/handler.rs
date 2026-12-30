@@ -2322,6 +2322,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn older_create_resuming_a_newer_subscription_keeps_its_owner() {
+        let _env_guard = set_env().await;
+        let pending = with_command_at(
+            stored_subscription(StreamStatus::Pending),
+            "createCommandAt",
+            SENT_MS + 1,
+        );
+        let (update, updates) = capture_updates();
+
+        let run = run_command(
+            "msg-older",
+            "POST",
+            "/subscriptions",
+            subscribe_body(),
+            &stream_rule(pending),
+            &put_stream_rule(),
+            &update,
+        )
+        .await;
+
+        assert_eq!(run.failures, json!([]));
+        assert_eq!(run.starts[0].0, "activate-msg-older");
+        let updates = updates.lock().unwrap();
+        let values = updates[0].expression_attribute_values().unwrap();
+        assert_eq!(values[":requestId"], s("msg-original"));
+        assert_eq!(
+            values[":command"],
+            AttributeValue::N((SENT_MS + 1).to_string())
+        );
+    }
+
+    #[tokio::test]
     async fn create_that_loses_the_pending_subscription_does_not_activate_it() {
         let _env_guard = set_env().await;
         let conflict = mock!(aws_sdk_dynamodb::Client::update_item).then_error(|| {
@@ -2391,6 +2423,7 @@ mod tests {
         let _env_guard = set_env().await;
         let mut failed = stored_subscription(StreamStatus::Failed);
         failed.insert("requestId".to_string(), s("msg-again"));
+        let failed = with_command_at(failed, "createCommandAt", SENT_MS);
 
         let run = run_create("msg-again", &stream_rule(failed)).await;
 

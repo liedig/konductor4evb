@@ -166,8 +166,9 @@ pub async fn create_stream(
 }
 
 /// Holds the subscription that was read, so that this create can start its
-/// activation. Records the create, so that its redelivery can recognize the
-/// result. Returns `None` when the record changed or another workflow holds it.
+/// activation. Records the newest create's identity, so that its redelivery can
+/// recognize the result. Returns `None` when the record changed or another
+/// workflow holds it.
 pub async fn hold_for_activation(
     ddb: &aws_sdk_dynamodb::Client,
     table: &str,
@@ -176,6 +177,11 @@ pub async fn hold_for_activation(
     accepted_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<Option<WorkflowHold>> {
+    let request_id = stored
+        .create_command_at
+        .filter(|created| *created >= accepted_at.timestamp_millis())
+        .and(stored.stream.request_id.as_deref())
+        .unwrap_or(request_id);
     let request = ddb
         .update_item()
         .update_expression("SET #hold = :now, #command = :command, #requestId = :requestId")
