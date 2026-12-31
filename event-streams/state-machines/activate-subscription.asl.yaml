@@ -8,7 +8,20 @@ Comment: >-
   one environment materializes, and FAILED when the schema exists in no
   producer environment (almost always a caller typo) or every
   materialization fails.
+
+  The create handler holds the record before it starts this workflow, and the
+  final status write releases that hold. The timeout must end the workflow,
+  and any materialize call it leaves running, before the hold lapses
+  (WORKFLOW_HOLD_SECONDS in konductor-common).
+
+  Do not redrive a failed execution. Its hold has lapsed, so it could change the
+  rules of a newer subscription. Follow the subscription replay checks in the
+  runbook before sending a new API request instead.
+
+  An execution without a holdToken was started by the handler of an earlier
+  release, so its status write is not checked on a record from that release.
 QueryLanguage: JSONata
+TimeoutSeconds: 90
 StartAt: MaterializeEnvironments
 States:
 
@@ -98,7 +111,11 @@ States:
           S: "{% $states.input.producerDomain %}"
         schemaConsumer:
           S: "{% $states.input.schemaName & '#' & $states.input.consumerDomain %}"
-      UpdateExpression: "SET #s = :status, updatedAt = :now REMOVE errorDetail"
+      UpdateExpression: "SET #s = :status, updatedAt = :now REMOVE errorDetail, workflowStartedAt, workflowHolder"
+      ConditionExpression: >-
+        {% $exists($states.input.holdToken)
+          ? 'workflowHolder = :hold'
+          : 'workflowHolder = :hold OR attribute_not_exists(createCommandAt)' %}
       ExpressionAttributeNames:
         "#s": status
       ExpressionAttributeValues:
@@ -106,6 +123,24 @@ States:
           S: ACTIVE
         ":now":
           S: "{% $states.context.State.EnteredTime %}"
+        ":hold":
+          S: "{% $exists($states.input.holdToken) ? $states.input.holdToken : 'none' %}"
+    Retry:
+      - ErrorEquals:
+          - DynamoDB.ThrottlingException
+          - DynamoDB.ProvisionedThroughputExceededException
+          - DynamoDB.InternalServerError
+          - DynamoDB.RequestLimitExceeded
+        IntervalSeconds: 1
+        MaxAttempts: 3
+        BackoffRate: 2.0
+        JitterStrategy: FULL
+    # The write already committed before a retry, so only the event is missing.
+    Catch:
+      - ErrorEquals:
+          - DynamoDB.ConditionalCheckFailedException
+        Next: EmitSubscriptionActivated
+        Output: "{% $states.input %}"
     Output: "{% $states.input %}"
     Next: EmitSubscriptionActivated
 
@@ -139,7 +174,11 @@ States:
           S: "{% $states.input.producerDomain %}"
         schemaConsumer:
           S: "{% $states.input.schemaName & '#' & $states.input.consumerDomain %}"
-      UpdateExpression: "SET #s = :status, errorDetail = :err, updatedAt = :now"
+      UpdateExpression: "SET #s = :status, errorDetail = :err, updatedAt = :now REMOVE workflowStartedAt, workflowHolder"
+      ConditionExpression: >-
+        {% $exists($states.input.holdToken)
+          ? 'workflowHolder = :hold'
+          : 'workflowHolder = :hold OR attribute_not_exists(createCommandAt)' %}
       ExpressionAttributeNames:
         "#s": status
       ExpressionAttributeValues:
@@ -152,6 +191,24 @@ States:
               : 'schema ' & $states.input.schemaName & ' not found in any environment of producer ' & $states.input.producerDomain %}
         ":now":
           S: "{% $states.context.State.EnteredTime %}"
+        ":hold":
+          S: "{% $exists($states.input.holdToken) ? $states.input.holdToken : 'none' %}"
+    Retry:
+      - ErrorEquals:
+          - DynamoDB.ThrottlingException
+          - DynamoDB.ProvisionedThroughputExceededException
+          - DynamoDB.InternalServerError
+          - DynamoDB.RequestLimitExceeded
+        IntervalSeconds: 1
+        MaxAttempts: 3
+        BackoffRate: 2.0
+        JitterStrategy: FULL
+    # The write already committed before a retry, so only the event is missing.
+    Catch:
+      - ErrorEquals:
+          - DynamoDB.ConditionalCheckFailedException
+        Next: EmitSubscriptionActivationFailed
+        Output: "{% $states.input %}"
     Output: "{% $states.input %}"
     Next: EmitSubscriptionActivationFailed
 

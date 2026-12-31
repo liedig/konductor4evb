@@ -8,6 +8,7 @@ mod subscribe;
 mod unsubscribe;
 mod update_state;
 mod validate;
+mod workflow;
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {

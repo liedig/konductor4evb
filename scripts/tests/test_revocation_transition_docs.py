@@ -111,6 +111,37 @@ def test_replay_section_uses_the_nested_api_body_and_never_redrives():
     assert "new acceptance-time fence" in replay
 
 
+def test_create_and_unsubscribe_replay_compare_command_acceptance_times():
+    replay = flat(runbook_section("Replay a failed subscription command"))
+    lifetime = (REPO / "lib/konductor-common/src/streams_db/lifetime.rs").read_text()
+    hold_seconds = re.search(r"WORKFLOW_HOLD_SECONDS: i64 = (\d+);", lifetime).group(1)
+    create = replay.split("**Create:**")[1].split("**Unsubscribe:**")[0]
+    unsubscribe = replay.split("**Unsubscribe:**")[1].split("1. Inspect")[0]
+
+    assert "strongly consistent `GetItem`" in replay
+    assert "ask it to send none until the replay finishes" in replay.split("**Create:**")[0]
+    assert f"`workflowStartedAt` is less than {hold_seconds} seconds old" in replay
+    assert "If `removeCommandAt` is the same as or later than the message's `SentTimestamp`" in create
+    assert "If it is `FAILED` and `createCommandAt` is later than `SentTimestamp`" in create
+    assert "For a `PENDING` subscription, this starts activation again" in create
+    assert "do not replay it" not in create
+    assert "Compare the item's `createCommandAt` with the message's `SentTimestamp`" in unsubscribe
+    assert "`createdAt` is not a substitute" in unsubscribe
+
+
+def test_failed_execution_replay_never_orders_by_execution_start_time():
+    replay = flat(runbook_section("Replay a failed subscription command"))
+    executions = replay.split("failed execution of the activate or remove")[1]
+    activation = executions.split("**Activation:**")[1].split("**Removal:**")[0]
+    removal = executions.split("**Removal:**")[1]
+
+    assert "execution's start time is not a substitute for `SentTimestamp`" in executions
+    assert "get the same confirmation from the consumer" in executions
+    assert "only if the item is still `PENDING`" in activation
+    assert "If `createCommandAt` is later than `removeCommandAt`, do not send it" in removal
+    assert "If either value is missing, escalate" in removal
+
+
 def test_entitlement_outage_distinguishes_worker_and_sweep_fail_closed_behavior():
     outage = runbook_section("Entitlement store outage")
     for expected in (

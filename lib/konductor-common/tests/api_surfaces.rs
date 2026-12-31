@@ -2317,6 +2317,139 @@ fn activation_workflow_maps_materialize_without_compensation() {
 }
 
 #[test]
+fn workflow_hold_outlives_each_workflow_and_lapses_before_redelivery() {
+    let doc = core_template();
+    let default_timeout = int(at(at(at(&doc, "Globals"), "Function"), "Timeout"));
+    let timeout_of = |function: &str| {
+        mapping(props(resource(&doc, function)))
+            .get("Timeout")
+            .map_or(default_timeout, int)
+    };
+    let workflow_timeout = |workflow: &str| {
+        let asl = repo_yaml(&format!("event-streams/state-machines/{workflow}.asl.yaml"));
+        int(at(&asl, "TimeoutSeconds"))
+    };
+    let handler = timeout_of("SubscriptionsFunction");
+    let hold = konductor_common::streams_db::lifetime::WORKFLOW_HOLD_SECONDS;
+    let visibility = int(at(
+        props(resource(&doc, "SubscriptionsQueue")),
+        "VisibilityTimeout",
+    ));
+
+    assert!(
+        hold >= handler + workflow_timeout("remove-subscription"),
+        "a removal must not still run after its hold lapses"
+    );
+    assert!(
+        hold >= handler
+            + workflow_timeout("activate-subscription")
+            + timeout_of("MaterializeSubscriptionEnvFunction"),
+        "a materialize call can outlive a timed-out activation, but not the hold"
+    );
+    assert!(
+        visibility >= handler + hold,
+        "a redelivered command must find its own hold lapsed"
+    );
+}
+
+#[test]
+fn subscription_workflows_finish_only_while_they_hold_the_record() {
+    use konductor_common::streams_db::lifetime::{
+        CREATE_COMMAND_AT, WORKFLOW_HOLDER, WORKFLOW_STARTED_AT,
+    };
+
+    for (workflow, state, next) in [
+        (
+            "activate-subscription",
+            "UpdateStreamActive",
+            "EmitSubscriptionActivated",
+        ),
+        (
+            "activate-subscription",
+            "UpdateStreamFailed",
+            "EmitSubscriptionActivationFailed",
+        ),
+        (
+            "remove-subscription",
+            "MarkStreamRemoved",
+            "EmitSubscriptionRemoved",
+        ),
+    ] {
+        let asl = repo_yaml(&format!("event-streams/state-machines/{workflow}.asl.yaml"));
+        let update = at(at(&asl, "States"), state);
+        let arguments = at(update, "Arguments");
+        let released = text(at(arguments, "UpdateExpression"))
+            .split_once(" REMOVE ")
+            .map_or("", |(_, removed)| removed);
+
+        assert_eq!(
+            text(at(arguments, "ConditionExpression"))
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            format!(
+                "{{% $exists($states.input.holdToken) \
+                 ? '{WORKFLOW_HOLDER} = :hold' \
+                 : '{WORKFLOW_HOLDER} = :hold OR attribute_not_exists({CREATE_COMMAND_AT})' %}}"
+            ),
+            "{state}: only a workflow without a hold may skip the check"
+        );
+        assert!(
+            text(at(
+                at(at(arguments, "ExpressionAttributeValues"), ":hold"),
+                "S"
+            ))
+            .contains("$states.input.holdToken"),
+            "{state}"
+        );
+        assert!(
+            [WORKFLOW_STARTED_AT, WORKFLOW_HOLDER]
+                .iter()
+                .all(|attribute| released.split(", ").any(|name| name == *attribute)),
+            "{state} must release the hold"
+        );
+        let catch = &seq(at(update, "Catch"))[0];
+        assert_eq!(
+            seq(at(catch, "ErrorEquals"))
+                .iter()
+                .map(text)
+                .collect::<Vec<_>>(),
+            ["DynamoDB.ConditionalCheckFailedException"],
+            "{state}"
+        );
+        assert_eq!(
+            text(at(catch, "Next")),
+            next,
+            "{state} already committed, so only its event is missing"
+        );
+    }
+}
+
+#[test]
+fn subscription_workflows_retry_their_final_status_write() {
+    for (workflow, state) in [
+        ("activate-subscription", "UpdateStreamActive"),
+        ("activate-subscription", "UpdateStreamFailed"),
+        ("remove-subscription", "MarkStreamRemoved"),
+    ] {
+        let asl = repo_yaml(&format!("event-streams/state-machines/{workflow}.asl.yaml"));
+        let retry = seq(at(at(at(&asl, "States"), state), "Retry"));
+        let errors: Vec<&str> = seq(at(&retry[0], "ErrorEquals")).iter().map(text).collect();
+
+        assert_eq!(
+            errors,
+            [
+                "DynamoDB.ThrottlingException",
+                "DynamoDB.ProvisionedThroughputExceededException",
+                "DynamoDB.InternalServerError",
+                "DynamoDB.RequestLimitExceeded",
+            ],
+            "{workflow} {state}"
+        );
+    }
+}
+
+#[test]
 fn promotion_extender_is_wired_to_schema_publication() {
     let doc = core_template();
 

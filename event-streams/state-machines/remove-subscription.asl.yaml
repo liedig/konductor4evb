@@ -4,7 +4,20 @@ Comment: >-
   gone" is a no-op), then marks the stream record REMOVED with a 90-day
   audit TTL. Never touches the consumer's app-side bus — integration rules
   there are the application team's responsibility.
+
+  The unsubscribe handler holds the record before it starts this workflow, so
+  no create can replace or activate the subscription while its rules are being
+  deleted. The final status write releases that hold. The timeout must end the
+  workflow before the hold lapses (WORKFLOW_HOLD_SECONDS in konductor-common).
+
+  Do not redrive a failed execution. Its hold has lapsed, so it could change the
+  rules of a newer subscription. Follow the subscription replay checks in the
+  runbook before sending a new API request instead.
+
+  An execution without a holdToken was started by the handler of an earlier
+  release, so its status write is not checked on a record from that release.
 QueryLanguage: JSONata
+TimeoutSeconds: 120
 StartAt: RemoveEnvironments
 States:
 
@@ -82,7 +95,11 @@ States:
           S: "{% $states.input.producerDomain %}"
         schemaConsumer:
           S: "{% $states.input.schemaName & '#' & $states.input.consumerDomain %}"
-      UpdateExpression: "SET #s = :status, removedAt = :now, expiresAt = :ttl, updatedAt = :now"
+      UpdateExpression: "SET #s = :status, removedAt = :now, expiresAt = :ttl, updatedAt = :now REMOVE workflowStartedAt, workflowHolder"
+      ConditionExpression: >-
+        {% $exists($states.input.holdToken)
+          ? 'workflowHolder = :hold'
+          : 'workflowHolder = :hold OR attribute_not_exists(createCommandAt)' %}
       ExpressionAttributeNames:
         "#s": status
       ExpressionAttributeValues:
@@ -90,8 +107,26 @@ States:
           S: REMOVED
         ":now":
           S: "{% $states.context.State.EnteredTime %}"
+        ":hold":
+          S: "{% $exists($states.input.holdToken) ? $states.input.holdToken : 'none' %}"
         ":ttl":
           N: "{% $string($floor($toMillis($states.context.State.EnteredTime) / 1000) + 7776000) %}"
+    Retry:
+      - ErrorEquals:
+          - DynamoDB.ThrottlingException
+          - DynamoDB.ProvisionedThroughputExceededException
+          - DynamoDB.InternalServerError
+          - DynamoDB.RequestLimitExceeded
+        IntervalSeconds: 1
+        MaxAttempts: 3
+        BackoffRate: 2.0
+        JitterStrategy: FULL
+    # The write already committed before a retry, so only the event is missing.
+    Catch:
+      - ErrorEquals:
+          - DynamoDB.ConditionalCheckFailedException
+        Next: EmitSubscriptionRemoved
+        Output: "{% $states.input %}"
     Output: "{% $states.input %}"
     Next: EmitSubscriptionRemoved
 

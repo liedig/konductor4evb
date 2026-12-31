@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use crate::dynamodb::{get_s, s};
 use crate::streams::{EnvStream, EventStream, StreamStatus, REMOVED_RETENTION_DAYS};
 
+pub mod lifetime;
 pub mod materialize;
 
 pub const PK: &str = "producerDomain";
@@ -164,20 +165,6 @@ pub fn item_to_stream(item: &HashMap<String, AttributeValue>) -> Option<EventStr
     })
 }
 
-pub async fn put_stream(
-    ddb: &aws_sdk_dynamodb::Client,
-    table: &str,
-    stream: &EventStream,
-) -> Result<()> {
-    ddb.put_item()
-        .table_name(table)
-        .set_item(Some(stream_to_item(stream)))
-        .send()
-        .await
-        .context("failed to put event stream record")?;
-    Ok(())
-}
-
 /// Merges one materialized environment, preserving `enabled` on an existing
 /// entry and returning that stored value for stale-rule correction.
 pub async fn merge_env_stream(
@@ -247,6 +234,26 @@ async fn get_stream_consistency(
     consumer_domain: &str,
     consistent: bool,
 ) -> Result<Option<EventStream>> {
+    let item = get_stream_item(
+        ddb,
+        table,
+        producer_domain,
+        schema_name,
+        consumer_domain,
+        consistent,
+    )
+    .await?;
+    Ok(item.as_ref().and_then(item_to_stream))
+}
+
+async fn get_stream_item(
+    ddb: &aws_sdk_dynamodb::Client,
+    table: &str,
+    producer_domain: &str,
+    schema_name: &str,
+    consumer_domain: &str,
+    consistent: bool,
+) -> Result<Option<HashMap<String, AttributeValue>>> {
     let output = ddb
         .get_item()
         .table_name(table)
@@ -256,7 +263,7 @@ async fn get_stream_consistency(
         .send()
         .await
         .context("failed to get event stream record")?;
-    Ok(output.item.as_ref().and_then(item_to_stream))
+    Ok(output.item)
 }
 
 /// Version census: every subscriber of a schema, with per-env pinned

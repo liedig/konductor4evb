@@ -143,24 +143,42 @@ request to the original API route; never redrive `SubscriptionsDlq`.**
 
 The queue carries three commands. The message's `HttpMethod` and `Resource`
 attributes show which one failed. The numbered steps below replay a state
-update. For the other two, read the current subscription first:
+update. For a create or an unsubscribe, first read the subscription's item in
+`konductor-event-streams` with a strongly consistent `GetItem`, because the API
+does not return the attributes used here
+([item format](../reference/data-model.md)). `createCommandAt`,
+`removeCommandAt`, and `SentTimestamp` are all epoch milliseconds. If
+`workflowStartedAt` is less than 150 seconds old, a workflow may still be
+running: wait and read the item again.
 
-- **Create:** a create for a `PENDING` or `ACTIVE` subscription only reports
-  idempotent success, so do not replay it. If the subscription is `PENDING`,
-  look in the `konductor-activate-subscription` state machine for the execution
-  named `activate-<requestId>`, using the `requestId` stored on the subscription
-  record. If it is running, wait for it to end and read the subscription again.
-  If there is no execution, or it has ended and the subscription is still
-  `PENDING`, escalate. An access error does not mean the execution is missing;
-  get access and look again. In any other state,
-  if the subscription is still wanted, send a new authenticated
+The item shows only commands that have been processed, so a queued one can
+change the subscription after you read it. Before replaying a create or an
+unsubscribe, confirm with the consumer that it has sent no other create or
+unsubscribe for this subscription since the failed command, and ask it to send
+none until the replay finishes. If it has sent one, do not replay.
+
+- **Create:** a new request counts as newer than every earlier unsubscribe, so
+  it can bring back a subscription that the consumer has since removed. If
+  `removeCommandAt` is the same as or later than the message's `SentTimestamp`,
+  do not replay. If the subscription is `REMOVED`, confirm with the consumer
+  that it is still wanted. If it is `ACTIVE`, there is nothing to replay. If it
+  is `FAILED` and `createCommandAt` is later than `SentTimestamp`, a newer create
+  failed with its own settings: replay only if the consumer confirms that the
+  message's settings are still wanted. Otherwise, send a new authenticated
   `POST /subscriptions` request with the value of the message's `body` field as
-  the request body.
-- **Unsubscribe:** the handler removes whatever subscription currently has that
-  ID, including one created after the failed command. Compare the
-  subscription's `createdAt` with the message's `SentTimestamp`. If it was
-  created later, or is already `REMOVED`, do not replay. If you cannot tell,
-  escalate. Otherwise, if removal is still wanted, send a new authenticated
+  the request body. For a `PENDING` subscription, this starts activation again
+  with the stored settings. After its `SubscribeSucceeded`
+  event, read the item again once `workflowStartedAt` is gone or more than
+  150 seconds old. If it is still `PENDING`, escalate and include the
+  `activate-<new SQS message ID>` execution from the
+  `konductor-activate-subscription` state machine.
+- **Unsubscribe:** a new request removes whatever subscription has that ID,
+  including one created after the failed command. If the subscription is already
+  `REMOVED`, there is nothing to replay. Compare the item's `createCommandAt`
+  with the message's `SentTimestamp`. If `createCommandAt` is later, do not
+  replay. If either value is missing, escalate; `createdAt` is not a substitute
+  ([why](../decisions/subscription-lifetimes.md#limits-that-remain)). Otherwise,
+  if removal is still wanted, send a new authenticated
   `DELETE /subscriptions/{subscriptionId}` request with the `subscriptionId`
   from the message's `body` field.
 
@@ -177,6 +195,23 @@ update. For the other two, read the current subscription first:
    not just the requested value, and check `materialization` when present.
 5. Delete the inspected DLQ message only through the authorized operator path
    after the new command has converged and the audit record is complete.
+
+The same rule applies to a failed execution of the activate or remove
+subscription state machine: do not redrive it. It could change the rules of a
+newer subscription ([why](../decisions/subscription-lifetimes.md#limits-that-remain)).
+Read the item and get the same confirmation from the consumer as above, then
+send a new request through the API only as follows.
+The execution's start time is not a substitute for `SentTimestamp`, because the
+command may have been accepted well before the execution started.
+
+- **Activation:** send the create again only if the item is still `PENDING` and
+  `removeCommandAt` is absent or earlier than `createCommandAt`. The new request
+  starts activation with the stored settings.
+- **Removal:** `removeCommandAt` holds the `SentTimestamp` of the newest
+  unsubscribe. If the item is `REMOVED`, there is nothing to send. If
+  `createCommandAt` is later than `removeCommandAt`, do not send it. If either
+  value is missing, escalate. Otherwise, if removal is still wanted, send the
+  unsubscribe again.
 
 ## Entitlement store outage
 
