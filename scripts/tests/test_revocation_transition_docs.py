@@ -119,6 +119,7 @@ def test_create_and_unsubscribe_replay_compare_command_acceptance_times():
     unsubscribe = replay.split("**Unsubscribe:**")[1].split("1. Inspect")[0]
 
     assert "strongly consistent `GetItem`" in replay
+    assert "ask it to send none until the replay finishes" in replay.split("**Create:**")[0]
     assert f"`workflowStartedAt` is less than {hold_seconds} seconds old" in replay
     assert "If `removeCommandAt` is the same as or later than the message's `SentTimestamp`" in create
     assert "If it is `FAILED` and `createCommandAt` is later than `SentTimestamp`" in create
@@ -135,6 +136,7 @@ def test_failed_execution_replay_never_orders_by_execution_start_time():
     removal = executions.split("**Removal:**")[1]
 
     assert "execution's start time is not a substitute for `SentTimestamp`" in executions
+    assert "get the same confirmation from the consumer" in executions
     assert "only if the item is still `PENDING`" in activation
     assert "If `createCommandAt` is later than `removeCommandAt`, do not send it" in removal
     assert "If either value is missing, escalate" in removal

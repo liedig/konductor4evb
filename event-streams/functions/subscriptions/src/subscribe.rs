@@ -227,17 +227,12 @@ async fn claim_subscription(
         request_id,
     );
     let subscription_id = stream.subscription_id();
-    create_stream(
-        &clients.ddb,
-        streams_table,
-        &stream,
-        request_id,
-        accepted_at,
-        now,
-    )
-    .await?
-    .map(|hold| Claim::Created(stream, hold))
-    .with_context(|| format!("subscription '{subscription_id}' changed while it was being created"))
+    create_stream(&clients.ddb, streams_table, &stream, accepted_at, now)
+        .await?
+        .map(|hold| Claim::Created(stream, hold))
+        .with_context(|| {
+            format!("subscription '{subscription_id}' changed while it was being created")
+        })
 }
 
 fn build_pending_stream(

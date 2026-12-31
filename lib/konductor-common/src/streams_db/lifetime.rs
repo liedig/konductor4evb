@@ -136,10 +136,13 @@ pub async fn create_stream(
     ddb: &aws_sdk_dynamodb::Client,
     table: &str,
     stream: &EventStream,
-    request_id: &str,
     accepted_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<Option<WorkflowHold>> {
+    let request_id = stream
+        .request_id
+        .as_deref()
+        .context("a new subscription needs the message ID of its create command")?;
     let accepted = n(accepted_at.timestamp_millis());
     let result = ddb
         .put_item()
@@ -424,17 +427,13 @@ mod tests {
             .then_output(|| PutItemOutput::builder().build());
         let ddb = mock_client!(aws_sdk_dynamodb, [&rule]);
 
-        let hold = create_stream(
-            &ddb,
-            "streams",
-            &stored(&[]).stream,
-            "msg-1",
-            at(ACCEPTED_MS),
-            at(NOW_MS),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let mut stream = stored(&[]).stream;
+        stream.request_id = Some("msg-1".to_string());
+
+        let hold = create_stream(&ddb, "streams", &stream, at(ACCEPTED_MS), at(NOW_MS))
+            .await
+            .unwrap()
+            .unwrap();
 
         let request = request.lock().unwrap().take().unwrap();
         assert_eq!(

@@ -151,6 +151,12 @@ does not return the attributes used here
 `workflowStartedAt` is less than 150 seconds old, a workflow may still be
 running: wait and read the item again.
 
+The item shows only commands that have been processed, so a queued one can
+change the subscription after you read it. Before replaying a create or an
+unsubscribe, confirm with the consumer that it has sent no other create or
+unsubscribe for this subscription since the failed command, and ask it to send
+none until the replay finishes. If it has sent one, do not replay.
+
 - **Create:** a new request counts as newer than every earlier unsubscribe, so
   it can bring back a subscription that the consumer has since removed. If
   `removeCommandAt` is the same as or later than the message's `SentTimestamp`,
@@ -193,7 +199,8 @@ running: wait and read the item again.
 The same rule applies to a failed execution of the activate or remove
 subscription state machine: do not redrive it. It could change the rules of a
 newer subscription ([why](../decisions/subscription-lifetimes.md#limits-that-remain)).
-Read the item as above, and send a new request through the API only as follows.
+Read the item and get the same confirmation from the consumer as above, then
+send a new request through the API only as follows.
 The execution's start time is not a substitute for `SentTimestamp`, because the
 command may have been accepted well before the execution started.
 

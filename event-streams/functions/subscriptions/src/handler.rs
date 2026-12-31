@@ -2386,10 +2386,10 @@ mod tests {
             (StreamStatus::Failed, SENT_MS + 1),
             (StreamStatus::Removed, SENT_MS),
         ] {
-            let stream = stream_rule(with_command_at(
-                stored_subscription(status),
-                "removeCommandAt",
-                removed_at,
+            // A running workflow does not delay a command that can change nothing.
+            let stream = stream_rule(with_workflow_started(
+                with_command_at(stored_subscription(status), "removeCommandAt", removed_at),
+                1,
             ));
 
             let run = run_create("msg-superseded", &stream).await;
@@ -2684,10 +2684,13 @@ mod tests {
     #[tokio::test]
     async fn unsubscribe_keeps_a_subscription_created_after_the_command() {
         let _env_guard = set_env().await;
-        let newer = with_command_at(
-            stored_subscription(StreamStatus::Active),
-            "createCommandAt",
-            SENT_MS + 1,
+        let newer = with_workflow_started(
+            with_command_at(
+                stored_subscription(StreamStatus::Active),
+                "createCommandAt",
+                SENT_MS + 1,
+            ),
+            1,
         );
 
         let run = run_unsubscribe("msg-old", &stream_rule(newer), &update_rule()).await;

@@ -18,10 +18,12 @@ subscription a queued command was meant for. Three rules now decide that:
    create that is not newer than the last unsubscribe changes nothing and reports
    `SubscribeFailed`.
 2. **One workflow at a time.** A create or unsubscribe holds the exact record it
-   read (`workflowStartedAt`) before it starts its workflow. Other creates and
-   unsubscribes fail while the hold is active, and SQS retries them. The
-   workflow's last status write releases the hold, and succeeds only if the
-   record still carries that hold.
+   read (`workflowStartedAt`, with its message ID in `workflowHolder`) before it
+   starts its workflow. Other creates and unsubscribes fail while the hold is
+   active, and SQS retries them. A command that a newer one has already
+   superseded is acknowledged without waiting. The workflow's last status write
+   releases the hold, and succeeds only if the record still names the same
+   holder, because two holds can start in the same millisecond.
 3. **A create never reports success for a missing activation.** A create that
    finds a `PENDING` subscription without an active hold starts its activation,
    with the stored settings, before it reports success. The record keeps the
@@ -93,9 +95,11 @@ again ([`StartExecution`](https://docs.aws.amazon.com/step-functions/latest/apir
   own time. A create that was accepted before it and is retried afterwards can
   still create the subscription.
 - Acceptance times have millisecond precision. A create and an unsubscribe
-  accepted in the same millisecond have no order that a caller could rely on, so
-  removal wins, whichever is processed first. Creates accepted in the same
-  millisecond share a `FAILED` result, so neither one replaces it.
+  accepted in the same millisecond have no order that a caller could rely on.
+  Removal wins, whichever is processed first, if the unsubscribe records its
+  `removeCommandAt`. An unsubscribe processed before any subscription exists
+  records no time and cannot stop an equal-time create. Creates accepted in the
+  same millisecond share a `FAILED` result, so neither one replaces it.
 - A new request counts as accepted now, not when the failed one was. Follow the
   [replay checks](../operations/entitlement-revocation.md#replay-a-failed-subscription-command)
   before repeating an old one. `createdAt` cannot stand in for an acceptance
