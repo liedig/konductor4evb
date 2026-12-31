@@ -60,6 +60,7 @@ States:
                 - Lambda.ServiceException
                 - Lambda.AWSLambdaException
                 - Lambda.SdkClientException
+                - Lambda.TooManyRequestsException
               IntervalSeconds: 2
               MaxAttempts: 3
               BackoffRate: 2

@@ -7,6 +7,11 @@ Older rationale is available through the [decision index](docs/decisions/README.
 
 ## Unreleased
 
+- Retry subscription activation when Lambda throttles the materialize function.
+  A single throttled call gave up on that environment at once: the subscription
+  became `FAILED` if no other environment activated, and otherwise that
+  environment stayed `PENDING`. The workflow now retries for about 14 seconds.
+  Longer throttling still ends the same way.
 - Fix two ways a subscription command could go wrong. A create that was
   interrupted after storing the subscription left it `PENDING` for good while
   reporting success; the retry, or a repeated create, now starts the missing
