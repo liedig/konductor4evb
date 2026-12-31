@@ -17,9 +17,12 @@ Older rationale is available through the [decision index](docs/decisions/README.
   bringing the subscription back. Only one activation or removal now runs per
   subscription, so a create or unsubscribe sent while another one is still
   running takes about three minutes longer. Activations now time out after 90
-  seconds and removals after 120; sending the request again repeats the work.
-  Do not redrive a failed activation or removal execution, because its hold has
-  lapsed; send the original request again. See the
+  seconds and removals after 120. Do not redrive a failed activation or removal
+  execution, because its hold has lapsed. Before sending any request again,
+  follow the
+  [replay checks](docs/operations/entitlement-revocation.md#replay-a-failed-subscription-command).
+  Several creates and unsubscribes queued for one subscription can send the
+  newest one to the dead-letter queue. See the
   [decision](docs/decisions/subscription-lifetimes.md).
 - Stop losing events and commands without a trace. The domain and subscription
   write routes now answer `503` when SQS returns an error, and `400` for a

@@ -10,7 +10,8 @@ use crate::handler::Clients;
 
 pub struct WorkflowStart<'a> {
     pub state_machine_arn: &'a str,
-    pub name: String,
+    /// Execution name prefix. The holder's message ID completes the name.
+    pub kind: &'static str,
     pub input: Value,
 }
 
@@ -31,7 +32,7 @@ pub async fn start(
 ) -> Result<()> {
     let WorkflowStart {
         state_machine_arn,
-        name,
+        kind,
         mut input,
     } = workflow;
     input["holdToken"] = json!(hold.token());
@@ -40,7 +41,7 @@ pub async fn start(
         .sfn
         .start_execution()
         .state_machine_arn(state_machine_arn)
-        .name(name)
+        .name(format!("{kind}-{}", hold.token()))
         .input(input.to_string())
         .send()
         .await

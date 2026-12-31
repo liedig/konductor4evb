@@ -115,7 +115,7 @@ pub async fn handle(
 
     let removal = WorkflowStart {
         state_machine_arn: &state_machine_arn,
-        name: format!("remove-{request_id}"),
+        kind: "remove",
         input: removal_input(clients, stream, &subscription_id).await?,
     };
     let hold = hold_for_removal(

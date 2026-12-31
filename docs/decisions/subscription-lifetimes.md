@@ -108,8 +108,14 @@ again ([`StartExecution`](https://docs.aws.amazon.com/step-functions/latest/apir
 - Only the last status write is checked, not each rule change. A failed execution
   that an operator restarts with a Step Functions redrive runs after its hold has
   lapsed, so it could change the rules of a newer subscription or report a result
-  that was never stored. Do not redrive these workflows. Send the original
-  request again, which takes a new hold.
+  that was never stored. Do not redrive these workflows. Send the request
+  again after the replay checks above, which takes a new hold.
+- A command has three receives, and each wait for a hold uses one. When several
+  creates and unsubscribes for one subscription are queued together, the newest
+  can reach the dead-letter queue even though every workflow succeeds. It has no
+  outcome event. `SubscriptionsDlqDepthAlarm` reports it, and the
+  [replay checks](../operations/entitlement-revocation.md#replay-a-failed-subscription-command)
+  apply.
 - The hold covers creates and unsubscribes only. Enabling a `FAILED` environment,
   or publishing a schema to an environment that was waiting for it, can recreate
   a delivery rule while a removal is running. That rule then stays after the
@@ -127,7 +133,7 @@ again ([`StartExecution`](https://docs.aws.amazon.com/step-functions/latest/apir
   again right after unsubscribing, and unsubscribing right after subscribing.
 - An activation that takes longer than 90 seconds, or a removal that takes longer
   than 120 seconds, now times out. The subscription keeps its previous status,
-  and sending the request again repeats the work.
+  and sending the request again, after the replay checks, repeats the work.
 
 ## Evidence
 

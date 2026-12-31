@@ -236,18 +236,33 @@ fn newest(previous: Option<i64>, accepted_at: DateTime<Utc>) -> AttributeValue {
 }
 
 async fn hold(
-    request: UpdateItemFluentBuilder,
+    mut request: UpdateItemFluentBuilder,
     table: &str,
     stored: &StoredStream,
     request_id: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<WorkflowHold>> {
+    let mut condition =
+        "#createdAt = :createdAt AND #status = :status AND (attribute_not_exists(#hold) OR #hold <= :lapsed)"
+            .to_string();
+    // Another command can take and release the record without changing its
+    // status, so the command times must also still be the ones that were read.
+    for (placeholder, attribute, seen) in [
+        ("seenCreate", CREATE_COMMAND_AT, stored.create_command_at),
+        ("seenRemove", REMOVE_COMMAND_AT, stored.remove_command_at),
+    ] {
+        request = request.expression_attribute_names(format!("#{placeholder}"), attribute);
+        if let Some(seen) = seen {
+            condition += &format!(" AND #{placeholder} = :{placeholder}");
+            request = request.expression_attribute_values(format!(":{placeholder}"), n(seen));
+        } else {
+            condition += &format!(" AND attribute_not_exists(#{placeholder})");
+        }
+    }
     let result = request
         .table_name(table)
         .set_key(Some(stream_key(&stored.stream)))
-        .condition_expression(
-            "#createdAt = :createdAt AND #status = :status AND (attribute_not_exists(#hold) OR #hold <= :lapsed)",
-        )
+        .condition_expression(condition)
         .expression_attribute_names("#hold", WORKFLOW_STARTED_AT)
         .expression_attribute_names("#holder", WORKFLOW_HOLDER)
         .expression_attribute_names("#createdAt", "createdAt")
@@ -477,7 +492,8 @@ mod tests {
     async fn hold_takes_only_the_unheld_record_that_was_read() {
         let condition = format!(
             "createdAt = 2026-12-30T09:00:00.120Z AND status = FAILED \
-             AND (attribute_not_exists(workflowStartedAt) OR workflowStartedAt <= {})",
+             AND (attribute_not_exists(workflowStartedAt) OR workflowStartedAt <= {}) \
+             AND attribute_not_exists(createCommandAt) AND attribute_not_exists(removeCommandAt)",
             NOW_MS - 150_000
         );
         let activation = captured_update(async |ddb| {
@@ -556,6 +572,17 @@ mod tests {
         .await;
 
         for request in [activation, removal] {
+            let condition = bound(
+                request.expression_attribute_names(),
+                request.expression_attribute_values(),
+                request.condition_expression(),
+            );
+            assert!(
+                condition.ends_with(&format!(
+                    "AND createCommandAt = {newest} AND removeCommandAt = {newest}"
+                )),
+                "a stale snapshot must not take the record: {condition}"
+            );
             assert_eq!(
                 request.expression_attribute_values().unwrap()[":command"],
                 n(newest)

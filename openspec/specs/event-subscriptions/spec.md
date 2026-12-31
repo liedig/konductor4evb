@@ -254,6 +254,11 @@ A subscription identity can be used again after a removal or a failed activation
 - **THEN** the subscription SHALL NOT change and no success SHALL be reported
 - **AND THEN** the command SHALL be retried after the workflow has ended
 
+#### Scenario: Repeated contention reaches the dead-letter queue
+
+- **WHEN** a create or unsubscribe finds the subscription held on each of its three receives
+- **THEN** the command SHALL move to the dead-letter queue
+
 #### Scenario: Repeated status write leaves a newer subscription alone
 
 - **WHEN** a workflow's final status write is retried after it succeeded and a newer subscription has replaced the record

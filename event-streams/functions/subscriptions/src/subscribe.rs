@@ -127,7 +127,7 @@ pub async fn handle(
     if let Some(hold) = hold {
         let activation = WorkflowStart {
             state_machine_arn: &state_machine_arn,
-            name: format!("activate-{request_id}"),
+            kind: "activate",
             input: activation_input(&stream, &validated),
         };
         workflow::start(clients, &streams_table, &stream, hold, activation).await?;

@@ -15,7 +15,8 @@ Comment: >-
   (WORKFLOW_HOLD_SECONDS in konductor-common).
 
   Do not redrive a failed execution. Its hold has lapsed, so it could change the
-  rules of a newer subscription. Send the original API request again instead.
+  rules of a newer subscription. Follow the subscription replay checks in the
+  runbook before sending a new API request instead.
 
   An execution without a holdToken was started by the handler of an earlier
   release, so its status write is not checked on a record from that release.
