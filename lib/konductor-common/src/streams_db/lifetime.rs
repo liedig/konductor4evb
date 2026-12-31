@@ -458,6 +458,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_without_a_command_id_writes_nothing() {
+        let rule = mock!(aws_sdk_dynamodb::Client::put_item)
+            .then_output(|| PutItemOutput::builder().build());
+        let ddb = mock_client!(aws_sdk_dynamodb, [&rule]);
+        let mut stream = stored(&[]).stream;
+        stream.request_id = None;
+
+        let error = create_stream(&ddb, "streams", &stream, at(ACCEPTED_MS), at(NOW_MS))
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("message ID"));
+        assert_eq!(rule.num_calls(), 0);
+    }
+
+    #[tokio::test]
     async fn hold_takes_only_the_unheld_record_that_was_read() {
         let condition = format!(
             "createdAt = 2026-12-30T09:00:00.120Z AND status = FAILED \
