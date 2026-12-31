@@ -122,6 +122,7 @@ pub async fn handle(
         &clients.ddb,
         &streams_table,
         &stored,
+        request_id,
         accepted_at,
         Utc::now(),
     )

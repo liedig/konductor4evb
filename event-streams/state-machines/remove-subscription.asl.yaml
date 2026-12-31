@@ -94,11 +94,11 @@ States:
           S: "{% $states.input.producerDomain %}"
         schemaConsumer:
           S: "{% $states.input.schemaName & '#' & $states.input.consumerDomain %}"
-      UpdateExpression: "SET #s = :status, removedAt = :now, expiresAt = :ttl, updatedAt = :now REMOVE workflowStartedAt"
+      UpdateExpression: "SET #s = :status, removedAt = :now, expiresAt = :ttl, updatedAt = :now REMOVE workflowStartedAt, workflowHolder"
       ConditionExpression: >-
         {% $exists($states.input.holdToken)
-          ? 'workflowStartedAt = :hold'
-          : 'workflowStartedAt = :hold OR attribute_not_exists(createCommandAt)' %}
+          ? 'workflowHolder = :hold'
+          : 'workflowHolder = :hold OR attribute_not_exists(createCommandAt)' %}
       ExpressionAttributeNames:
         "#s": status
       ExpressionAttributeValues:
@@ -107,7 +107,7 @@ States:
         ":now":
           S: "{% $states.context.State.EnteredTime %}"
         ":hold":
-          N: "{% $exists($states.input.holdToken) ? $states.input.holdToken : '0' %}"
+          S: "{% $exists($states.input.holdToken) ? $states.input.holdToken : 'none' %}"
         ":ttl":
           N: "{% $string($floor($toMillis($states.context.State.EnteredTime) / 1000) + 7776000) %}"
     Retry:

@@ -2140,18 +2140,17 @@ mod tests {
     fn assert_releases_its_hold(updates: &CapturedUpdates) {
         let updates = updates.lock().unwrap();
         assert_eq!(updates.len(), 2, "one hold and one release");
-        let taken = updates[0].expression_attribute_values().unwrap()[":now"].clone();
+        let holder = updates[0].expression_attribute_values().unwrap()[":holder"].clone();
         let release = &updates[1];
         assert_eq!(release.key(), updates[0].key());
-        assert_eq!(release.update_expression(), Some("REMOVE #hold"));
-        assert_eq!(release.condition_expression(), Some("#hold = :hold"));
+        assert_eq!(release.update_expression(), Some("REMOVE #hold, #holder"));
+        assert_eq!(release.condition_expression(), Some("#holder = :holder"));
+        let names = release.expression_attribute_names().unwrap();
+        assert_eq!(names["#hold"], "workflowStartedAt");
+        assert_eq!(names["#holder"], "workflowHolder");
         assert_eq!(
-            release.expression_attribute_names().unwrap()["#hold"],
-            "workflowStartedAt"
-        );
-        assert_eq!(
-            release.expression_attribute_values().unwrap()[":hold"],
-            taken
+            release.expression_attribute_values().unwrap()[":holder"],
+            holder
         );
     }
 
@@ -2292,7 +2291,7 @@ mod tests {
         assert_eq!(run.updates, 1, "the record must be held for the workflow");
         let updates = updates.lock().unwrap();
         let values = updates[0].expression_attribute_values().unwrap();
-        let hold = values[":now"].as_n().unwrap();
+        assert_eq!(values.get(":holder"), Some(&s("msg-replay")));
         assert_eq!(
             values.get(":requestId"),
             Some(&s("msg-replay")),
@@ -2312,7 +2311,7 @@ mod tests {
                 "schemaName": "acme-orders@OrderNotification",
                 "ruleName": "checkout-OrderNotification",
                 "environments": [{ "name": "prod", "enabled": false }],
-                "holdToken": hold
+                "holdToken": "msg-replay"
             }),
             "activation must use the stored environments and enabled flags"
         );
@@ -2379,17 +2378,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_older_than_the_last_unsubscribe_does_not_bring_it_back() {
+    async fn create_no_newer_than_the_last_unsubscribe_does_not_bring_it_back() {
         let _env_guard = set_env().await;
-        for status in [
-            StreamStatus::Removed,
-            StreamStatus::Pending,
-            StreamStatus::Failed,
+        for (status, removed_at) in [
+            (StreamStatus::Removed, SENT_MS + 1),
+            (StreamStatus::Pending, SENT_MS + 1),
+            (StreamStatus::Failed, SENT_MS + 1),
+            (StreamStatus::Removed, SENT_MS),
         ] {
             let stream = stream_rule(with_command_at(
                 stored_subscription(status),
                 "removeCommandAt",
-                SENT_MS + 1,
+                removed_at,
             ));
 
             let run = run_create("msg-superseded", &stream).await;
@@ -2676,10 +2676,9 @@ mod tests {
             item["createCommandAt"].as_n().unwrap(),
             &SENT_MS.to_string()
         );
-        assert_eq!(
-            json!(item["workflowStartedAt"].as_n().unwrap()),
-            run.starts[0].1["holdToken"]
-        );
+        let holder = item["workflowHolder"].as_s().unwrap();
+        assert_eq!(run.starts[0].0, format!("activate-{holder}"));
+        assert_eq!(run.starts[0].1["holdToken"], json!(holder));
     }
 
     #[tokio::test]
@@ -2737,7 +2736,8 @@ mod tests {
         assert_eq!(run.starts.len(), 1);
         let (name, input) = &run.starts[0];
         assert_eq!(name, "remove-msg-remove");
-        assert_eq!(input["holdToken"], json!(values[":now"].as_n().unwrap()));
+        assert_eq!(values[":holder"], s("msg-remove"));
+        assert_eq!(input["holdToken"], json!("msg-remove"));
     }
 
     #[tokio::test]

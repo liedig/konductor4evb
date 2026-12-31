@@ -234,7 +234,7 @@ Unsubscribing SHALL remove the subscription's rules (targets, then rule) from th
 
 ### Requirement: Create and unsubscribe apply in acceptance order
 
-A subscription identity can be used again after a removal or a failed activation. The control plane SHALL order create and unsubscribe commands by the time SQS accepted them: a command older than the one that last changed the subscription SHALL NOT change it. At most one activation or removal SHALL run per subscription, and other creates and unsubscribes SHALL be retried meanwhile. A workflow that ends early SHALL NOT block later commands permanently.
+A subscription identity can be used again after a removal or a failed activation. The control plane SHALL order create and unsubscribe commands by the time SQS accepted them. An unsubscribe SHALL NOT remove a subscription whose create was accepted after it. A create SHALL NOT replace the settings or result of a create accepted at or after it, and SHALL NOT restore a subscription that an unsubscribe accepted at or after it removed. An older create MAY still start the activation of a `PENDING` subscription that no workflow holds, with the stored settings and the newest create's identity. At most one activation or removal SHALL run per subscription, and other creates and unsubscribes SHALL be retried meanwhile. A workflow that ends early SHALL NOT block later commands permanently.
 
 #### Scenario: Late unsubscribe keeps a newer subscription
 
@@ -244,7 +244,7 @@ A subscription identity can be used again after a removal or a failed activation
 
 #### Scenario: Late create does not undo a newer unsubscribe
 
-- **WHEN** a create command is processed after an unsubscribe that SQS accepted later has removed the subscription
+- **WHEN** a create command is processed after an unsubscribe that SQS accepted at the same time or later has removed the subscription
 - **THEN** no subscription SHALL be stored
 - **AND THEN** the handler SHALL emit `SubscribeFailed` with a reason that names the newer unsubscribe
 

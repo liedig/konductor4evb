@@ -15,7 +15,7 @@ subscription a queued command was meant for. Three rules now decide that:
    time for the newest create (`createCommandAt`) and the newest unsubscribe
    (`removeCommandAt`) that acted on it. An unsubscribe that is older than the create
    changes nothing and reports `UnsubscribeSucceeded` with `idempotent: true`. A
-   create that is older than the last unsubscribe changes nothing and reports
+   create that is not newer than the last unsubscribe changes nothing and reports
    `SubscribeFailed`.
 2. **One workflow at a time.** A create or unsubscribe holds the exact record it
    read (`workflowStartedAt`) before it starts its workflow. Other creates and
@@ -93,16 +93,14 @@ again ([`StartExecution`](https://docs.aws.amazon.com/step-functions/latest/apir
   own time. A create that was accepted before it and is retried afterwards can
   still create the subscription.
 - Acceptance times have millisecond precision. A create and an unsubscribe
-  accepted in the same millisecond have no order that a caller could rely on, and
-  the subscription is removed. Creates accepted in the same millisecond share a
-  `FAILED` result, so redelivery of either one leaves that result unchanged.
-- A new unsubscribe request applies to the subscription that exists when it is
-  accepted. An operator who repeats an old failed unsubscribe must first compare
-  the record's `createCommandAt` with the failed message's `SentTimestamp`. If
-  `createCommandAt` is later, or either value is missing, do not assume that the
-  message was meant for this subscription. `createdAt` is not a substitute: it is
-  the processing time, which can be later than an unsubscribe that was meant for
-  this subscription.
+  accepted in the same millisecond have no order that a caller could rely on, so
+  removal wins, whichever is processed first. Creates accepted in the same
+  millisecond share a `FAILED` result, so neither one replaces it.
+- A new request counts as accepted now, not when the failed one was. Follow the
+  [replay checks](../operations/entitlement-revocation.md#replay-a-failed-subscription-command)
+  before repeating an old one. `createdAt` cannot stand in for an acceptance
+  time: it is the processing time, which can be later than an unsubscribe that
+  was meant for this subscription.
 - Only the last status write is checked, not each rule change. A failed execution
   that an operator restarts with a Step Functions redrive runs after its hold has
   lapsed, so it could change the rules of a newer subscription or report a result

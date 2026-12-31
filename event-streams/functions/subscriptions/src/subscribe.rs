@@ -180,7 +180,7 @@ async fn claim_subscription(
 
     if let Some(stored) = stored {
         let subscription_id = stored.stream.subscription_id();
-        if stored.unsubscribed_after(accepted_at) {
+        if stored.unsubscribed_at_or_after(accepted_at) {
             tracing::info!(%subscription_id, "subscribe superseded by an unsubscribe");
             return Ok(Claim::Superseded);
         }
@@ -227,12 +227,17 @@ async fn claim_subscription(
         request_id,
     );
     let subscription_id = stream.subscription_id();
-    create_stream(&clients.ddb, streams_table, &stream, accepted_at, now)
-        .await?
-        .map(|hold| Claim::Created(stream, hold))
-        .with_context(|| {
-            format!("subscription '{subscription_id}' changed while it was being created")
-        })
+    create_stream(
+        &clients.ddb,
+        streams_table,
+        &stream,
+        request_id,
+        accepted_at,
+        now,
+    )
+    .await?
+    .map(|hold| Claim::Created(stream, hold))
+    .with_context(|| format!("subscription '{subscription_id}' changed while it was being created"))
 }
 
 fn build_pending_stream(

@@ -2354,7 +2354,9 @@ fn workflow_hold_outlives_each_workflow_and_lapses_before_redelivery() {
 
 #[test]
 fn subscription_workflows_finish_only_while_they_hold_the_record() {
-    use konductor_common::streams_db::lifetime::{CREATE_COMMAND_AT, WORKFLOW_STARTED_AT};
+    use konductor_common::streams_db::lifetime::{
+        CREATE_COMMAND_AT, WORKFLOW_HOLDER, WORKFLOW_STARTED_AT,
+    };
 
     for (workflow, state, next) in [
         (
@@ -2387,21 +2389,23 @@ fn subscription_workflows_finish_only_while_they_hold_the_record() {
                 .join(" "),
             format!(
                 "{{% $exists($states.input.holdToken) \
-                 ? '{WORKFLOW_STARTED_AT} = :hold' \
-                 : '{WORKFLOW_STARTED_AT} = :hold OR attribute_not_exists({CREATE_COMMAND_AT})' %}}"
+                 ? '{WORKFLOW_HOLDER} = :hold' \
+                 : '{WORKFLOW_HOLDER} = :hold OR attribute_not_exists({CREATE_COMMAND_AT})' %}}"
             ),
             "{state}: only a workflow without a hold may skip the check"
         );
         assert!(
             text(at(
                 at(at(arguments, "ExpressionAttributeValues"), ":hold"),
-                "N"
+                "S"
             ))
             .contains("$states.input.holdToken"),
             "{state}"
         );
         assert!(
-            released.split(", ").any(|name| name == WORKFLOW_STARTED_AT),
+            [WORKFLOW_STARTED_AT, WORKFLOW_HOLDER]
+                .iter()
+                .all(|attribute| released.split(", ").any(|name| name == *attribute)),
             "{state} must release the hold"
         );
         let catch = &seq(at(update, "Catch"))[0];

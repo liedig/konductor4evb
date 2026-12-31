@@ -153,12 +153,15 @@ running: wait and read the item again.
 
 - **Create:** a new request counts as newer than every earlier unsubscribe, so
   it can bring back a subscription that the consumer has since removed. If
-  `removeCommandAt` is later than the message's `SentTimestamp`, do not replay.
-  If the subscription is `REMOVED`, confirm with the consumer that it is still
-  wanted. If it is `ACTIVE`, there is nothing to replay. Otherwise, send a new
-  authenticated `POST /subscriptions` request with the value of the message's
-  `body` field as the request body. For a `PENDING` subscription, this starts
-  activation again with the stored settings. After its `SubscribeSucceeded`
+  `removeCommandAt` is the same as or later than the message's `SentTimestamp`,
+  do not replay. If the subscription is `REMOVED`, confirm with the consumer
+  that it is still wanted. If it is `ACTIVE`, there is nothing to replay. If it
+  is `FAILED` and `createCommandAt` is later than `SentTimestamp`, a newer create
+  failed with its own settings: replay only if the consumer confirms that the
+  message's settings are still wanted. Otherwise, send a new authenticated
+  `POST /subscriptions` request with the value of the message's `body` field as
+  the request body. For a `PENDING` subscription, this starts activation again
+  with the stored settings. After its `SubscribeSucceeded`
   event, read the item again once `workflowStartedAt` is gone or more than
   150 seconds old. If it is still `PENDING`, escalate and include the
   `activate-<new SQS message ID>` execution from the
@@ -189,10 +192,19 @@ running: wait and read the item again.
 
 The same rule applies to a failed execution of the activate or remove
 subscription state machine: do not redrive it. It could change the rules of a
-newer subscription. Send the original create or unsubscribe request again
-instead, after the checks above, using the execution's start time in place of
-`SentTimestamp`
-([why](../decisions/subscription-lifetimes.md#limits-that-remain)).
+newer subscription ([why](../decisions/subscription-lifetimes.md#limits-that-remain)).
+Read the item as above, and send a new request through the API only as follows.
+The execution's start time is not a substitute for `SentTimestamp`, because the
+command may have been accepted well before the execution started.
+
+- **Activation:** send the create again only if the item is still `PENDING` and
+  `removeCommandAt` is absent or earlier than `createCommandAt`. The new request
+  starts activation with the stored settings.
+- **Removal:** `removeCommandAt` holds the `SentTimestamp` of the newest
+  unsubscribe. If the item is `REMOVED`, there is nothing to send. If
+  `createCommandAt` is later than `removeCommandAt`, do not send it. If either
+  value is missing, escalate. Otherwise, if removal is still wanted, send the
+  unsubscribe again.
 
 ## Entitlement store outage
 

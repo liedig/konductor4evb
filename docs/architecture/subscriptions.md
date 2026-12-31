@@ -64,7 +64,7 @@ Per-environment entries carry their own status, which may diverge from the overa
 
 A subscription ID can be used again after a removal or a failed activation, so create and unsubscribe commands also check which subscription they apply to:
 
-- Commands are ordered by the time SQS accepted them. An unsubscribe older than the current subscription's create changes nothing, and neither does a create older than the last unsubscribe.
+- Commands are ordered by the time SQS accepted them. An unsubscribe older than the current subscription's create changes nothing, and neither does a create that is not newer than the last unsubscribe.
 - Only one activation or removal runs per subscription. Its command holds the record for up to 150 seconds. A create or unsubscribe that arrives in that time is retried, about three minutes later.
 - A create for a `PENDING` subscription whose activation is not running starts it, using the stored settings.
 

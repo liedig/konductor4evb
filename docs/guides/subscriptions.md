@@ -68,7 +68,7 @@ Disabling flips the delivery rule off atomically—the subscription, its pinned 
 awscurl -X DELETE "${API_URL}/subscriptions/checkout.orders.OrderNotification" --region "${AWS_REGION}"
 ```
 
-Konductor removes the platform-side delivery rules in every environment; the subscription record is retained for 90 days for audit. Konductor runs one change at a time for each subscription. If you subscribe again right after unsubscribing, or unsubscribe right after subscribing, the second request can take about three minutes longer. **Any integration rules you created on your own bus are yours to clean up**—the platform never modifies your bus.
+Konductor removes the platform-side delivery rules in every environment; the subscription record is retained for 90 days for audit. Konductor runs at most one activation or removal workflow at a time for each subscription. If you subscribe again right after unsubscribing, or unsubscribe right after subscribing, the second request can take about three minutes longer. **Any integration rules you created on your own bus are yours to clean up**—the platform never modifies your bus.
 
 ## Event contract
 

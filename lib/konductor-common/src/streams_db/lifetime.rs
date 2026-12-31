@@ -21,6 +21,11 @@ use crate::streams::{EventStream, StreamStatus};
 /// workflow deletes it with its final status write.
 pub const WORKFLOW_STARTED_AT: &str = "workflowStartedAt";
 
+/// SQS message ID of the command that holds the record. The workflow's final
+/// write must still find it, because two holds can start in the same
+/// millisecond.
+pub const WORKFLOW_HOLDER: &str = "workflowHolder";
+
 /// Epoch milliseconds at which SQS accepted the newest create that wrote the
 /// record or resumed its activation.
 /// Records from releases before this attribute existed do not have it.
@@ -68,24 +73,24 @@ impl StoredStream {
             .is_some_and(|created| created >= command.timestamp_millis())
     }
 
-    /// Whether SQS accepted an unsubscribe for this record after this command.
-    pub fn unsubscribed_after(&self, command: DateTime<Utc>) -> bool {
+    /// Whether SQS accepted an unsubscribe for this record at or after this
+    /// command. Removal wins when both were accepted in the same millisecond.
+    pub fn unsubscribed_at_or_after(&self, command: DateTime<Utc>) -> bool {
         self.remove_command_at
-            .is_some_and(|removed| removed > command.timestamp_millis())
+            .is_some_and(|removed| removed >= command.timestamp_millis())
     }
 }
 
 /// A command's exclusive claim on a record while its workflow runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowHold {
-    started_at: i64,
+    holder: String,
 }
 
 impl WorkflowHold {
     /// The value that the workflow's final write must still find on the record.
-    /// It is text so that no JSON number formatting can change it.
-    pub fn token(&self) -> String {
-        self.started_at.to_string()
+    pub fn token(&self) -> &str {
+        &self.holder
     }
 }
 
@@ -131,21 +136,20 @@ pub async fn create_stream(
     ddb: &aws_sdk_dynamodb::Client,
     table: &str,
     stream: &EventStream,
+    request_id: &str,
     accepted_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<Option<WorkflowHold>> {
-    let hold = WorkflowHold {
-        started_at: now.timestamp_millis(),
-    };
     let accepted = n(accepted_at.timestamp_millis());
     let result = ddb
         .put_item()
         .table_name(table)
         .set_item(Some(stream_to_item(stream)))
-        .item(WORKFLOW_STARTED_AT, n(hold.started_at))
+        .item(WORKFLOW_STARTED_AT, n(now.timestamp_millis()))
+        .item(WORKFLOW_HOLDER, s(request_id))
         .item(CREATE_COMMAND_AT, accepted.clone())
         .condition_expression(
-            "attribute_not_exists(#pk) OR (NOT (#status IN (:active, :pending)) AND (attribute_not_exists(#hold) OR #hold <= :lapsed) AND (attribute_not_exists(#createCommand) OR #createCommand <= :createCommand) AND (attribute_not_exists(#removeCommand) OR #removeCommand <= :createCommand))",
+            "attribute_not_exists(#pk) OR (NOT (#status IN (:active, :pending)) AND (attribute_not_exists(#hold) OR #hold <= :lapsed) AND (attribute_not_exists(#createCommand) OR #createCommand < :createCommand) AND (attribute_not_exists(#removeCommand) OR #removeCommand < :createCommand))",
         )
         .expression_attribute_names("#pk", PK)
         .expression_attribute_names("#status", "status")
@@ -159,7 +163,9 @@ pub async fn create_stream(
         .send()
         .await;
     match result {
-        Ok(_) => Ok(Some(hold)),
+        Ok(_) => Ok(Some(WorkflowHold {
+            holder: request_id.to_string(),
+        })),
         Err(error)
             if matches!(
                 error.as_service_error(),
@@ -184,19 +190,22 @@ pub async fn hold_for_activation(
     accepted_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<Option<WorkflowHold>> {
-    let request_id = stored
-        .create_command_at
-        .filter(|created| *created >= accepted_at.timestamp_millis())
-        .and(stored.stream.request_id.as_deref())
+    let owner = stored
+        .stream
+        .request_id
+        .as_deref()
+        .filter(|_| stored.created_at_or_after(accepted_at))
         .unwrap_or(request_id);
     let request = ddb
         .update_item()
-        .update_expression("SET #hold = :now, #command = :command, #requestId = :requestId")
+        .update_expression(
+            "SET #hold = :now, #holder = :holder, #command = :command, #requestId = :requestId",
+        )
         .expression_attribute_names("#command", CREATE_COMMAND_AT)
         .expression_attribute_names("#requestId", "requestId")
         .expression_attribute_values(":command", newest(stored.create_command_at, accepted_at))
-        .expression_attribute_values(":requestId", s(request_id));
-    hold(request, table, stored, now).await
+        .expression_attribute_values(":requestId", s(owner));
+    hold(request, table, stored, request_id, now).await
 }
 
 /// Holds the subscription that was read, so that its removal can start, and
@@ -206,15 +215,16 @@ pub async fn hold_for_removal(
     ddb: &aws_sdk_dynamodb::Client,
     table: &str,
     stored: &StoredStream,
+    request_id: &str,
     accepted_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<Option<WorkflowHold>> {
     let request = ddb
         .update_item()
-        .update_expression("SET #hold = :now, #command = :command")
+        .update_expression("SET #hold = :now, #holder = :holder, #command = :command")
         .expression_attribute_names("#command", REMOVE_COMMAND_AT)
         .expression_attribute_values(":command", newest(stored.remove_command_at, accepted_at));
-    hold(request, table, stored, now).await
+    hold(request, table, stored, request_id, now).await
 }
 
 fn newest(previous: Option<i64>, accepted_at: DateTime<Utc>) -> AttributeValue {
@@ -226,11 +236,9 @@ async fn hold(
     request: UpdateItemFluentBuilder,
     table: &str,
     stored: &StoredStream,
+    request_id: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<WorkflowHold>> {
-    let hold = WorkflowHold {
-        started_at: now.timestamp_millis(),
-    };
     let result = request
         .table_name(table)
         .set_key(Some(stream_key(&stored.stream)))
@@ -238,16 +246,20 @@ async fn hold(
             "#createdAt = :createdAt AND #status = :status AND (attribute_not_exists(#hold) OR #hold <= :lapsed)",
         )
         .expression_attribute_names("#hold", WORKFLOW_STARTED_AT)
+        .expression_attribute_names("#holder", WORKFLOW_HOLDER)
         .expression_attribute_names("#createdAt", "createdAt")
         .expression_attribute_names("#status", "status")
-        .expression_attribute_values(":now", n(hold.started_at))
+        .expression_attribute_values(":now", n(now.timestamp_millis()))
+        .expression_attribute_values(":holder", s(request_id))
         .expression_attribute_values(":createdAt", s(&stored.created_at))
         .expression_attribute_values(":status", s(stored.stream.status.as_str()))
         .expression_attribute_values(":lapsed", n(lapsed_before(now)))
         .send()
         .await;
     match result {
-        Ok(_) => Ok(Some(hold)),
+        Ok(_) => Ok(Some(WorkflowHold {
+            holder: request_id.to_string(),
+        })),
         Err(error) if is_condition_failure(&error) => Ok(None),
         Err(error) => Err(error).context("failed to hold event stream record"),
     }
@@ -265,10 +277,11 @@ pub async fn release_hold(
         .update_item()
         .table_name(table)
         .set_key(Some(stream_key(stream)))
-        .update_expression("REMOVE #hold")
-        .condition_expression("#hold = :hold")
+        .update_expression("REMOVE #hold, #holder")
+        .condition_expression("#holder = :holder")
         .expression_attribute_names("#hold", WORKFLOW_STARTED_AT)
-        .expression_attribute_values(":hold", n(hold.started_at))
+        .expression_attribute_names("#holder", WORKFLOW_HOLDER)
+        .expression_attribute_values(":holder", s(&hold.holder))
         .send()
         .await;
     match result {
@@ -382,18 +395,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_later_acceptance_time_counts_as_newer() {
+    fn equal_acceptance_times_share_a_create_and_let_a_removal_win() {
         for (offset, newer) in [(-1, false), (0, false), (1, true)] {
             let created = stored(&[(CREATE_COMMAND_AT, ACCEPTED_MS + offset)]);
             let removed = stored(&[(REMOVE_COMMAND_AT, ACCEPTED_MS + offset)]);
 
             assert_eq!(created.created_after(at(ACCEPTED_MS)), newer);
             assert_eq!(created.created_at_or_after(at(ACCEPTED_MS)), offset >= 0);
-            assert_eq!(removed.unsubscribed_after(at(ACCEPTED_MS)), newer);
+            assert_eq!(
+                removed.unsubscribed_at_or_after(at(ACCEPTED_MS)),
+                offset >= 0
+            );
         }
         assert!(!stored(&[]).created_after(at(ACCEPTED_MS)));
         assert!(!stored(&[]).created_at_or_after(at(ACCEPTED_MS)));
-        assert!(!stored(&[]).unsubscribed_after(at(ACCEPTED_MS)));
+        assert!(!stored(&[]).unsubscribed_at_or_after(at(ACCEPTED_MS)));
     }
 
     #[tokio::test]
@@ -412,6 +428,7 @@ mod tests {
             &ddb,
             "streams",
             &stored(&[]).stream,
+            "msg-1",
             at(ACCEPTED_MS),
             at(NOW_MS),
         )
@@ -429,15 +446,16 @@ mod tests {
             format!(
                 "attribute_not_exists(producerDomain) OR (NOT (status IN (ACTIVE, PENDING)) \
                  AND (attribute_not_exists(workflowStartedAt) OR workflowStartedAt <= {}) \
-                 AND (attribute_not_exists(createCommandAt) OR createCommandAt <= {ACCEPTED_MS}) \
-                 AND (attribute_not_exists(removeCommandAt) OR removeCommandAt <= {ACCEPTED_MS}))",
+                 AND (attribute_not_exists(createCommandAt) OR createCommandAt < {ACCEPTED_MS}) \
+                 AND (attribute_not_exists(removeCommandAt) OR removeCommandAt < {ACCEPTED_MS}))",
                 NOW_MS - 150_000
             )
         );
         let item = request.item().unwrap();
         assert_eq!(item[WORKFLOW_STARTED_AT], n(NOW_MS));
         assert_eq!(item[CREATE_COMMAND_AT], n(ACCEPTED_MS));
-        assert_eq!(hold.token(), NOW_MS.to_string());
+        assert_eq!(item[WORKFLOW_HOLDER], s("msg-1"));
+        assert_eq!(hold.token(), "msg-1");
     }
 
     #[tokio::test]
@@ -460,15 +478,26 @@ mod tests {
         })
         .await;
         let removal = captured_update(async |ddb| {
-            hold_for_removal(&ddb, "streams", &stored(&[]), at(ACCEPTED_MS), at(NOW_MS)).await
+            hold_for_removal(
+                &ddb,
+                "streams",
+                &stored(&[]),
+                "msg-3",
+                at(ACCEPTED_MS),
+                at(NOW_MS),
+            )
+            .await
         })
         .await;
 
         for (request, update) in [
-            (activation, format!("SET workflowStartedAt = {NOW_MS}, createCommandAt = {ACCEPTED_MS}, requestId = msg-2")),
+            (
+                activation,
+                format!("SET workflowStartedAt = {NOW_MS}, workflowHolder = msg-2, createCommandAt = {ACCEPTED_MS}, requestId = msg-2"),
+            ),
             (
                 removal,
-                format!("SET workflowStartedAt = {NOW_MS}, removeCommandAt = {ACCEPTED_MS}"),
+                format!("SET workflowStartedAt = {NOW_MS}, workflowHolder = msg-3, removeCommandAt = {ACCEPTED_MS}"),
             ),
         ] {
             let names = request.expression_attribute_names();
@@ -499,7 +528,15 @@ mod tests {
         })
         .await;
         let removal = captured_update(async |ddb| {
-            hold_for_removal(&ddb, "streams", &record, at(ACCEPTED_MS), at(NOW_MS)).await
+            hold_for_removal(
+                &ddb,
+                "streams",
+                &record,
+                "msg-3",
+                at(ACCEPTED_MS),
+                at(NOW_MS),
+            )
+            .await
         })
         .await;
 

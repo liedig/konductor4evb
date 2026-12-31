@@ -68,7 +68,7 @@ The `konductor-event-streams` table is the **source of intent** for subscription
 | `environments` | Map<env, {pinnedVersion, ruleName, ruleArn, enabled, status}> | Not applicable |
 | `upgradeEvents` | Map<env, upgrade snapshot> | Not applicable |
 | `createdAt` / `updatedAt` / `removedAt` | String (ISO 8601) | Not applicable |
-| `requestId` | String (SQS message ID) | Not applicable |
+| `requestId` / `workflowHolder` | String (SQS message ID) | Not applicable |
 | `createCommandAt` / `removeCommandAt` / `workflowStartedAt` | Number (epoch milliseconds) | Not applicable |
 | `expiresAt` | Number (epoch) | TTL (removal + 90 days) |
 
@@ -87,7 +87,8 @@ materialization merges cannot erase them.
 record. An older create can resume the activation without replacing that
 identity. `createCommandAt` and `removeCommandAt` are the times at which SQS
 accepted the newest create and the newest unsubscribe that acted on the record.
-`workflowStartedAt` is present while an activation or removal may be running.
+`workflowStartedAt` is present while an activation or removal may be running,
+and `workflowHolder` names the command that started it.
 The timing attributes order the commands for one subscription
 ([decision](../decisions/subscription-lifetimes.md)). None of these command
 attributes is returned by the API.
