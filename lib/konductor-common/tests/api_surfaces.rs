@@ -2317,6 +2317,41 @@ fn activation_workflow_maps_materialize_without_compensation() {
 }
 
 #[test]
+fn activation_workflow_retries_a_throttled_materialize_call_within_its_timeout() {
+    let asl = repo_yaml("event-streams/state-machines/activate-subscription.asl.yaml");
+    let processor = at(
+        at(at(&asl, "States"), "MaterializeEnvironments"),
+        "ItemProcessor",
+    );
+    let retry = &seq(at(at(at(processor, "States"), "MaterializeEnv"), "Retry"))[0];
+    let errors: Vec<&str> = seq(at(retry, "ErrorEquals")).iter().map(text).collect();
+
+    assert!(
+        errors.contains(&"Lambda.TooManyRequestsException"),
+        "a throttled invocation must not mark the subscription FAILED: {errors:?}"
+    );
+
+    let (interval, rate) = (
+        int(at(retry, "IntervalSeconds")),
+        int(at(retry, "BackoffRate")),
+    );
+    let waits: i64 = (0..int(at(retry, "MaxAttempts")))
+        .map(|attempt| interval * rate.pow(u32::try_from(attempt).expect("small count")))
+        .sum();
+    let doc = core_template();
+    let function_timeout = mapping(props(resource(&doc, "MaterializeSubscriptionEnvFunction")))
+        .get("Timeout")
+        .map_or_else(
+            || int(at(at(at(&doc, "Globals"), "Function"), "Timeout")),
+            int,
+        );
+    assert!(
+        waits + function_timeout < int(at(&asl, "TimeoutSeconds")),
+        "exhausted retries must reach the Catch, not the workflow timeout"
+    );
+}
+
+#[test]
 fn workflow_hold_outlives_each_workflow_and_lapses_before_redelivery() {
     let doc = core_template();
     let default_timeout = int(at(at(at(&doc, "Globals"), "Function"), "Timeout"));
