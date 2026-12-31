@@ -6,7 +6,7 @@ use std::env;
 
 use crate::handler::Clients;
 use crate::outcome;
-use crate::workflow::{self, WorkflowStart};
+use crate::workflow::{self, WorkflowKind, WorkflowStart};
 use konductor_common::dynamodb::{get_string_list, s};
 use konductor_common::envelope::rule_name;
 use konductor_common::grant_engine::actions;
@@ -115,7 +115,7 @@ pub async fn handle(
 
     let removal = WorkflowStart {
         state_machine_arn: &state_machine_arn,
-        kind: "remove",
+        kind: WorkflowKind::Removal,
         input: removal_input(clients, stream, &subscription_id).await?,
     };
     let hold = hold_for_removal(

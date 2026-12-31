@@ -8,10 +8,24 @@ use konductor_common::streams_db::lifetime::{release_hold, WorkflowHold};
 
 use crate::handler::Clients;
 
+#[derive(Clone, Copy)]
+pub enum WorkflowKind {
+    Activation,
+    Removal,
+}
+
+impl WorkflowKind {
+    fn execution_prefix(self) -> &'static str {
+        match self {
+            Self::Activation => "activate",
+            Self::Removal => "remove",
+        }
+    }
+}
+
 pub struct WorkflowStart<'a> {
     pub state_machine_arn: &'a str,
-    /// Execution name prefix. The holder's message ID completes the name.
-    pub kind: &'static str,
+    pub kind: WorkflowKind,
     pub input: Value,
 }
 
@@ -41,7 +55,7 @@ pub async fn start(
         .sfn
         .start_execution()
         .state_machine_arn(state_machine_arn)
-        .name(format!("{kind}-{}", hold.token()))
+        .name(format!("{}-{}", kind.execution_prefix(), hold.token()))
         .input(input.to_string())
         .send()
         .await

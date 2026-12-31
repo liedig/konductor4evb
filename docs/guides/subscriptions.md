@@ -68,7 +68,7 @@ Disabling flips the delivery rule off atomically—the subscription, its pinned 
 awscurl -X DELETE "${API_URL}/subscriptions/checkout.orders.OrderNotification" --region "${AWS_REGION}"
 ```
 
-Konductor removes the platform-side delivery rules in every environment; the subscription record is retained for 90 days for audit. Konductor runs at most one activation or removal workflow at a time for each subscription. If you subscribe again right after unsubscribing, or unsubscribe right after subscribing, the second request can take about three minutes longer. Wait for its outcome event before sending another one: several waiting requests can leave the newest unprocessed. **Any integration rules you created on your own bus are yours to clean up**—the platform never modifies your bus.
+Konductor removes the platform-side delivery rules in every environment; the subscription record is retained for 90 days for audit. Konductor runs at most one activation or removal workflow at a time for each subscription. If you subscribe again right after unsubscribing, or unsubscribe right after subscribing, the second request can take about three minutes longer. Before you send another one, check with `GET /subscriptions/{subscriptionId}` that the status shows the result: several waiting requests can leave the newest unprocessed. If it still does not after about ten minutes, contact the platform team, who follow the [replay checks](../operations/entitlement-revocation.md#replay-a-failed-subscription-command). **Any integration rules you created on your own bus are yours to clean up**—the platform never modifies your bus.
 
 ## Event contract
 

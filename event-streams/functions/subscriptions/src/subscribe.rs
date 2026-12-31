@@ -8,7 +8,7 @@ use std::env;
 use crate::handler::Clients;
 use crate::outcome;
 use crate::validate::{self, DomainLookup};
-use crate::workflow::{self, WorkflowStart};
+use crate::workflow::{self, WorkflowKind, WorkflowStart};
 use konductor_common::envelope::{rule_name, SchemaName};
 use konductor_common::grant_engine::actions;
 use konductor_common::principal::{ResourceAuthorizer, TrustedPrincipal};
@@ -127,7 +127,7 @@ pub async fn handle(
     if let Some(hold) = hold {
         let activation = WorkflowStart {
             state_machine_arn: &state_machine_arn,
-            kind: "activate",
+            kind: WorkflowKind::Activation,
             input: activation_input(&stream, &validated),
         };
         workflow::start(clients, &streams_table, &stream, hold, activation).await?;
