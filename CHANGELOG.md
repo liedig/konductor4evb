@@ -18,8 +18,8 @@ Older rationale is available through the [decision index](docs/decisions/README.
   subscription, so a create or unsubscribe sent while another one is still
   running takes about three minutes longer. Activations now time out after 90
   seconds and removals after 120. Do not redrive a failed activation or removal
-  execution, because its hold has lapsed. Before sending any request again,
-  follow the
+  execution, because its hold has lapsed. Before replaying a failed request
+  for a consumer, follow the
   [replay checks](docs/operations/entitlement-revocation.md#replay-a-failed-subscription-command).
   Several creates and unsubscribes queued for one subscription can send the
   newest one to the dead-letter queue. See the
